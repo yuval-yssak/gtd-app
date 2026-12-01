@@ -24,12 +24,21 @@ const routineTemplateSchema = z
     })
     .strict();
 
+// Two shapes, like the server's RoutineSnapshotSchema: a timed series, or an all-day one. An all-day
+// series must not be faked as 00:00 + 1440 minutes — Google then shows a timed block, not an all-day event.
 const calendarItemTemplateSchema = z
-    .object({
-        timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
-        duration: z.number().positive(),
-    })
-    .strict();
+    .union([
+        z
+            .object({
+                timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
+                duration: z.number().positive(),
+            })
+            .strict(),
+        z.object({ allDay: z.literal(true) }).strict(),
+    ])
+    .describe(
+        'Calendar routines: { timeOfDay: "HH:MM", duration: minutes } for a timed event, or { allDay: true } for an all-day one (birthdays, anniversaries).',
+    );
 
 const recurrenceAnchorSchema = z
     .enum(['floating', 'fixed'])
@@ -79,7 +88,7 @@ const createRoutine = defineTool({
     description:
         'Create a recurring task template. Required: title, routineType, rrule, template. ' +
         'Use routineType=nextAction for a recurring next-action item, or calendar for a recurring calendar event ' +
-        '(calendar routines also need calendarItemTemplate.timeOfDay/duration). A nextAction routine generates next ' +
+        '(calendar routines also need calendarItemTemplate: timeOfDay + duration, or { allDay: true } for an all-day event). A nextAction routine generates next ' +
         'actions, so give its `template` the metadata every next action needs: `energy`, `time` (minutes) and ' +
         '`workContextIds` (usually exactly one id from done_list_work_contexts).',
     inputSchema: {

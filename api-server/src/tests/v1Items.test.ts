@@ -1819,3 +1819,151 @@ describe('PATCH /v1/items/:id — null clears optional fields', () => {
         expect(((await res.json()) as { code: string }).code).toBe('status_field_violation');
     });
 });
+
+describe('/v1/items — all-day calendar items', () => {
+    async function seedCalendarItem(userId: string, overrides: Partial<ItemInterface>): Promise<ItemInterface> {
+        const now = dayjs().toISOString();
+        const item: ItemInterface = {
+            _id: crypto.randomUUID(),
+            user: userId,
+            status: 'calendar',
+            title: 'event',
+            timeStart: '2099-04-01T10:00:00',
+            timeEnd: '2099-04-01T11:00:00',
+            createdTs: now,
+            updatedTs: now,
+            ...overrides,
+        };
+        await db.collection('items').insertOne(item as never);
+        return item;
+    }
+
+    async function patchItem(token: string, id: string, body: Record<string, unknown>) {
+        return callApi({ method: 'PATCH', path: `/v1/items/${id}`, token, body });
+    }
+
+    async function errorCodeOf(res: Response) {
+        return ((await res.json()) as { code: string }).code;
+    }
+
+    it('GET exposes allDay on an all-day item', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await callApi({ method: 'GET', path: `/v1/items/${item._id}`, token: plaintext });
+        expect(((await res.json()) as PublicItem).allDay).toBe(true);
+    });
+
+    it('view=compact keeps allDay so a scan can tell an all-day event from a timed one', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        await seedCalendarItem(userId, { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await callApi({ method: 'GET', path: '/v1/items?view=compact&status=calendar', token: plaintext });
+        const { items } = (await res.json()) as { items: Record<string, unknown>[] };
+        expect(items).toEqual([expect.objectContaining({ allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' })]);
+    });
+
+    it('PATCH turns a timed calendar item all-day', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).toMatchObject({ allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+    });
+
+    it('PATCH clarifies an inbox item straight into an all-day calendar item', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedItem({ userId, title: 'birthday' });
+        const res = await patchItem(plaintext, item._id ?? '', { status: 'calendar', allDay: true, timeStart: '2099-11-27', timeEnd: '2099-11-28' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).toMatchObject({ status: 'calendar', allDay: true, timeStart: '2099-11-27' });
+    });
+
+    it('PATCH allDay: null turns an all-day item timed', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: null, timeStart: '2099-04-01T09:00:00', timeEnd: '2099-04-01T10:00:00' });
+        expect(res.status).toBe(200);
+        const stored = await itemsDAO.findByOwnerAndId(item._id ?? '', userId);
+        expect(stored).toMatchObject({ timeStart: '2099-04-01T09:00:00', timeEnd: '2099-04-01T10:00:00' });
+        expect(stored).not.toHaveProperty('allDay');
+    });
+
+    it('PATCH allDay: false is the same as clearing it — no false flag is stored', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: false, timeStart: '2099-04-01T09:00:00', timeEnd: '2099-04-01T10:00:00' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).not.toHaveProperty('allDay');
+    });
+
+    it('rejects allDay: true with date-time times (invalid_all_day_times)', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: true });
+        expect(res.status).toBe(400);
+        expect(await errorCodeOf(res)).toBe('invalid_all_day_times');
+    });
+
+    it('rejects date-only times on a timed item (invalid_all_day_times) — the 00:00–24:00 trap', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        expect(res.status).toBe(400);
+        expect(await errorCodeOf(res)).toBe('invalid_all_day_times');
+    });
+
+    it('rejects an all-day range whose end is not after its start (end date is exclusive)', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-01' });
+        expect(res.status).toBe(400);
+        expect(await errorCodeOf(res)).toBe('invalid_all_day_times');
+    });
+
+    it('a patch that does not touch the timing leaves a legacy date-only row editable', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await patchItem(plaintext, item._id ?? '', { title: 'renamed' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).toMatchObject({ title: 'renamed', timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+    });
+
+    it('accepts a multi-day all-day range', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-04' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).toMatchObject({ allDay: true, timeEnd: '2099-04-04' });
+    });
+
+    it('reopening a done all-day item keeps it all-day', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { status: 'done', allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await patchItem(plaintext, item._id ?? '', { status: 'calendar' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).toMatchObject({ status: 'calendar', allDay: true, timeStart: '2099-04-01' });
+    });
+
+    it('a non-boolean allDay is a schema error (invalid_operation), not a time-shape error', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, {});
+        const res = await patchItem(plaintext, item._id ?? '', { allDay: 'yes' });
+        expect(res.status).toBe(400);
+        expect(await errorCodeOf(res)).toBe('invalid_operation');
+    });
+
+    it('rejects allDay on a non-calendar status (status_field_violation)', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedItem({ userId, title: 't' });
+        const res = await patchItem(plaintext, item._id ?? '', { status: 'nextAction', allDay: true });
+        expect(res.status).toBe(400);
+        expect(await errorCodeOf(res)).toBe('status_field_violation');
+    });
+
+    it('leaving calendar drops a stored allDay flag', async () => {
+        const { userId, plaintext } = await newUserWithToken();
+        const item = await seedCalendarItem(userId, { allDay: true, timeStart: '2099-04-01', timeEnd: '2099-04-02' });
+        const res = await patchItem(plaintext, item._id ?? '', { status: 'somedayMaybe' });
+        expect(res.status).toBe(200);
+        expect(await itemsDAO.findByOwnerAndId(item._id ?? '', userId)).not.toHaveProperty('allDay');
+    });
+});

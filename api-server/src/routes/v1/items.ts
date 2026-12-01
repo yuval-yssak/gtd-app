@@ -876,6 +876,7 @@ const PATCH_WRITABLE_FIELDS = new Set<keyof ItemInterface>([
     'ignoreBefore',
     'timeStart',
     'timeEnd',
+    'allDay',
     'calendarEventId',
     'calendarIntegrationId',
     'calendarSyncConfigId',
@@ -1121,6 +1122,49 @@ async function applyPatchSnapshot(ctx: PatchContext, snapshot: ItemInterface): P
     }
 }
 
+/** `allDay: false` means "timed", which is stored as the flag's absence — so it clears like `null`. */
+function withAllDayFalseAsClear(body: Record<string, unknown>): Record<string, unknown> {
+    const { allDay } = body;
+    return allDay === false ? { ...body, allDay: null } : body;
+}
+
+const ALL_DAY_TIME_FIELDS = ['allDay', 'timeStart', 'timeEnd', 'status'] as const satisfies ReadonlyArray<keyof ItemInterface>;
+
+/** Only a patch that writes the timing (or enters `calendar`) is checked, so legacy rows stay editable. */
+function touchesCalendarTimes(body: Record<string, unknown>): boolean {
+    return ALL_DAY_TIME_FIELDS.some((field) => field in body);
+}
+
+function isBooleanOrAbsent(value: unknown): boolean {
+    return value === undefined || typeof value === 'boolean';
+}
+
+function isDateOnly(value: string | undefined): boolean {
+    return value !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+/**
+ * The flag and the time shape must agree, or Google gets a 00:00–24:00 timed block for an
+ * "all-day" item (or a date where it needs a time). All-day: both `YYYY-MM-DD`, end exclusive
+ * (after the start). Timed: neither is date-only.
+ */
+function rejectInconsistentAllDayTimes(item: ItemInterface): PatchError | null {
+    // A non-boolean flag is a type error for the schema (invalid_operation), not a shape mismatch.
+    if (item.status !== 'calendar' || item.timeStart === undefined || item.timeEnd === undefined || !isBooleanOrAbsent(item.allDay)) {
+        return null;
+    }
+    const isConsistent = item.allDay
+        ? isDateOnly(item.timeStart) && isDateOnly(item.timeEnd) && item.timeEnd > item.timeStart
+        : !isDateOnly(item.timeStart) && !isDateOnly(item.timeEnd);
+    if (isConsistent) {
+        return null;
+    }
+    const message = item.allDay
+        ? 'an all-day item needs date-only timeStart/timeEnd (YYYY-MM-DD), with timeEnd the day AFTER the last day (exclusive)'
+        : 'date-only timeStart/timeEnd need allDay: true; a timed item needs date-time values';
+    return { status: 400, code: 'invalid_all_day_times', message, path: ['allDay'] };
+}
+
 /**
  * Applies the patch to the existing item via the shared apply pipeline. The pipeline's strict-
  * mode Zod validation is the single source of truth for which transitions and field combinations
@@ -1133,7 +1177,7 @@ async function applyPatchSnapshot(ctx: PatchContext, snapshot: ItemInterface): P
 async function patchItem(ctx: PatchContext): Promise<PatchResult> {
     const { userId, tokenId, itemId, raw } = ctx;
     // Deprecated keys are dropped BEFORE partitioning, so `focus: null` is a no-op too, not `not_clearable`.
-    const effective = dropDeprecatedPatchFields(raw);
+    const effective = withAllDayFalseAsClear(dropDeprecatedPatchFields(raw));
     const { assignments, clearedFields } = partitionPatchBody(effective);
     const rejection = rejectPatchBody(raw, clearedFields);
     if (rejection) {
@@ -1170,6 +1214,10 @@ async function patchItem(ctx: PatchContext): Promise<PatchResult> {
         existing,
         withoutStatusBeforeDone(await withRankOnEnteringNextAction(existing, sanitizeStaleFields(merged, assignments))),
     );
+    const timesError = touchesCalendarTimes(effective) ? rejectInconsistentAllDayTimes(updated) : null;
+    if (timesError) {
+        return { ok: false, error: timesError };
+    }
     const applyError = await applyPatchSnapshot(ctx, updated);
     if (applyError) {
         return { ok: false, error: applyError };

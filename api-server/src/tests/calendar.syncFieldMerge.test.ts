@@ -2147,3 +2147,154 @@ describe('POST /calendar/integrations/:id/sync — Phase 1c field-level merge', 
         expect(renamed?.title).toBe('Standup renamed');
     });
 });
+
+describe('inbound switch between timed and all-day', () => {
+    const tomorrow = () => dayjs().add(1, 'day').format('YYYY-MM-DD');
+    const dayAfter = () => dayjs().add(2, 'day').format('YYYY-MM-DD');
+
+    function mockInboundEvents(events: GCalEvent[]) {
+        vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({ events, nextSyncToken: 'tok-1' });
+    }
+
+    async function syncAs(sessionCookie: string) {
+        const res = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
+        expect(res.status).toBe(200);
+    }
+
+    async function seedTimedOccurrence(userId: string, routineId: string, date: string) {
+        await itemsDAO.insertOne({
+            _id: `occ-${routineId}`,
+            user: userId,
+            status: 'calendar',
+            title: 'Daily',
+            routineId,
+            timeStart: `${date}T09:00:00`,
+            timeEnd: `${date}T10:00:00`,
+            createdTs: dayjs().subtract(1, 'day').toISOString(),
+            updatedTs: dayjs().subtract(1, 'day').toISOString(),
+        });
+    }
+
+    async function openOccurrencesOf(routineId: string) {
+        return itemsDAO.findArray({ routineId, status: 'calendar' } as never);
+    }
+
+    it('timed → all-day sets allDay and date-only times on the local item', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        const anchor = dayjs().subtract(1, 'hour').toISOString();
+        await itemsDAO.insertOne({
+            _id: 'item-timed-flip',
+            user: userId,
+            status: 'calendar',
+            title: 'Was timed',
+            timeStart: `${tomorrow()}T09:00:00`,
+            timeEnd: `${tomorrow()}T10:00:00`,
+            calendarEventId: 'evt-timed-flip',
+            calendarIntegrationId: 'int-1',
+            createdTs: anchor,
+            updatedTs: anchor,
+            lastSyncedFromGCalTs: anchor,
+        });
+        mockInboundEvents([
+            {
+                id: 'evt-timed-flip',
+                title: 'Now all day',
+                timeStart: tomorrow(),
+                timeEnd: dayAfter(),
+                updated: dayjs().toISOString(),
+                status: 'confirmed',
+                allDay: true,
+            },
+        ]);
+
+        await syncAs(sessionCookie);
+
+        expect(await itemsDAO.findOne({ _id: 'item-timed-flip' })).toMatchObject({ allDay: true, timeStart: tomorrow(), timeEnd: dayAfter() });
+    });
+
+    it('a timed series turned all-day in Google regenerates its future occurrences as all-day', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        await routinesDAO.insertOne(
+            makeRoutine(userId, {
+                _id: 'routine-to-allday',
+                calendarEventId: 'master-to-allday',
+                calendarIntegrationId: 'int-1',
+                calendarSyncConfigId: 'cfg-1',
+                rrule: 'FREQ=DAILY',
+                calendarItemTemplate: { timeOfDay: '09:00', duration: 60 },
+                lastSyncedFromGCalTs: '2020-01-01T00:00:00.000Z',
+            }),
+        );
+        await seedTimedOccurrence(userId, 'routine-to-allday', tomorrow());
+        mockInboundEvents([
+            {
+                id: 'master-to-allday',
+                title: 'Daily',
+                timeStart: tomorrow(),
+                timeEnd: dayAfter(),
+                updated: dayjs().toISOString(),
+                status: 'confirmed',
+                allDay: true,
+                recurrence: ['RRULE:FREQ=DAILY'],
+            },
+        ]);
+
+        await syncAs(sessionCookie);
+
+        const occurrences = await openOccurrencesOf('routine-to-allday');
+        expect(occurrences.length).toBeGreaterThan(0);
+        expect(occurrences.every((occ) => occ.allDay === true && !occ.timeStart?.includes('T'))).toBe(true);
+    });
+
+    it('an all-day series turned timed in Google regenerates its future occurrences as timed', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        await routinesDAO.insertOne(
+            makeRoutine(userId, {
+                _id: 'routine-to-timed',
+                calendarEventId: 'master-to-timed',
+                calendarIntegrationId: 'int-1',
+                calendarSyncConfigId: 'cfg-1',
+                rrule: 'FREQ=DAILY',
+                calendarItemTemplate: { allDay: true },
+                lastSyncedFromGCalTs: '2020-01-01T00:00:00.000Z',
+            }),
+        );
+        await itemsDAO.insertOne({
+            _id: 'occ-allday',
+            user: userId,
+            status: 'calendar',
+            title: 'Daily',
+            routineId: 'routine-to-timed',
+            allDay: true,
+            timeStart: tomorrow(),
+            timeEnd: dayAfter(),
+            createdTs: dayjs().subtract(1, 'day').toISOString(),
+            updatedTs: dayjs().subtract(1, 'day').toISOString(),
+        });
+        mockInboundEvents([
+            {
+                id: 'master-to-timed',
+                title: 'Daily',
+                timeStart: `${tomorrow()}T09:00:00+02:00`,
+                timeEnd: `${tomorrow()}T10:00:00+02:00`,
+                updated: dayjs().toISOString(),
+                status: 'confirmed',
+                recurrence: ['RRULE:FREQ=DAILY'],
+            },
+        ]);
+
+        await syncAs(sessionCookie);
+
+        const routine = await routinesDAO.findOne({ _id: 'routine-to-timed' } as never);
+        expect(routine?.calendarItemTemplate).toEqual({ timeOfDay: '09:00', duration: 60 });
+        const occurrences = await openOccurrencesOf('routine-to-timed');
+        expect(occurrences.length).toBeGreaterThan(0);
+        expect(occurrences.every((occ) => occ.allDay !== true && occ.timeStart?.includes('T09:00'))).toBe(true);
+    });
+});

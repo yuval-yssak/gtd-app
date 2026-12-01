@@ -117,7 +117,7 @@ const listItems = defineTool({
             .optional()
             .describe(
                 '"full" (default): every field, notes and brief included. "compact": only _id, status, title, workContextIds, ' +
-                    'peopleIds, waitingForPersonId, energy, time, urgent, expectedBy, ignoreBefore, timeStart, timeEnd (+ url).',
+                    'peopleIds, waitingForPersonId, energy, time, urgent, expectedBy, ignoreBefore, timeStart, timeEnd, allDay (+ url).',
             ),
         workContextId: z
             .string()
@@ -240,10 +240,14 @@ const updateItem = defineTool({
         '(except → trash, which is rejected). Field combinations must satisfy the status×field matrix:\n' +
         '- inbox: title/notes only\n' +
         '- nextAction: workContextIds, peopleIds, energy, time, urgent, expectedBy, ignoreBefore\n' +
-        '- calendar: timeStart, timeEnd, workContextIds, peopleIds (calendarEventId / calendarIntegrationId are server-managed ' +
+        '- calendar: timeStart, timeEnd, allDay, workContextIds, peopleIds (calendarEventId / calendarIntegrationId are server-managed ' +
         'linkage — never set them to "attach" an item to an existing Google event; the sync already created and linked ' +
         'that item, so done_list_items({ calendarEventId }) and update it. A second link is refused with 409 calendar_event_linked ' +
         'naming the owner in extra:{ownerType, ownerId}.)\n' +
+        'All-day event: `allDay: true` with date-only times, timeEnd EXCLUSIVE (a one-day event on 27 Nov is ' +
+        'timeStart "2027-11-27", timeEnd "2027-11-28"). Never fake one as 00:00–24:00 — this tool refuses date-only times ' +
+        'without allDay (400 invalid_all_day_times). To make it timed again send `allDay: null` with date-time times. The ' +
+        'change syncs to the linked Google event.\n' +
         '- waitingFor: waitingForPersonId (optional — a waitingFor item need not name a person), peopleIds, expectedBy, ignoreBefore\n' +
         '- somedayMaybe: expectedBy, ignoreBefore\n' +
         'Caller-supplied fields incompatible with the target status return 400 status_field_violation with extra:{status,field}.\n' +
@@ -277,8 +281,14 @@ const updateItem = defineTool({
         ignoreBefore: clearable(z.string()).describe(
             'YYYY-MM-DD. Tickler — hides item until this date. Allowed on nextAction / waitingFor / somedayMaybe. null clears.',
         ),
-        timeStart: clearable(z.string()).describe('Floating ISO datetime. Allowed only on calendar items. null clears.'),
-        timeEnd: clearable(z.string()).describe('Floating ISO datetime. Allowed only on calendar items. null clears.'),
+        timeStart: clearable(z.string()).describe('Floating ISO datetime, or YYYY-MM-DD when allDay. Allowed only on calendar items. null clears.'),
+        timeEnd: clearable(z.string()).describe(
+            'Floating ISO datetime, or YYYY-MM-DD (exclusive: the day after the last day) when allDay. Allowed only on calendar items. null clears.',
+        ),
+        allDay: clearable(z.boolean()).describe(
+            'Calendar items only. true = all-day event: send date-only timeStart/timeEnd with timeEnd exclusive (the day ' +
+                'after the last day). null (or false) = timed again — send date-time timeStart/timeEnd with it.',
+        ),
         calendarEventId: z.string().optional(),
         calendarIntegrationId: z.string().optional(),
         calendarSyncConfigId: z.string().optional(),

@@ -227,6 +227,7 @@ describe('item tools', () => {
             'ignoreBefore',
             'timeStart',
             'timeEnd',
+            'allDay',
         ] as const;
         for (const field of clearable) {
             expect(t.updateItem.inputSchema[field].safeParse(null).success, field).toBe(true);
@@ -246,6 +247,20 @@ describe('item tools', () => {
         };
         expect(schema.properties.notes?.description).toContain('Markdown');
         expect(schema.properties.waitingForPersonId?.description).toContain('null clears');
+    });
+
+    it('done_update_item forwards allDay with date-only times, so an agent can make an event all-day', async () => {
+        const { api, calls } = makeFakeApi();
+        await t.updateItem.handler({ id: 'abc', allDay: true, timeStart: '2027-11-27', timeEnd: '2027-11-28' }, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.body).toEqual({ allDay: true, timeStart: '2027-11-27', timeEnd: '2027-11-28' });
+    });
+
+    it('done_update_item explains the all-day shape (date-only, exclusive end) where an agent reads it', () => {
+        const { allDay } = z.toJSONSchema(z.object(t.updateItem.inputSchema)).properties ?? {};
+        expect(JSON.stringify(allDay)).toMatch(/exclusive/);
+        expect(t.updateItem.description).toMatch(/allDay/);
     });
 
     it('done_update_item PATCHes /v1/items/:id with body without id', async () => {
@@ -331,6 +346,32 @@ describe('routine tools', () => {
         if (!call) throw new Error('expected one call');
         expect(call.path).toBe('/v1/routines');
         expect(call.body).toMatchObject({ title: 'Daily standup', routineType: 'nextAction' });
+    });
+
+    it('done_create_routine accepts an all-day calendarItemTemplate and forwards it', async () => {
+        const { api, calls } = makeFakeApi();
+        const args = {
+            title: 'Birthday',
+            routineType: 'calendar' as const,
+            rrule: 'FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27',
+            template: {},
+            active: true,
+            calendarItemTemplate: { allDay: true as const },
+        };
+        expect(z.object(t.createRoutine.inputSchema).safeParse(args).success).toBe(true);
+        await t.createRoutine.handler(args, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.body).toMatchObject({ calendarItemTemplate: { allDay: true } });
+    });
+
+    it('calendarItemTemplate is either { allDay: true } or timeOfDay + duration — never a mix, never allDay: false', () => {
+        const parse = (calendarItemTemplate: unknown) => t.updateRoutine.inputSchema.calendarItemTemplate.safeParse(calendarItemTemplate).success;
+        expect(parse({ allDay: true })).toBe(true);
+        expect(parse({ timeOfDay: '09:00', duration: 30 })).toBe(true);
+        expect(parse({ allDay: true, timeOfDay: '09:00', duration: 30 })).toBe(false);
+        expect(parse({ allDay: false })).toBe(false);
+        expect(parse({ timeOfDay: '09:00' })).toBe(false);
     });
 
     it('done_split_routine omits id from the body', async () => {

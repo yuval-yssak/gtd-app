@@ -53,6 +53,15 @@ export function buildDate(dateStr: string): { date: string } {
 }
 
 /**
+ * A `start`/`end` value for events.patch. Google merges nested objects on patch, so the key of the
+ * other shape is sent as null: without it a timed event patched with `{ date }` keeps its
+ * `dateTime` (and vice versa) and never switches between timed and all-day.
+ */
+export function patchEventEdge(value: string, allDay: boolean, timeZone: string) {
+    return allDay ? { date: value, dateTime: null, timeZone: null } : { dateTime: value, timeZone, date: null };
+}
+
+/**
  * Computes the exclusive end-date for an all-day event. GCal stores Wednesday all-day as
  * `end = Thursday`, so a single-day event has `durationDays = 1`.
  */
@@ -663,8 +672,8 @@ export class GoogleCalendarProvider implements CalendarProvider {
             eventId,
             requestBody: {
                 ...(updates.title !== undefined ? { summary: updates.title } : {}),
-                ...(updates.timeStart !== undefined ? { start: allDay ? buildDate(updates.timeStart) : { dateTime: updates.timeStart, timeZone } } : {}),
-                ...(updates.timeEnd !== undefined ? { end: allDay ? buildDate(updates.timeEnd) : { dateTime: updates.timeEnd, timeZone } } : {}),
+                ...(updates.timeStart !== undefined ? { start: patchEventEdge(updates.timeStart, allDay, timeZone) } : {}),
+                ...(updates.timeEnd !== undefined ? { end: patchEventEdge(updates.timeEnd, allDay, timeZone) } : {}),
                 ...(updates.description !== undefined ? { description: updates.description } : {}),
                 ...(updates.colorId !== undefined ? { colorId: updates.colorId } : {}),
                 ...(updates.attendees !== undefined ? { attendees: updates.attendees } : {}),
@@ -711,8 +720,8 @@ export class GoogleCalendarProvider implements CalendarProvider {
             instanceId,
             {
                 ...(updates.title !== undefined ? { summary: updates.title } : {}),
-                ...(updates.timeStart !== undefined ? { start: allDay ? buildDate(updates.timeStart) : { dateTime: updates.timeStart, timeZone } } : {}),
-                ...(updates.timeEnd !== undefined ? { end: allDay ? buildDate(updates.timeEnd) : { dateTime: updates.timeEnd, timeZone } } : {}),
+                ...(updates.timeStart !== undefined ? { start: patchEventEdge(updates.timeStart, allDay, timeZone) } : {}),
+                ...(updates.timeEnd !== undefined ? { end: patchEventEdge(updates.timeEnd, allDay, timeZone) } : {}),
                 ...(updates.description !== undefined ? { description: updates.description } : {}),
                 ...(updates.colorId !== undefined ? { colorId: updates.colorId } : {}),
                 ...(updates.attendees !== undefined ? { attendees: updates.attendees } : {}),

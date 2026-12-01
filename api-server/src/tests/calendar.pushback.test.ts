@@ -136,6 +136,75 @@ describe('calendar push-back — existing items', () => {
     });
 });
 
+// Google's events.patch MERGES nested objects: patching `start: { date }` onto a timed event keeps its
+// old `start.dateTime`, and Google rejects (or keeps) the mixed shape. A type switch must null the
+// other key explicitly so the event really changes between timed and all-day.
+describe('calendar push-back — switching between timed and all-day', () => {
+    async function pushItem(item: ItemInterface) {
+        await itemsDAO.insertOne(item);
+        await maybePushToGCal(makeOp(item.user, { entityType: 'item', entityId: item._id!, snapshot: item }), mockBuildProvider());
+    }
+
+    function linkedItem(owner: string, overrides: Partial<ItemInterface>) {
+        return makeItem(owner, { calendarEventId: 'gcal-ev-switch', calendarIntegrationId: 'int-1', calendarSyncConfigId: 'sync-config-1', ...overrides });
+    }
+
+    /** The patched start/end — destructured so the index-signature body needs no bracket access. */
+    function patchedEdges(patchSpy: ReturnType<typeof spyOnGCalEventsApi>['patchSpy']) {
+        const { start, end } = getPatchRequestBody(patchSpy).requestBody ?? {};
+        return { start, end };
+    }
+
+    it('turns a timed event all-day: date-only start/end with dateTime and timeZone cleared', async () => {
+        const owner = await getUserId(await loginAsAlice());
+        await insertIntegrationWithConfig(owner);
+        const { patchSpy } = spyOnGCalEventsApi();
+
+        await pushItem(linkedItem(owner, { allDay: true, timeStart: '2027-03-10', timeEnd: '2027-03-11' }));
+
+        const { start, end } = patchedEdges(patchSpy);
+        expect(start).toEqual({ date: '2027-03-10', dateTime: null, timeZone: null });
+        expect(end).toEqual({ date: '2027-03-11', dateTime: null, timeZone: null });
+    });
+
+    it('turns an all-day event timed: dateTime start/end with the date cleared', async () => {
+        const owner = await getUserId(await loginAsAlice());
+        await insertIntegrationWithConfig(owner);
+        const { patchSpy } = spyOnGCalEventsApi();
+
+        // Stored timed rows never hold `allDay: false` — PATCH and inbound sync drop the key instead.
+        await pushItem(linkedItem(owner, { timeStart: '2027-03-10T09:00:00', timeEnd: '2027-03-10T10:00:00' }));
+
+        const { start, end } = patchedEdges(patchSpy);
+        expect(start).toEqual({ dateTime: '2027-03-10T09:00:00', timeZone: 'Asia/Jerusalem', date: null });
+        expect(end).toEqual({ dateTime: '2027-03-10T10:00:00', timeZone: 'Asia/Jerusalem', date: null });
+    });
+
+    it('turns one routine occurrence all-day through the instance override, clearing its dateTime', async () => {
+        const owner = await getUserId(await loginAsAlice());
+        await insertIntegrationWithConfig(owner);
+        await routinesDAO.insertOne(
+            makeRoutine(owner, { calendarEventId: 'recurring-master-1', calendarIntegrationId: 'int-1', calendarSyncConfigId: 'sync-config-1' }),
+        );
+        const { patchSpy } = spyOnGCalEventsApi();
+
+        await pushItem(
+            makeItem(owner, {
+                _id: 'item-inst-switch',
+                routineId: 'routine-1',
+                calendarInstanceEventId: 'recurring-master-1_20270310T070000Z',
+                allDay: true,
+                timeStart: '2027-03-10',
+                timeEnd: '2027-03-11',
+            }),
+        );
+
+        const { start, end } = patchedEdges(patchSpy);
+        expect(start).toEqual({ date: '2027-03-10', dateTime: null, timeZone: null });
+        expect(end).toEqual({ date: '2027-03-11', dateTime: null, timeZone: null });
+    });
+});
+
 describe('calendar push-back — new items', () => {
     it('creates GCal event for app-created calendar item', async () => {
         const sessionCookie = await loginAsAlice();
@@ -1582,8 +1651,8 @@ describe('calendar push-back — all-day items (outbound)', () => {
 
         const params = getPatchRequestBody(patchSpy);
         const { start, end } = params.requestBody ?? {};
-        expect(start).toEqual({ date: '2026-05-27' });
-        expect(end).toEqual({ date: '2026-05-28' });
+        expect(start).toEqual({ date: '2026-05-27', dateTime: null, timeZone: null });
+        expect(end).toEqual({ date: '2026-05-28', dateTime: null, timeZone: null });
     });
 
     it('createRecurringEvent for an all-day template emits { date } start/end and the routine rrule', async () => {
@@ -1831,8 +1900,8 @@ describe('calendar push-back — attendees + sendUpdates threading', () => {
 
         const params = getPatchRequestBody(patchSpy);
         const { start, end } = params.requestBody ?? {};
-        expect(start).toEqual({ date: '2026-05-27' });
-        expect(end).toEqual({ date: '2026-05-28' });
+        expect(start).toEqual({ date: '2026-05-27', dateTime: null, timeZone: null });
+        expect(end).toEqual({ date: '2026-05-28', dateTime: null, timeZone: null });
     });
 });
 

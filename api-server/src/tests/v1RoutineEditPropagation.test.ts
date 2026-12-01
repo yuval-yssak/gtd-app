@@ -343,6 +343,71 @@ describe('POST /v1/routines — unlinked calendar routine', () => {
     });
 });
 
+describe('PATCH /v1/routines — switching a linked calendar routine between timed and all-day', () => {
+    function stubSeriesProvider() {
+        const updateRecurringEvent = vi.fn().mockResolvedValue(undefined);
+        const stubProvider = {
+            createRecurringEvent: vi.fn().mockResolvedValue('unused'),
+            updateRecurringEvent,
+            updateRecurringInstance: vi.fn().mockResolvedValue(undefined),
+            cancelRecurringInstance: vi.fn().mockResolvedValue(undefined),
+            getCalendarTimeZone: vi.fn().mockResolvedValue('UTC'),
+        };
+        vi.spyOn(buildCalendarProviderModule, 'buildCalendarProvider').mockImplementation(() => stubProvider as never);
+        return updateRecurringEvent;
+    }
+
+    async function linkedRoutine(userId: string, token: string, calendarItemTemplate: Record<string, unknown>) {
+        const created = await createRoutineViaApi(token, { ...calendarBody, calendarItemTemplate });
+        const stored = await routinesDAO.findByOwnerAndId(created._id, userId);
+        if (!stored) throw new Error('expected the routine');
+        await routinesDAO.replaceById(created._id, {
+            ...stored,
+            calendarEventId: 'gcal-master-1',
+            calendarIntegrationId: 'integ-1',
+            calendarSyncConfigId: 'cfg-1',
+        } as RoutineInterface);
+        return created._id;
+    }
+
+    async function liveOccurrences(userId: string, routineId: string) {
+        return itemsDAO.findArray({ user: userId, routineId, status: 'calendar' } as never);
+    }
+
+    it('timed → all-day pushes an all-day series and regenerates future occurrences as all-day', async () => {
+        const { userId, token } = await setup();
+        await seedGCalLink(userId);
+        const updateRecurringEvent = stubSeriesProvider();
+        const routineId = await linkedRoutine(userId, token, { timeOfDay: '09:00', duration: 60 });
+
+        const res = await patchRoutine(token, routineId, { calendarItemTemplate: { allDay: true } });
+        expect(res.status).toBe(200);
+
+        await vi.waitFor(() => expect(updateRecurringEvent).toHaveBeenCalled());
+        const [call] = updateRecurringEvent.mock.calls;
+        if (!call) throw new Error('expected a series push');
+        expect(call[1]).toMatchObject({ calendarItemTemplate: { allDay: true } });
+        const occurrences = await liveOccurrences(userId, routineId);
+        expect(occurrences.length).toBeGreaterThan(0);
+        expect(occurrences.every((occ) => occ.allDay === true && !occ.timeStart?.includes('T'))).toBe(true);
+    });
+
+    it('all-day → timed pushes a timed series and regenerates future occurrences at the new time', async () => {
+        const { userId, token } = await setup();
+        await seedGCalLink(userId);
+        const updateRecurringEvent = stubSeriesProvider();
+        const routineId = await linkedRoutine(userId, token, { allDay: true });
+
+        const res = await patchRoutine(token, routineId, { calendarItemTemplate: { timeOfDay: '07:30', duration: 45 } });
+        expect(res.status).toBe(200);
+
+        await vi.waitFor(() => expect(updateRecurringEvent).toHaveBeenCalled());
+        const occurrences = await liveOccurrences(userId, routineId);
+        expect(occurrences.length).toBeGreaterThan(0);
+        expect(occurrences.every((occ) => occ.allDay !== true && occ.timeStart?.endsWith('T07:30:00'))).toBe(true);
+    });
+});
+
 describe('PATCH /v1/routines — GCal-linked calendar routine (pushback suppression)', () => {
     it('never layers per-instance overrides/cancellations on top of the master push during regen', async () => {
         const { userId, token } = await setup();

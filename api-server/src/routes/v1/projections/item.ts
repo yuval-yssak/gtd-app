@@ -25,6 +25,7 @@ export type PublicItem = Pick<
     | 'ignoreBefore'
     | 'timeStart'
     | 'timeEnd'
+    | 'allDay'
     | 'energy'
     | 'time'
     | 'urgent'
@@ -66,6 +67,8 @@ const PUBLIC_FIELDS: ReadonlyArray<Exclude<keyof PublicItem, 'brief'>> = [
     'ignoreBefore',
     'timeStart',
     'timeEnd',
+    // Calendar items only: timeStart/timeEnd are YYYY-MM-DD (end exclusive) when set.
+    'allDay',
     'energy',
     'time',
     'urgent',
@@ -124,6 +127,7 @@ export type CompactItem = Pick<
     | 'ignoreBefore'
     | 'timeStart'
     | 'timeEnd'
+    | 'allDay'
 >;
 
 // Listed by hand in the done_list_items `view` description and docs/PUBLIC_API.md too — keep them in step.
@@ -141,6 +145,7 @@ const COMPACT_FIELDS: ReadonlyArray<keyof CompactItem> = [
     'ignoreBefore',
     'timeStart',
     'timeEnd',
+    'allDay',
 ];
 
 export function presentCompactItem(item: PublicItem): CompactItem {

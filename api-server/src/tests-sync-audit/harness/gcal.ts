@@ -185,3 +185,26 @@ export async function patchMasterEvent(eventId: string, patch: { summary?: strin
 export async function deleteMasterEvent(eventId: string): Promise<void> {
     await deleteEvent(eventId);
 }
+
+/** A `start`/`end` pair in Google's shape: `{ date }` for all-day, `{ dateTime, timeZone }` for timed. */
+export type EventEdges = { allDay: true; startDate: string; endDate: string } | { allDay: false; startDateTime: string; endDateTime: string; timeZone: string };
+
+/**
+ * Switches an event (or a series master) between timed and all-day the way the Google UI does —
+ * a full `events.update`, so no stale key from the other shape survives.
+ */
+export async function setEventTiming(eventId: string, edges: EventEdges): Promise<void> {
+    // `sequence` is dropped: echoing the read value back is refused as stale once anything else touched
+    // the event, and Google bumps it itself on an update.
+    const { sequence: _sequence, ...current } = (await client().events.get({ calendarId: gcalCalendarId(), eventId })).data;
+    const timing = edges.allDay
+        ? { start: { date: edges.startDate }, end: { date: edges.endDate } }
+        : { start: { dateTime: edges.startDateTime, timeZone: edges.timeZone }, end: { dateTime: edges.endDateTime, timeZone: edges.timeZone } };
+    await client().events.update({ calendarId: gcalCalendarId(), eventId, requestBody: { ...current, ...timing } });
+}
+
+/** Every occurrence of a series, in order (the instance ids Google uses for overrides). */
+export async function listInstances(masterEventId: string) {
+    const res = await client().events.instances({ calendarId: gcalCalendarId(), eventId: masterEventId, maxResults: 50 });
+    return res.data.items ?? [];
+}
