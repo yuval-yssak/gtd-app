@@ -91,3 +91,4 @@
 - [Dialogs write click-time snapshots](project_dialog_snapshot_rows_vs_live_resolve.md) — row-acting dialogs store StoredItem[] and write them on confirm; demand ids + live resolve, and content that survives exit animation.
 - [E2E goto resets module store](project_e2e_goto_resets_module_store.md) — write-through to an in-memory store "proven" via page.goto is vacuous (reload wipes it); also stale in-flight check overwrites remember.
 - [Grouped CSS rule overridden later](project_grouped_css_rule_overridden_later.md) — `.a, .b {}` above `.b {}` loses repeated props (centeredArea kept inline-size:100%); e2e checked only `.a`.
+- [UTC-blind day-boundary fixture](project_utc_blind_day_boundary_fixture.md) — startOf('day').toISOString() anchors discriminate only off-UTC; rerun pre-fix code with TZ=UTC.

@@ -455,19 +455,48 @@ function getValidFutureOccurrences(routine: StoredRoutine): Date[] {
 }
 
 /**
- * Read-only exhaustion check: true when the routine has no live `calendar`-status items AND
- * no future rrule occurrences before the horizon. Used by the disposal path to deactivate
- * one-shot (`COUNT=1`) and otherwise-exhausted routines without invoking the generator.
- * MUST stay aligned with `generateCalendarItemsToHorizon`'s exhaustion predicate — both
- * branch on the same `(validOccurrences, liveCalendarItems)` signal, so the shared helpers
- * above are the single source of truth for that condition.
+ * Upper bound on consecutive skipped (exception) dates walked. Hitting it returns the last, skipped,
+ * date — deliberately read as "not over": wrongly ending a series (and capping it in Google) is far
+ * worse than keeping an all-skipped one active.
+ */
+const MAX_SKIPPED_OCCURRENCES = 366;
+
+/** The first occurrence after `from` that no exception skips, or null when the rule has none left
+ *  (see MAX_SKIPPED_OCCURRENCES for the capped case). */
+function firstLiveOccurrenceAfter(rule: RRule, exceptionDates: Set<string>, from: Date, skipsLeft = MAX_SKIPPED_OCCURRENCES): Date | null {
+    const next = rule.after(from, false);
+    if (!next || !exceptionDates.has(next.toISOString().slice(0, 10)) || skipsLeft === 0) {
+        return next;
+    }
+    return firstLiveOccurrenceAfter(rule, exceptionDates, next, skipsLeft - 1);
+}
+
+/**
+ * True when the rule produces no date from today on — however far past the horizon. A yearly
+ * birthday's next date is usually beyond the horizon: "nothing to generate yet" is not "over".
+ */
+function hasNoOccurrenceLeft(routine: StoredRoutine): boolean {
+    const rule = buildCalendarRule(routine.rrule, parseAnchorToUtcDate(routine.startDate ?? routine.createdTs));
+    const startOfToday = dayjs().startOf('day').subtract(1, 'ms').toDate();
+    return firstLiveOccurrenceAfter(rule, buildExceptionDateSet(routine), startOfToday) === null;
+}
+
+/** A calendar series is over when no live `calendar` item remains and the rule has no date left. */
+function isSeriesOver(routine: StoredRoutine, liveCalendarItems: StoredItem[]): boolean {
+    return liveCalendarItems.length === 0 && hasNoOccurrenceLeft(routine);
+}
+
+/**
+ * Read-only exhaustion check for the disposal path, which deactivates one-shot (`COUNT=1`) and
+ * otherwise-finished routines without invoking the generator. Shares `isSeriesOver` with
+ * `generateCalendarItemsToHorizon` so the two never disagree.
  */
 export async function isCalendarRoutineExhausted(db: IDBPDatabase<MyDB>, userId: string, routine: StoredRoutine): Promise<boolean> {
-    if (getValidFutureOccurrences(routine).length > 0) {
-        return false;
-    }
     const items = await db.getAllFromIndex('items', 'userId', userId);
-    return !items.some((i) => i.routineId === routine._id && i.status === 'calendar');
+    return isSeriesOver(
+        routine,
+        items.filter((i) => i.routineId === routine._id && i.status === 'calendar'),
+    );
 }
 
 /**
@@ -509,8 +538,8 @@ export async function generateCalendarItemsToHorizon(db: IDBPDatabase<MyDB>, use
     // items and no future occurrences is genuinely over, even if historical items remain.
     const liveCalendarItems = allRoutineItems.filter((i) => i.status === 'calendar');
 
-    // If the series is exhausted (no future occurrences at all), signal to the caller
-    if (validOccurrences.length === 0 && liveCalendarItems.length === 0) {
+    // If the series is over (no live item, no date left at all), signal to the caller
+    if (validOccurrences.length === 0 && isSeriesOver(routine, liveCalendarItems)) {
         throw new RruleExhaustedError(`rrule "${routine.rrule}" has no occurrences in the horizon`);
     }
 

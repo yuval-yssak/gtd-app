@@ -773,6 +773,39 @@ describe('calendar routine — clarifyToDone', () => {
         expect(updatedRoutine?.active).toBe(false);
     });
 
+    it("completing this year's birthday keeps a yearly routine active (next one is past the horizon)", async () => {
+        // The regression behind deactivated birthdays (and capped Google series): disposal saw no
+        // occurrence inside the 2-month horizon and called the series exhausted. The clock is pinned
+        // and the occurrence is yesterday so the check is TZ-independent (under TZ=UTC a
+        // today-dated occurrence sat inside the horizon and hid the bug).
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(dayjs.utc('2026-12-01T12:00:00Z').toDate());
+        try {
+            const routine: StoredRoutine = {
+                _id: crypto.randomUUID(),
+                userId: USER_ID,
+                title: 'Birthday',
+                routineType: 'calendar',
+                rrule: 'FREQ=YEARLY',
+                startDate: '2023-11-30',
+                template: {},
+                calendarItemTemplate: { allDay: true },
+                active: true,
+                createdTs: '2023-11-01T00:00:00.000Z',
+                updatedTs: '2023-11-01T00:00:00.000Z',
+            };
+            await db.put('routines', routine);
+            const item = await collectItem(db, USER_ID, { title: 'Birthday' });
+            const calItem = { ...item, status: 'calendar' as const, routineId: routine._id, allDay: true, timeStart: '2026-11-30', timeEnd: '2026-12-01' };
+
+            await clarifyToDone(db, calItem);
+
+            expect((await db.get('routines', routine._id))?.active).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('late-completion (done with timeStart far in the past) is a no-op on routine state', async () => {
         // Decoupled-disposal contract: done never adds a routineException and never extends the
         // horizon, regardless of how late the completion is. If the user wants to re-populate an

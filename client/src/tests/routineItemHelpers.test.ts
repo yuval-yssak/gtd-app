@@ -5,6 +5,7 @@ import {
     createNextRoutineItem,
     generateCalendarItemsToHorizon,
     getCalendarCompletionTiming,
+    isCalendarRoutineExhausted,
     planScheduleReconcile,
     RruleExhaustedError,
     reconcileFutureItemsWithSchedule,
@@ -413,6 +414,105 @@ describe('generateCalendarItemsToHorizon', () => {
         });
 
         await expect(generateCalendarItemsToHorizon(db, USER_ID, routine)).rejects.toThrow(RruleExhaustedError);
+    });
+
+    it('does not call a yearly series exhausted when its next date is past the horizon', async () => {
+        // A birthday's next occurrence is usually months away — beyond the default 2-month horizon.
+        // "Nothing to generate yet" is not "series over": treating it so deactivated the routine
+        // and capped its Google series.
+        const routine = buildCalendarRoutine({
+            rrule: 'FREQ=YEARLY',
+            createdTs: dayjs().add(6, 'month').startOf('day').toISOString(),
+            calendarItemTemplate: { allDay: true },
+        });
+
+        await expect(generateCalendarItemsToHorizon(db, USER_ID, routine)).resolves.toBeUndefined();
+        const items = (await db.getAllFromIndex('items', 'userId', USER_ID)).filter((i) => i.routineId === routine._id);
+        expect(items).toHaveLength(0);
+    });
+
+    it('the production shape: a years-old yearly birthday whose occurrence was yesterday is not over', async () => {
+        // Clock pinned so the UTC-day anchor and the local day agree in every TZ (a local-midnight
+        // anchor read as a UTC date hid this bug under TZ=UTC).
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(dayjs.utc('2026-12-01T12:00:00Z').toDate());
+        try {
+            const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY', startDate: '2023-11-30', calendarItemTemplate: { allDay: true } });
+            await db.put('items', {
+                _id: 'this-years-done',
+                userId: USER_ID,
+                status: 'done',
+                title: 'Birthday',
+                routineId: routine._id,
+                allDay: true,
+                timeStart: '2026-11-30',
+                timeEnd: '2026-12-01',
+                createdTs: '2026-11-01T00:00:00.000Z',
+                updatedTs: '2026-11-30T12:00:00.000Z',
+            });
+
+            await expect(generateCalendarItemsToHorizon(db, USER_ID, routine)).resolves.toBeUndefined();
+            expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not call a routine exhausted when its start date is past the horizon', async () => {
+        const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27', startDate: dayjs().add(11, 'month').format('YYYY-MM-DD') });
+
+        await expect(generateCalendarItemsToHorizon(db, USER_ID, routine)).resolves.toBeUndefined();
+    });
+
+    it('isCalendarRoutineExhausted is false for a yearly series whose next date is past the horizon', async () => {
+        const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY', createdTs: dayjs().add(6, 'month').startOf('day').toISOString() });
+
+        expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(false);
+    });
+
+    it('isCalendarRoutineExhausted is true when every remaining date is skipped', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(dayjs.utc('2026-12-01T12:00:00Z').toDate());
+        try {
+            const routine = buildCalendarRoutine({
+                rrule: 'FREQ=DAILY;COUNT=3',
+                startDate: '2026-12-02',
+                routineExceptions: ['2026-12-02', '2026-12-03', '2026-12-04'].map((date) => ({ date, type: 'skipped' as const })),
+            });
+
+            expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('isCalendarRoutineExhausted is true once a COUNT-bounded series has used its dates', async () => {
+        const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY;COUNT=2', createdTs: '2015-01-01T00:00:00.000Z' });
+
+        expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(true);
+    });
+
+    it('isCalendarRoutineExhausted is false while a live calendar item remains, even with no date left', async () => {
+        const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY;UNTIL=20200101T000000Z', createdTs: '2015-01-01T00:00:00.000Z' });
+        await db.put('items', {
+            _id: 'still-live',
+            userId: USER_ID,
+            status: 'calendar',
+            title: 'Weekly standup',
+            routineId: routine._id,
+            timeStart: dayjs().add(2, 'day').format('YYYY-MM-DDT09:00:00'),
+            timeEnd: dayjs().add(2, 'day').format('YYYY-MM-DDT09:30:00'),
+            createdTs: '2025-01-01T00:00:00.000Z',
+            updatedTs: '2025-01-01T00:00:00.000Z',
+        });
+
+        expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(false);
+    });
+
+    it('isCalendarRoutineExhausted is still true once the rule has no date left at all', async () => {
+        const routine = buildCalendarRoutine({ rrule: 'FREQ=YEARLY;UNTIL=20200101T000000Z', createdTs: '2015-01-01T00:00:00.000Z' });
+
+        expect(await isCalendarRoutineExhausted(db, USER_ID, routine)).toBe(true);
     });
 
     it('does not recreate a calendar item for a date whose item was marked done (matrix A8)', async () => {
