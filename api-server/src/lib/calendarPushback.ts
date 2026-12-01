@@ -1278,25 +1278,30 @@ async function pushExistingRoutineToGCal(snapshot: RoutineInterface, userId: str
 
 /** Creates a new GCal recurring event for a calendar routine that isn't linked yet. */
 async function pushNewRoutineToGCal(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<PushOutcome | undefined> {
-    if (snapshot.routineType !== 'calendar' || !snapshot.calendarIntegrationId) {
-        if (snapshot.routineType === 'calendar') {
-            console.warn(`[calendar-pushback] routine ${snapshot._id} is calendar type but has no calendarIntegrationId — skipping GCal push`);
-        }
+    if (snapshot.routineType !== 'calendar') {
         return undefined;
     }
-    const link: CalendarLink = { integrationId: snapshot.calendarIntegrationId, configId: snapshot.calendarSyncConfigId };
-    const ctx = await resolvePushContext(link, userId, buildProvider, { entityType: 'routine', entityId: snapshot._id });
+    // An unlinked routine (e.g. created over MCP / the public API) lands on the default calendar, like an unlinked item.
+    const ctx = await resolveRoutineCreateContext(snapshot, userId, buildProvider);
     if (!ctx) {
         return undefined;
     }
     return await pushRoutineToGCalWithContext(snapshot, ctx, userId);
 }
 
+/** The routine's stamped calendar when it names one, otherwise the user's default calendar. */
+async function resolveRoutineCreateContext(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<PushContext | null> {
+    if (!snapshot.calendarIntegrationId) {
+        return await resolveDefaultPushContext(userId, buildProvider);
+    }
+    const link: CalendarLink = { integrationId: snapshot.calendarIntegrationId, configId: snapshot.calendarSyncConfigId };
+    return await resolvePushContext(link, userId, buildProvider, { entityType: 'routine', entityId: snapshot._id });
+}
+
 /**
  * Creates a GCal recurring event for a calendar-type routine using a caller-supplied push context.
- * Used by the `Sync now` backfill path. Differs from `pushNewRoutineToGCal` in that the routine
- * does not need a pre-stamped `calendarIntegrationId` — the integration comes from the explicit
- * ctx, and `calendarIntegrationId` is written onto the routine as part of the link. Idempotent:
+ * Used by the `Sync now` backfill path and by `pushNewRoutineToGCal`, which resolves the ctx itself.
+ * `calendarIntegrationId` is written onto the routine as part of the link. Idempotent:
  * deterministic id collides with prior pushes on 409.
  */
 export async function pushRoutineToGCalWithContext(snapshot: RoutineInterface, ctx: PushContext, userId: string): Promise<PushOutcome> {

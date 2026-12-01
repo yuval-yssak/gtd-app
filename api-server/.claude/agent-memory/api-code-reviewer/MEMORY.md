@@ -142,3 +142,4 @@
 - [GCal terminal bucket too wide for silent give-ups](project_gcal_terminal_bucket_too_wide_for_stamping.md) — 'terminal' includes quota/scope 403s; fine for panel Dismiss, wrong for invisible stamp/skip
 - [Item sidecar cascade sites](project_item_sidecar_cascade_sites.md) — new per-item sidecar cascades miss scripts/deleteCloneRoutines + deleteCalendarItems; grep cascadeItemBriefRemoval
 - [Pushback is not transition-aware](project_pushback_not_transition_aware.md) — trash→trash edit re-runs Google delete/cancel; per-op gcalMeta policies undone by next op; batch hydrators read PRE-BATCH rows
+- [Routine create has no row-moved-on reconcile](project_routine_create_no_row_moved_on_reconcile.md) — edits during/just after a routine GCal create never reach Google; no routine carry-forward; unconditional stamp

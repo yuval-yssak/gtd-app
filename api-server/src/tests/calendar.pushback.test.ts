@@ -1120,7 +1120,44 @@ describe('calendar push-back — routines', () => {
         expect(createSpy).not.toHaveBeenCalled();
     });
 
-    it('skips calendar routines without calendarIntegrationId', async () => {
+    it('creates the series on the default calendar for a calendar routine created without a calendar link (MCP / public API)', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        const { integration, config } = await insertIntegrationWithConfig(userId);
+
+        const routine = makeRoutine(userId);
+        await routinesDAO.insertOne(routine);
+
+        const createSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'createRecurringEvent').mockResolvedValue('new-recurring-id');
+
+        const recordedOps = await maybePushToGCal(makeOp(userId, { entityType: 'routine', entityId: routine._id, snapshot: routine }), mockBuildProvider());
+
+        expect(createSpy).toHaveBeenCalledOnce();
+        const link = { calendarEventId: 'new-recurring-id', calendarIntegrationId: integration._id, calendarSyncConfigId: config._id };
+        expect(await routinesDAO.findByOwnerAndId(routine._id, userId)).toMatchObject(link);
+        // Other devices learn the link from this op — without it they keep an unlinked routine.
+        expect(recordedOps).toHaveLength(1);
+        const [linkOp] = recordedOps;
+        if (!linkOp) throw new Error('expected the link-stamp op');
+        expect(linkOp).toMatchObject({ entityType: 'routine', entityId: routine._id, opType: 'update', snapshot: link });
+    });
+
+    it("skips an unlinked calendar routine when the default calendar's integration is suspended", async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId, { status: 'suspended' });
+
+        const routine = makeRoutine(userId);
+        await routinesDAO.insertOne(routine);
+
+        const createSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'createRecurringEvent').mockResolvedValue('id');
+
+        await maybePushToGCal(makeOp(userId, { entityType: 'routine', entityId: routine._id, snapshot: routine }), mockBuildProvider());
+
+        expect(createSpy).not.toHaveBeenCalled();
+    });
+
+    it('skips calendar routines without calendarIntegrationId when no calendar is connected', async () => {
         const sessionCookie = await loginAsAlice();
         const userId = await getUserId(sessionCookie);
 

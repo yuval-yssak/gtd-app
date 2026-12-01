@@ -409,7 +409,7 @@ function assignOptionalArray<T extends object, K extends keyof T>(target: T, key
  * caller supplies `targetCalendar`, the target snapshot is stamped with Bob's
  * integration/syncConfig ids (no `calendarEventId`), so the create-leg op drives
  * `pushNewRoutineToGCal` to create a fresh series on Bob's calendar asynchronously. Without
- * `targetCalendar` the routine lands unlinked (today's behavior — Bob can link manually). His
+ * `targetCalendar` the same push creates the series on Bob's default calendar, if he has one. His
  * item stream is seeded immediately by `seedTargetRoutineItems` (first nextAction item /
  * calendar horizon fill). He does NOT inherit Alice's historical generated items — those are
  * intentionally left as trash on the source side.
@@ -523,7 +523,7 @@ async function persistRoutineMove(routine: RoutineInterface, params: ReassignPar
  * nextAction: same first-item bootstrap as POST /v1/routines.
  * calendar: idempotent horizon fill via `regenerateFutureRoutineItems`. The moved routine never
  * carries a `calendarEventId` at this point (persistRoutineMove strips it; a target series is
- * created asynchronously by pushback when `targetCalendar` was given), so no timeZone is needed
+ * created asynchronously by pushback), so no timeZone is needed
  * and the regen ops carry no instance ids; `suppressGCalPushback` mirrors the edit-propagation
  * path — the fresh items must not push events onto the target's GCal.
  */

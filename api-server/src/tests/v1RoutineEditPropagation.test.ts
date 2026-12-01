@@ -289,40 +289,61 @@ describe('PATCH /v1/routines — calendar item propagation', () => {
     });
 });
 
-describe('PATCH /v1/routines — GCal-linked calendar routine (pushback suppression)', () => {
-    /** Seed a fully-resolvable GCal link (integration + default sync config) so pushback's
-     *  `resolvePushContext` succeeds and the stubbed provider is actually reachable — without
-     *  these rows the per-instance branches bail on `!ctx` and the non-call assertions below
-     *  would pass vacuously. */
-    async function seedGCalLink(userId: string): Promise<void> {
-        const now = dayjs().toISOString();
-        const integration: CalendarIntegrationInterface = {
-            _id: 'integ-1',
-            user: userId,
-            provider: 'google',
-            accessToken: 'at',
-            refreshToken: 'rt',
-            tokenExpiry: now,
-            createdTs: now,
-            updatedTs: now,
-        };
-        // insertEncrypted (test-only) — the pushback path reads via findByOwnerAndIdDecrypted,
-        // which throws on plaintext tokens; a raw insertOne would silently kill the whole push.
-        await calendarIntegrationsDAO.insertEncrypted(integration);
-        const config: CalendarSyncConfigInterface = {
-            _id: 'cfg-1',
-            integrationId: 'integ-1',
-            user: userId,
-            calendarId: 'primary',
-            isDefault: true,
-            enabled: true,
-            timeZone: 'UTC',
-            createdTs: now,
-            updatedTs: now,
-        };
-        await calendarSyncConfigsDAO.insertOne(config);
-    }
+/** Seed a fully-resolvable GCal link (integration + default sync config) so pushback's
+ *  `resolvePushContext` succeeds and the stubbed provider is actually reachable — without
+ *  these rows the per-instance branches bail on `!ctx` and the non-call assertions below
+ *  would pass vacuously. */
+async function seedGCalLink(userId: string): Promise<void> {
+    const now = dayjs().toISOString();
+    const integration: CalendarIntegrationInterface = {
+        _id: 'integ-1',
+        user: userId,
+        provider: 'google',
+        accessToken: 'at',
+        refreshToken: 'rt',
+        tokenExpiry: now,
+        createdTs: now,
+        updatedTs: now,
+    };
+    // insertEncrypted (test-only) — the pushback path reads via findByOwnerAndIdDecrypted,
+    // which throws on plaintext tokens; a raw insertOne would silently kill the whole push.
+    await calendarIntegrationsDAO.insertEncrypted(integration);
+    const config: CalendarSyncConfigInterface = {
+        _id: 'cfg-1',
+        integrationId: 'integ-1',
+        user: userId,
+        calendarId: 'primary',
+        isDefault: true,
+        enabled: true,
+        timeZone: 'UTC',
+        createdTs: now,
+        updatedTs: now,
+    };
+    await calendarSyncConfigsDAO.insertOne(config);
+}
 
+describe('POST /v1/routines — unlinked calendar routine', () => {
+    it('creates the Google series on the default calendar right away and stamps the link', async () => {
+        const { userId, token } = await setup();
+        await seedGCalLink(userId);
+        const createRecurringEvent = vi.fn().mockResolvedValue('gcal-master-new');
+        const stubProvider = { createRecurringEvent, getCalendarTimeZone: vi.fn().mockResolvedValue('UTC') };
+        vi.spyOn(buildCalendarProviderModule, 'buildCalendarProvider').mockImplementation(() => stubProvider as never);
+
+        const created = await createRoutineViaApi(token, calendarBody);
+
+        await vi.waitFor(async () => {
+            expect(await routinesDAO.findByOwnerAndId(created._id, userId)).toMatchObject({
+                calendarEventId: 'gcal-master-new',
+                calendarIntegrationId: 'integ-1',
+                calendarSyncConfigId: 'cfg-1',
+            });
+        });
+        expect(createRecurringEvent).toHaveBeenCalledOnce();
+    });
+});
+
+describe('PATCH /v1/routines — GCal-linked calendar routine (pushback suppression)', () => {
     it('never layers per-instance overrides/cancellations on top of the master push during regen', async () => {
         const { userId, token } = await setup();
         await seedGCalLink(userId);
