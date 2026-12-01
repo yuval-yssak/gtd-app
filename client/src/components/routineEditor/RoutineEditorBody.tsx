@@ -988,6 +988,7 @@ export function RoutineEditorBody({
                 usage={entityUsage}
                 frequencyKey={`${routine?._id ?? 'new'}:${rruleSeedVersion}`}
                 disabled={isEndedCalendar}
+                fallbackAnchorDate={routine?.createdTs.slice(0, 10)}
             />
 
             <NotesSection

@@ -50,6 +50,18 @@ export function computeNextOccurrence(rruleStr: string, afterDate: Date, include
 }
 
 /**
+ * First occurrence on or after `fromDate` of a rule anchored at `dtstartDate` (both YYYY-MM-DD,
+ * read as UTC days like the generator does), or null when the rule has none left. The anchor
+ * matters for rules that take their day from DTSTART — a bare FREQ=YEARLY repeats on the start
+ * date, not on whatever day it is today.
+ */
+export function firstOccurrenceOnOrAfter(rruleStr: string, dtstartDate: string, fromDate: string): string | null {
+    const rule = parseRrule(rruleStr, dayjs.utc(dtstartDate).toDate());
+    const next = rule.after(dayjs.utc(fromDate).toDate(), true);
+    return next ? dayjs.utc(next).format('YYYY-MM-DD') : null;
+}
+
+/**
  * Infer floating-vs-fixed from an rrule string alone, for routines with no explicit
  * `recurrenceAnchor` stored (back-compat fallback — see `StoredRoutine.recurrenceAnchor`).
  * 'fixed' when the rule pins a day via BYMONTHDAY/BYDAY; 'floating' otherwise (including DAILY,

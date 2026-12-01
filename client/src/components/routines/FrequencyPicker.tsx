@@ -1,8 +1,8 @@
 import dayjs from 'dayjs';
 import { useState } from 'react';
-import { Chip, RadioGroup, type RadioOption, Text, TextField, ToggleGroup } from '../../designSystem';
+import { Chip, RadioGroup, type RadioOption, Select, type SelectOption, Text, TextField, ToggleGroup } from '../../designSystem';
 import { formatDisplayDate } from '../../lib/displayDate';
-import { computeNextOccurrence, deriveRecurrenceAnchor } from '../../lib/rruleUtils';
+import { deriveRecurrenceAnchor, firstOccurrenceOnOrAfter } from '../../lib/rruleUtils';
 import styles from './FrequencyPicker.module.css';
 
 type FreqMode = 'daily' | 'weekly' | 'monthly' | 'yearly';
@@ -16,6 +16,10 @@ interface FreqState {
     dayOfMonth: number;
     intervalMonths: number;
     recurrenceAnchor: RecurrenceAnchor;
+    // Yearly date (1-based). Both null = a bare FREQ=YEARLY, which repeats on the routine's start date.
+    yearMonth: number | null;
+    yearDay: number | null;
+    intervalYears: number;
 }
 
 const DAYS = [
@@ -56,6 +60,9 @@ export function parseToFreqState(rruleStr: string, recurrenceAnchor?: Recurrence
         dayOfMonth: 1,
         intervalMonths: 1,
         recurrenceAnchor: 'floating',
+        yearMonth: null,
+        yearDay: null,
+        intervalYears: 1,
     };
     if (!rruleStr) return defaults;
     const parts = rruleStr.toUpperCase().split(';');
@@ -63,7 +70,9 @@ export function parseToFreqState(rruleStr: string, recurrenceAnchor?: Recurrence
     const interval = parseInt(get('INTERVAL') ?? '1', 10);
     const freq = get('FREQ');
     const anchor = recurrenceAnchor ?? deriveRecurrenceAnchor(rruleStr);
-    if (freq === 'YEARLY') return { ...defaults, mode: 'yearly', recurrenceAnchor: anchor };
+    if (freq === 'YEARLY') {
+        return { ...defaults, mode: 'yearly', recurrenceAnchor: anchor, intervalYears: interval, ...parseYearlyDate(get('BYMONTH'), get('BYMONTHDAY')) };
+    }
     if (freq === 'MONTHLY') {
         return {
             ...defaults,
@@ -85,11 +94,25 @@ export function parseToFreqState(rruleStr: string, recurrenceAnchor?: Recurrence
     return { ...defaults, mode: 'daily', intervalDays: interval };
 }
 
+/** Month + day only as a pair: a rule pinning just one of them is kept bare rather than half-shown. */
+function parseYearlyDate(month: string | undefined, day: string | undefined): Pick<FreqState, 'yearMonth' | 'yearDay'> {
+    if (month === undefined || day === undefined) {
+        return { yearMonth: null, yearDay: null };
+    }
+    return { yearMonth: parseInt(month, 10), yearDay: parseInt(day, 10) };
+}
+
+function buildYearlyRrule(state: FreqState): string {
+    const date = state.yearMonth !== null && state.yearDay !== null ? `;BYMONTH=${state.yearMonth};BYMONTHDAY=${state.yearDay}` : '';
+    const intervalSuffix = state.intervalYears > 1 ? `;INTERVAL=${state.intervalYears}` : '';
+    return `FREQ=YEARLY${date}${intervalSuffix}`;
+}
+
 // Exported for unit tests.
 export function buildRrule(state: FreqState): string {
     switch (state.mode) {
         case 'yearly':
-            return 'FREQ=YEARLY';
+            return buildYearlyRrule(state);
         case 'monthly': {
             const intervalSuffix = state.intervalMonths > 1 ? `;INTERVAL=${state.intervalMonths}` : '';
             if (state.recurrenceAnchor === 'floating') {
@@ -112,21 +135,35 @@ export function buildRrule(state: FreqState): string {
     }
 }
 
-function NextDuePreview({ rrule }: { rrule: string }) {
-    try {
-        const next = computeNextOccurrence(rrule, dayjs().toDate());
-        return (
-            <Text variant="caption" tone="secondary" className={styles.preview}>
-                Next due: {formatDisplayDate(dayjs(next), 'ddd, MMM D')}
-            </Text>
-        );
-    } catch {
+/**
+ * The date the "Next due" line shows: the first occurrence on or after today, never before the
+ * start date, with the rule anchored on the start date (a bare yearly rule repeats on it).
+ * Exported for unit tests.
+ */
+export function nextDueDate(rrule: string, startDate: string | undefined, today: string, recurrenceAnchor: RecurrenceAnchor = 'fixed'): string | null {
+    const from = startDate && startDate > today ? startDate : today;
+    // A floating routine is due relative to completion, so its rule runs from the first possible day.
+    const dtstart = recurrenceAnchor === 'floating' ? from : (startDate ?? today);
+    return firstOccurrenceOnOrAfter(rrule, dtstart, from);
+}
+
+function NextDuePreview({ rrule, startDate, recurrenceAnchor }: { rrule: string; startDate: string | undefined; recurrenceAnchor: RecurrenceAnchor }) {
+    const next = nextDueDate(rrule, startDate, dayjs().format('YYYY-MM-DD'), recurrenceAnchor);
+    if (!next) {
         return null;
     }
+    return (
+        <Text variant="caption" tone="secondary" className={styles.preview} data-testid="frequencyNextDue">
+            Next due: {formatDisplayDate(dayjs(next), 'ddd, MMM D')}
+        </Text>
+    );
 }
 
 interface Props {
     value: string; // rrule string
+    /** The date the schedule is anchored on (YYYY-MM-DD): the start date, else the routine's creation day.
+     *  Anchors the preview; a yearly rule without its own date repeats on it. */
+    startDate?: string | undefined;
     recurrenceAnchor?: RecurrenceAnchor; // the routine's stored value — falls back to deriving from `value` when unset
     onChange: (rrule: string, recurrenceAnchor: RecurrenceAnchor) => void;
     disabled?: boolean;
@@ -135,7 +172,7 @@ interface Props {
 const FREQ_MODES = ['daily', 'weekly', 'monthly', 'yearly'] as const satisfies readonly FreqMode[];
 const MODE_OPTIONS: RadioOption<FreqMode>[] = FREQ_MODES.map((mode) => ({ value: mode, label: MODE_LABELS[mode], 'data-testid': `${mode}FrequencyOption` }));
 
-export function FrequencyPicker({ value, recurrenceAnchor, onChange, disabled }: Props) {
+export function FrequencyPicker({ value, startDate, recurrenceAnchor, onChange, disabled }: Props) {
     const [state, setState] = useState<FreqState>(() => parseToFreqState(value, recurrenceAnchor));
 
     // Functional updater: rapid successive clicks (toggle Mon, then Tue before React flushes)
@@ -170,8 +207,9 @@ export function FrequencyPicker({ value, recurrenceAnchor, onChange, disabled }:
             />
             {/* After the group, not inside it: the day chips and the anchor toggle would otherwise sit
                 in the radio group's arrow-key roving focus. */}
-            <SubFields mode={state.mode} state={state} onUpdate={update} onToggleDay={toggleDay} disabled={disabled ?? false} />
-            <NextDuePreview rrule={currentRrule} />
+            <SubFields mode={state.mode} state={state} startDate={startDate} onUpdate={update} onToggleDay={toggleDay} disabled={disabled ?? false} />
+            {/* Yearly has no floating form: a bare yearly rule repeats on its anchor date. */}
+            <NextDuePreview rrule={currentRrule} startDate={startDate} recurrenceAnchor={state.mode === 'yearly' ? 'fixed' : state.recurrenceAnchor} />
         </fieldset>
     );
 }
@@ -179,6 +217,7 @@ export function FrequencyPicker({ value, recurrenceAnchor, onChange, disabled }:
 interface SubFieldsProps {
     mode: FreqMode;
     state: FreqState;
+    startDate: string | undefined;
     onUpdate: (patch: Partial<FreqState>) => void;
     onToggleDay: (key: string) => void;
     disabled: boolean;
@@ -236,10 +275,11 @@ interface IntervalFieldProps {
     min: number;
     max?: number | undefined;
     onValueChange: (value: number) => void;
+    disabled: boolean;
 }
 
 /** "Every [n] days": a narrow number field read in line with the words around it. */
-function IntervalField({ before, after, label, value, min, max, onValueChange }: IntervalFieldProps) {
+function IntervalField({ before, after, label, value, min, max, onValueChange, disabled }: IntervalFieldProps) {
     const clamp = (raw: number) => Math.min(max ?? Number.POSITIVE_INFINITY, Math.max(min, raw || min));
     return (
         <div className={styles.inlineRow}>
@@ -250,6 +290,7 @@ function IntervalField({ before, after, label, value, min, max, onValueChange }:
                 type="number"
                 size="sm"
                 className={styles.narrowInput}
+                disabled={disabled}
                 value={value}
                 onChange={(e) => onValueChange(clamp(parseInt(e.target.value, 10)))}
                 inputProps={{ min, ...(max !== undefined ? { max } : {}), 'aria-label': label, 'data-testid': 'frequencyIntervalInput' }}
@@ -261,15 +302,20 @@ function IntervalField({ before, after, label, value, min, max, onValueChange }:
     );
 }
 
-function SubFields({ mode, state, onUpdate, onToggleDay, disabled }: SubFieldsProps) {
+function SubFields({ mode, state, startDate, onUpdate, onToggleDay, disabled }: SubFieldsProps) {
     if (mode === 'yearly') {
-        return null;
+        return (
+            <div className={styles.subFields}>
+                <YearlyDateFields state={state} startDate={startDate} onUpdate={onUpdate} disabled={disabled} />
+            </div>
+        );
     }
 
     return (
         <div className={styles.subFields}>
             {mode === 'daily' && (
                 <IntervalField
+                    disabled={disabled}
                     before="Every"
                     after="days"
                     label="Interval in days"
@@ -296,6 +342,7 @@ function SubFields({ mode, state, onUpdate, onToggleDay, disabled }: SubFieldsPr
                         </div>
                     )}
                     <IntervalField
+                        disabled={disabled}
                         before="Every"
                         after="week(s)"
                         label="Interval in weeks"
@@ -310,6 +357,7 @@ function SubFields({ mode, state, onUpdate, onToggleDay, disabled }: SubFieldsPr
                     <RecurrenceAnchorToggle mode="monthly" state={state} onUpdate={onUpdate} disabled={disabled} />
                     {state.recurrenceAnchor === 'fixed' && (
                         <IntervalField
+                            disabled={disabled}
                             before="Day"
                             after="of the month"
                             label="Day of the month"
@@ -320,6 +368,7 @@ function SubFields({ mode, state, onUpdate, onToggleDay, disabled }: SubFieldsPr
                         />
                     )}
                     <IntervalField
+                        disabled={disabled}
                         before="Every"
                         after="month(s)"
                         label="Interval in months"
@@ -329,6 +378,65 @@ function SubFields({ mode, state, onUpdate, onToggleDay, disabled }: SubFieldsPr
                     />
                 </>
             )}
+        </div>
+    );
+}
+
+/** The start date's (or today's) month and day — what a yearly rule without its own date repeats on. */
+function anchorMonthDay(startDate: string | undefined) {
+    const anchor = startDate ? dayjs(startDate) : dayjs();
+    return { yearMonth: anchor.month() + 1, yearDay: anchor.date() };
+}
+
+/** Days in `month` in a leap year, so 29 February stays pickable for a birthday. */
+function maxDayOf(month: number): number {
+    return dayjs(`2024-${String(month).padStart(2, '0')}-01`).daysInMonth();
+}
+
+const MONTH_OPTIONS: SelectOption<string>[] = Array.from({ length: 12 }, (_, index) => ({
+    value: String(index + 1),
+    label: dayjs().month(index).format('MMMM'),
+}));
+
+interface YearlyDateFieldsProps {
+    state: FreqState;
+    startDate: string | undefined;
+    onUpdate: (patch: Partial<FreqState>) => void;
+    disabled: boolean;
+}
+
+/**
+ * "On [Month] [day]". A bare yearly rule shows its anchor's month and day — live, so it follows a
+ * start date set afterwards — and stays bare until one of them is changed; then both are written,
+ * so the rule never pins half a date.
+ */
+function YearlyDateFields({ state, startDate, onUpdate, disabled }: YearlyDateFieldsProps) {
+    const anchor = anchorMonthDay(startDate);
+    const month = state.yearMonth ?? anchor.yearMonth;
+    const day = state.yearDay ?? anchor.yearDay;
+    const pinDate = (yearMonth: number, yearDay: number) => onUpdate({ yearMonth, yearDay: Math.min(yearDay, maxDayOf(yearMonth)) });
+    return (
+        <div className={styles.inlineRow}>
+            <Text as="span" variant="bodySm">
+                On
+            </Text>
+            <Select
+                aria-label="Month"
+                value={String(month)}
+                options={MONTH_OPTIONS}
+                onValueChange={(next) => pinDate(parseInt(next, 10), day)}
+                disabled={disabled}
+                data-testid="yearlyMonthSelect"
+            />
+            <TextField
+                type="number"
+                size="sm"
+                className={styles.narrowInput}
+                disabled={disabled}
+                value={day}
+                onChange={(e) => pinDate(month, Math.max(1, parseInt(e.target.value, 10) || 1))}
+                inputProps={{ min: 1, max: maxDayOf(month), 'aria-label': 'Day of the month', 'data-testid': 'yearlyDayInput' }}
+            />
         </div>
     );
 }

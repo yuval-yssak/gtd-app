@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRrule, computeToggledDays, parseToFreqState } from '../components/routines/FrequencyPicker';
+import { buildRrule, computeToggledDays, nextDueDate, parseToFreqState } from '../components/routines/FrequencyPicker';
 
 describe('computeToggledDays', () => {
     it('adds a day that is not currently selected', () => {
@@ -90,5 +90,59 @@ describe('parseToFreqState — recurrenceAnchor round-trip', () => {
 
     it('parses dayOfMonth from BYMONTHDAY only when fixed', () => {
         expect(parseToFreqState('FREQ=MONTHLY;BYMONTHDAY=22', 'fixed').dayOfMonth).toBe(22);
+    });
+});
+
+describe('yearly frequency — month and day', () => {
+    it('round-trips FREQ=YEARLY;BYMONTH;BYMONTHDAY instead of dropping the date', () => {
+        expect(buildRrule(parseToFreqState('FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27'))).toBe('FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27');
+    });
+
+    it('keeps a bare FREQ=YEARLY bare (it repeats on the start date)', () => {
+        expect(buildRrule(parseToFreqState('FREQ=YEARLY'))).toBe('FREQ=YEARLY');
+    });
+
+    it('keeps INTERVAL on a yearly rule', () => {
+        expect(buildRrule(parseToFreqState('FREQ=YEARLY;INTERVAL=2;BYMONTH=3;BYMONTHDAY=1'))).toBe('FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=1;INTERVAL=2');
+    });
+
+    it('parses the month and day it shows', () => {
+        expect(parseToFreqState('FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27')).toMatchObject({ mode: 'yearly', yearMonth: 11, yearDay: 27 });
+        expect(parseToFreqState('FREQ=YEARLY')).toMatchObject({ mode: 'yearly', yearMonth: null, yearDay: null });
+    });
+});
+
+describe('nextDueDate — the "Next due" preview', () => {
+    const today = '2026-12-01';
+
+    it('a yearly date rule whose start date is next year shows that date, not today a year on', () => {
+        expect(nextDueDate('FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27', '2027-11-27', today)).toBe('2027-11-27');
+    });
+
+    it('a yearly date rule without a start date shows its next date', () => {
+        expect(nextDueDate('FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=27', undefined, today)).toBe('2027-11-27');
+        expect(nextDueDate('FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=5', undefined, today)).toBe('2026-12-05');
+    });
+
+    it('a bare yearly rule repeats on its start date', () => {
+        expect(nextDueDate('FREQ=YEARLY', '2016-12-05', today)).toBe('2026-12-05');
+    });
+
+    it('a rule that starts later never shows a date before its start', () => {
+        expect(nextDueDate('FREQ=DAILY', '2026-12-10', today)).toBe('2026-12-10');
+    });
+
+    it('a started daily rule is due today', () => {
+        expect(nextDueDate('FREQ=DAILY', undefined, today)).toBe('2026-12-01');
+    });
+
+    it('a floating routine with a past start date is due from today, not snapped to the start weekday', () => {
+        // 2026-11-02 is a Monday; today (2026-12-01) is a Tuesday.
+        expect(nextDueDate('FREQ=WEEKLY', '2026-11-02', today, 'floating')).toBe('2026-12-01');
+        expect(nextDueDate('FREQ=WEEKLY', '2026-11-02', today, 'fixed')).toBe('2026-12-07');
+    });
+
+    it('returns null for a rule with nothing left', () => {
+        expect(nextDueDate('FREQ=DAILY;UNTIL=20200101T000000Z', undefined, today)).toBeNull();
     });
 });

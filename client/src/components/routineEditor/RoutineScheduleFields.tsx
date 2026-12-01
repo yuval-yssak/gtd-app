@@ -27,6 +27,8 @@ export interface RoutineScheduleFieldsProps {
     frequencyKey: string;
     /** Ended calendar routines lock every schedule field (title/notes stay editable in the host). */
     disabled?: boolean;
+    /** The day an existing routine's schedule falls back to when it has no start date (its creation day). */
+    fallbackAnchorDate?: string | undefined;
 }
 
 const ROUTINE_TYPE_OPTIONS: ToggleOption<FormState['routineType']>[] = [
@@ -61,6 +63,7 @@ export function RoutineScheduleFields({
     usage,
     frequencyKey,
     disabled = false,
+    fallbackAnchorDate,
 }: RoutineScheduleFieldsProps) {
     function toggleWorkContext(id: string) {
         const ids = form.workContextIds.includes(id) ? form.workContextIds.filter((x) => x !== id) : [...form.workContextIds, id];
@@ -90,6 +93,7 @@ export function RoutineScheduleFields({
                 <FrequencyPicker
                     key={frequencyKey}
                     value={form.rrule}
+                    startDate={form.startDate || fallbackAnchorDate}
                     recurrenceAnchor={form.recurrenceAnchor}
                     onChange={(rrule, recurrenceAnchor) => onPatch({ rrule, recurrenceAnchor })}
                     disabled={disabled}

@@ -26,6 +26,11 @@ describe('FrequencyPicker disabled', () => {
         }
     });
 
+    it('locks the interval number field too', () => {
+        render(<FrequencyPicker value="FREQ=DAILY;INTERVAL=3" onChange={vi.fn()} disabled />);
+        expect(screen.getByTestId('frequencyIntervalInput')).toHaveProperty('disabled', true);
+    });
+
     it('locks the floating/fixed anchor toggle too', () => {
         render(<FrequencyPicker value="FREQ=WEEKLY;BYDAY=MO" onChange={vi.fn()} disabled />);
         expect(screen.getByTestId('recurrenceAnchorFixed').hasAttribute('data-disabled')).toBe(true);
