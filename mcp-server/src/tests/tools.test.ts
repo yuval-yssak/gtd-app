@@ -144,6 +144,20 @@ describe('item tools', () => {
         expect(call.query).toMatchObject({ view: 'compact', workContextId: 'home-id,anywhere-id' });
     });
 
+    it('done_list_items sends energy levels as one comma-separated filter and maxTime as minutes, to find quick tasks', async () => {
+        const { api, calls } = makeFakeApi({ items: [] });
+        await t.listItems.handler({ energy: ['low', 'medium'], maxTime: 5 }, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.query).toMatchObject({ energy: 'low,medium', maxTime: 5 });
+    });
+
+    it('done_list_items only accepts known energy levels and a non-negative maxTime', () => {
+        expect(t.listItems.inputSchema.energy.safeParse(['huge']).success).toBe(false);
+        expect(t.listItems.inputSchema.energy.safeParse([]).success).toBe(false);
+        expect(t.listItems.inputSchema.maxTime.safeParse(-1).success).toBe(false);
+    });
+
     it('done_list_items only accepts full or compact as a view', () => {
         expect(t.listItems.inputSchema.view.safeParse('tiny').success).toBe(false);
     });

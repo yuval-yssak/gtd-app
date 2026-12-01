@@ -25,7 +25,8 @@ import { TRASH_GOOGLE_NOTICES, type TrashGoogleEffect } from '../../lib/trashGoo
 import { hasAtLeastOne } from '../../lib/typeUtils.js';
 import { localDateInTimezone, resolveUserTimezone } from '../../lib/userTimezone.js';
 import { STATUS_FIELD_MATRIX, STATUS_SPECIFIC_FIELD_LIST } from '../../schemas/operations/item.js';
-import { type ItemBriefInterface, type ItemInterface, ItemStatus } from '../../types/entities.js';
+import { energySchema } from '../../schemas/operations/shared.js';
+import { type EnergyLevel, type ItemBriefInterface, type ItemInterface, ItemStatus } from '../../types/entities.js';
 import { type PublicItem, presentCompactItem, presentItem } from './projections/item.js';
 
 // 24h content-dedupe window: covers retries / double-taps without collapsing genuine recurring
@@ -345,6 +346,10 @@ interface ListQuery {
     briefState?: BriefState;
     /** Any-of match on `workContextIds` — "home or anywhere" in one read. */
     workContextIds?: string[];
+    /** Any-of match on `energy`; items with no energy never match. */
+    energies?: EnergyLevel[];
+    /** `time` (minutes) at most this; items with no estimate never match. */
+    maxTime?: number;
     /** `full` (default): every public field + brief. `compact`: the scan fields only (`presentCompactItem`). */
     view: ListView;
 }
@@ -364,7 +369,9 @@ type ListQueryError = {
         | 'invalid_calendar_event_id'
         | 'invalid_sort'
         | 'invalid_view'
-        | 'invalid_work_context_id';
+        | 'invalid_work_context_id'
+        | 'invalid_energy'
+        | 'invalid_max_time';
     message: string;
 };
 
@@ -447,6 +454,50 @@ function parseWorkContextIdsParam(raw: string | null): ListParamResult<string[] 
     return { ok: true, value: ids };
 }
 
+/** `energy=low,medium` → the levels (any-of); absent → no filter. Naming no level, or an unknown one, is refused. */
+function parseEnergiesParam(raw: string | null): ListParamResult<EnergyLevel[] | undefined> {
+    if (raw === null) {
+        return { ok: true, value: undefined };
+    }
+    const energies = raw
+        .split(',')
+        .map((level) => level.trim())
+        .filter((level) => level !== '')
+        .map((level) => energySchema.safeParse(level));
+    const levels = energies.flatMap((parsed) => (parsed.success ? [parsed.data] : []));
+    if (!hasAtLeastOne(levels) || levels.length !== energies.length) {
+        return { ok: false, error: { code: 'invalid_energy', message: `energy must list one or more of: ${energySchema.options.join(', ')}` } };
+    }
+    return { ok: true, value: levels };
+}
+
+/** `maxTime=5` → a non-negative finite number of minutes; absent → no filter. */
+function parseMaxTimeParam(raw: string | null): ListParamResult<number | undefined> {
+    if (raw === null) {
+        return { ok: true, value: undefined };
+    }
+    // Plain decimal minutes only: Number() alone would read '' as 0 and accept '0x10' or '1e2'.
+    if (!/^\d+(\.\d+)?$/.test(raw)) {
+        return { ok: false, error: { code: 'invalid_max_time', message: 'maxTime must be a non-negative number of minutes' } };
+    }
+    return { ok: true, value: Number(raw) };
+}
+
+/** The "what can I do right now" filters: how much energy and how many minutes the task asks for. */
+function parseEffortParams(url: URL): ListParamResult<Pick<ListQuery, 'energies' | 'maxTime'>> {
+    const energies = parseEnergiesParam(url.searchParams.get('energy'));
+    if (!energies.ok) {
+        return energies;
+    }
+    const maxTime = parseMaxTimeParam(url.searchParams.get('maxTime'));
+    if (!maxTime.ok) {
+        return maxTime;
+    }
+    const energyFilter = energies.value ? { energies: energies.value } : {};
+    const timeFilter = maxTime.value !== undefined ? { maxTime: maxTime.value } : {};
+    return { ok: true, value: { ...energyFilter, ...timeFilter } };
+}
+
 /** `calendarEventId=` must be non-blank when present; absent → no filter. */
 function parseCalendarEventIdParam(raw: string | null): ListParamResult<string | undefined> {
     if (raw === null) {
@@ -493,6 +544,10 @@ function parseListQuery(url: URL): ListParamResult<ListQuery> {
     if (!workContextIds.ok) {
         return workContextIds;
     }
+    const effort = parseEffortParams(url);
+    if (!effort.ok) {
+        return effort;
+    }
     const q = url.searchParams.get('q') ?? undefined;
     const since = url.searchParams.get('since') || undefined;
     return {
@@ -508,6 +563,7 @@ function parseListQuery(url: URL): ListParamResult<ListQuery> {
             ...(briefState.value ? { briefState: briefState.value } : {}),
             ...(calendarEventId.value ? { calendarEventId: calendarEventId.value } : {}),
             ...(workContextIds.value ? { workContextIds: workContextIds.value } : {}),
+            ...effort.value,
         },
     };
 }
@@ -680,6 +736,8 @@ function buildListFilter(userId: string, query: ListQuery): Filter<ItemInterface
     const clauses = [
         ...(query.calendarEventId ? [calendarEventClause(query.calendarEventId)] : []),
         ...(query.workContextIds ? [{ workContextIds: { $in: query.workContextIds } }] : []),
+        ...(query.energies ? [{ energy: { $in: query.energies } }] : []),
+        ...(query.maxTime !== undefined ? [{ time: { $lte: query.maxTime } }] : []),
         ...(query.q ? [searchClause(query.q)] : []),
         ...(query.cursor?.kind === 'updated' ? [cursorClause(query.cursor)] : []),
     ];

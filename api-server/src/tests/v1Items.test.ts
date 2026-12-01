@@ -310,9 +310,22 @@ interface SeedItemOptions {
     updatedTs?: string;
     createdTs?: string;
     workContextIds?: string[];
+    energy?: ItemInterface['energy'];
+    time?: number;
 }
 
-async function seedItem({ userId, id, title = 't', notes, status = 'inbox', updatedTs, createdTs, workContextIds }: SeedItemOptions): Promise<ItemInterface> {
+async function seedItem({
+    userId,
+    id,
+    title = 't',
+    notes,
+    status = 'inbox',
+    updatedTs,
+    createdTs,
+    workContextIds,
+    energy,
+    time,
+}: SeedItemOptions): Promise<ItemInterface> {
     const _id = id ?? crypto.randomUUID();
     const now = dayjs().toISOString();
     const item: ItemInterface = {
@@ -324,15 +337,17 @@ async function seedItem({ userId, id, title = 't', notes, status = 'inbox', upda
         updatedTs: updatedTs ?? now,
         ...(notes !== undefined ? { notes } : {}),
         ...(workContextIds ? { workContextIds } : {}),
+        ...(energy ? { energy } : {}),
+        ...(time !== undefined ? { time } : {}),
     };
     await db.collection('items').insertOne(item as never);
     return item;
 }
 
+const titlesOf = (body: { items: PublicItem[] }) => body.items.map((i) => i.title);
+
 // A voice client (or any reader whose tool output is cut off) loses whatever the response puts last.
 describe('GET /v1/items — paging that survives a truncated reader', () => {
-    const titlesOf = (body: { items: PublicItem[] }) => body.items.map((i) => i.title);
-
     async function seedTimeline(userId: string, count: number, extra: Partial<SeedItemOptions> = {}): Promise<void> {
         for (let i = 0; i < count; i++) {
             await seedItem({ userId, title: `t${i}`, updatedTs: dayjs('2024-01-01T00:00:00.000Z').add(i, 'minute').toISOString(), ...extra });
@@ -459,6 +474,89 @@ describe('GET /v1/items — paging that survives a truncated reader', () => {
             const res = await callApi({ method: 'GET', path: `/v1/items?workContextId=${raw}`, token: plaintext });
             expect(res.status).toBe(400);
             expect(((await res.json()) as { code: string }).code).toBe('invalid_work_context_id');
+        }
+    });
+});
+
+describe('GET /v1/items — energy and time filters', () => {
+    async function codeOf(path: string, token: string) {
+        const res = await callApi({ method: 'GET', path, token });
+        return { status: res.status, code: ((await res.json()) as { code: string }).code };
+    }
+
+    it('energy keeps items whose energy is ANY of the listed levels', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: 'low', status: 'nextAction', energy: 'low' });
+        await seedItem({ userId, title: 'medium', status: 'nextAction', energy: 'medium' });
+        await seedItem({ userId, title: 'high', status: 'nextAction', energy: 'high' });
+        await seedItem({ userId, title: 'unrated', status: 'nextAction' });
+
+        const body = (await (await callApi({ method: 'GET', path: '/v1/items?energy=low,medium', token: plaintext })).json()) as {
+            items: PublicItem[];
+            total: number;
+        };
+
+        expect(titlesOf(body).sort()).toEqual(['low', 'medium']);
+        expect(body.total).toBe(2);
+    });
+
+    it('maxTime keeps items estimated at that many minutes or fewer, leaving out items with no estimate', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: '2 min', status: 'nextAction', time: 2 });
+        await seedItem({ userId, title: '5 min', status: 'nextAction', time: 5 });
+        await seedItem({ userId, title: '15 min', status: 'nextAction', time: 15 });
+        await seedItem({ userId, title: 'no estimate', status: 'nextAction' });
+
+        const body = (await (await callApi({ method: 'GET', path: '/v1/items?maxTime=5', token: plaintext })).json()) as { items: PublicItem[] };
+
+        expect(titlesOf(body).sort()).toEqual(['2 min', '5 min']);
+    });
+
+    it('energy and maxTime combine with each other and with the other filters', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: 'quick low home', status: 'nextAction', energy: 'low', time: 5, workContextIds: ['home'] });
+        await seedItem({ userId, title: 'quick high home', status: 'nextAction', energy: 'high', time: 5, workContextIds: ['home'] });
+        await seedItem({ userId, title: 'long low home', status: 'nextAction', energy: 'low', time: 60, workContextIds: ['home'] });
+        await seedItem({ userId, title: 'quick low office', status: 'nextAction', energy: 'low', time: 5, workContextIds: ['office'] });
+
+        const path = '/v1/items?status=nextAction&energy=low&maxTime=10&workContextId=home&sort=priority';
+        const body = (await (await callApi({ method: 'GET', path, token: plaintext })).json()) as { items: PublicItem[]; total: number };
+
+        expect(titlesOf(body)).toEqual(['quick low home']);
+        expect(body.total).toBe(1);
+    });
+
+    it('ignores empty segments in energy, like workContextId does', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: 'low', status: 'nextAction', energy: 'low' });
+        await seedItem({ userId, title: 'high', status: 'nextAction', energy: 'high' });
+
+        const body = (await (await callApi({ method: 'GET', path: '/v1/items?energy=low,', token: plaintext })).json()) as { items: PublicItem[] };
+
+        expect(titlesOf(body)).toEqual(['low']);
+    });
+
+    it('accepts a fractional maxTime', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: '2 min', status: 'nextAction', time: 2 });
+        await seedItem({ userId, title: '3 min', status: 'nextAction', time: 3 });
+
+        const body = (await (await callApi({ method: 'GET', path: '/v1/items?maxTime=2.5', token: plaintext })).json()) as { items: PublicItem[] };
+
+        expect(titlesOf(body)).toEqual(['2 min']);
+    });
+
+    it('rejects an unknown or blank energy with invalid_energy', async () => {
+        const { plaintext } = await newUserWithToken();
+        for (const raw of ['', ',', '%20', 'huge', 'low,huge']) {
+            expect(await codeOf(`/v1/items?energy=${raw}`, plaintext)).toEqual({ status: 400, code: 'invalid_energy' });
+        }
+    });
+
+    it('rejects a maxTime that is not a non-negative number of minutes with invalid_max_time', async () => {
+        const { plaintext } = await newUserWithToken();
+        for (const raw of ['', '%20', 'five', '-1', 'Infinity', '5abc', '0x10', '1e2']) {
+            expect(await codeOf(`/v1/items?maxTime=${raw}`, plaintext)).toEqual({ status: 400, code: 'invalid_max_time' });
         }
     });
 });

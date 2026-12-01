@@ -86,7 +86,7 @@ const listItems = defineTool({
         'across all pages; absent under `briefState`), then `items`. To page, pass `nextCursor` back verbatim as `cursor` ' +
         'with the same `sort` — it is opaque: never build or edit one. Full items carry their whole `notes`, so a list of ' +
         'them is long; to scan, count or pick items pass `view: "compact"` (no notes or brief) and a small `limit`, then ' +
-        `done_get_item for the ones you need in full. Narrow to work contexts with \`workContextId\`. ${BRIEF_FIELD_DESCRIPTION} ` +
+        `done_get_item for the ones you need in full. Narrow to work contexts with \`workContextId\`, and to quick or low-effort tasks with \`maxTime\` and \`energy\` (e.g. \`status: "nextAction", maxTime: 5\`). ${BRIEF_FIELD_DESCRIPTION} ` +
         'Filter by `briefState` to sweep items that still need a brief (`none` excludes items the server deliberately ' +
         'declined to brief because their notes were too short; ask for `declined` to list the ones it declined). ' +
         'The filter is applied per page, so a page can come back short or empty while `nextCursor` is still present; ' +
@@ -125,6 +125,16 @@ const listItems = defineTool({
             .min(1)
             .optional()
             .describe('Comma-separated work-context ids (from done_list_work_contexts). Keeps items in ANY of them, e.g. home or anywhere.'),
+        energy: z
+            .array(z.enum(['low', 'medium', 'high']))
+            .min(1)
+            .optional()
+            .describe('Keeps items whose energy is ANY of these levels, e.g. ["low"] when tired. Items with no energy set are left out.'),
+        maxTime: z
+            .number()
+            .nonnegative()
+            .optional()
+            .describe('Keeps items estimated at this many minutes or fewer, e.g. 5 for quick tasks. Items with no time estimate are left out.'),
         account: accountSchema,
     },
     handler: async (args, api) =>
@@ -142,6 +152,8 @@ const listItems = defineTool({
                 calendarEventId: args.calendarEventId,
                 view: args.view,
                 workContextId: args.workContextId,
+                energy: args.energy?.join(','),
+                maxTime: args.maxTime,
                 // The /v1 default stays `updated` for existing integrations; the MCP defaults to the order the user sees.
                 sort: args.sort ?? 'priority',
             },
