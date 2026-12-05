@@ -93,6 +93,32 @@ function buildRecurringSeriesTiming(
 }
 
 /**
+ * The events.patch body for a series master: only the fields Done owns. events.update would replace
+ * the whole event and wipe what the user set in Google (reminders, Free/Busy, colour, location).
+ * The description is always sent (emptied when the notes are gone) because Done owns it too.
+ */
+export function buildRecurringSeriesPatch(routine: RoutineInterface, timeZone: string) {
+    const template = routine.calendarItemTemplate;
+    if (!template) {
+        throw new Error(`Routine ${routine._id} has no calendarItemTemplate`);
+    }
+    const { start, end } = buildRecurringSeriesTiming(template, seriesStartDate(routine), timeZone, routine._id);
+    return {
+        summary: routine.title,
+        start: asPatchEdge(start),
+        end: asPatchEdge(end),
+        // A whole-array replace, as before: Done owns the rule (EXDATE/RDATE lines are not kept here).
+        recurrence: [`RRULE:${routine.rrule}`],
+        description: routine.template.notes ? markdownToHtml(routine.template.notes) : '',
+    };
+}
+
+/** Converts a built edge into its patch form, nulling the other shape's keys (see patchEventEdge). */
+function asPatchEdge(edge: { dateTime: string; timeZone: string } | { date: string }) {
+    return 'date' in edge ? { date: edge.date, dateTime: null, timeZone: null } : { ...edge, date: null };
+}
+
+/**
  * Returns the first rrule-matching date (YYYY-MM-DD) on or after the routine's createdTs.
  * Google Calendar treats DTSTART as an explicit first occurrence — if it doesn't match the
  * RRULE's BYDAY/BYMONTHDAY constraints, GCal emits a phantom occurrence on DTSTART in addition
@@ -461,22 +487,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
 
     async updateRecurringEvent(eventId: string, routine: RoutineInterface, calendarId: string, timeZone: string): Promise<void> {
         const cal = google.calendar({ version: 'v3', auth: this.auth });
-        const template = routine.calendarItemTemplate;
-        if (!template) {
-            throw new Error(`Routine ${routine._id} has no calendarItemTemplate`);
-        }
-        const startDate = seriesStartDate(routine);
-        await cal.events.update({
-            calendarId,
-            eventId,
-            requestBody: {
-                summary: routine.title,
-                ...buildRecurringSeriesTiming(template, startDate, timeZone, routine._id),
-                recurrence: [`RRULE:${routine.rrule}`],
-                // events.update is a full replace — always send description to avoid leaving stale values.
-                description: routine.template.notes ? markdownToHtml(routine.template.notes) : '',
-            },
-        });
+        await cal.events.patch({ calendarId, eventId, requestBody: buildRecurringSeriesPatch(routine, timeZone) });
     }
 
     async deleteRecurringEvent(eventId: string, calendarId: string): Promise<void> {

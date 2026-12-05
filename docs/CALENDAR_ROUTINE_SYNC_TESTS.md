@@ -776,7 +776,7 @@ Cases I1–I6 cover deactivation triggered by deleting the GCal master (server-s
 **When** user opens the edit dialog, sets a new `startDate` (≥ today), and saves
 **Then**
 - `R.active = true` flips back
-- GCal master's pause-era UNTIL is dropped (via `events.update` with the fresh rrule)
+- GCal master's pause-era UNTIL is dropped (via `events.patch`, which replaces the whole recurrence array with the fresh rrule)
 - Future items are regenerated from the new startDate
 - `R.calendarEventId` unchanged
 
@@ -942,7 +942,7 @@ The routine `startDate` field (ISO date) anchors the rrule schedule — falls ba
 - Single routine `R` updated in place with new `startDate`
 - Past non-done items are hard-deleted (no stale rows in Mongo for the routine)
 - Future items regenerate from the new startDate
-- GCal master is re-anchored via `events.update` (same `calendarEventId`)
+- GCal master is re-anchored via `events.patch` (same `calendarEventId`)
 
 ---
 

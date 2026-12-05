@@ -144,3 +144,4 @@
 - [Pushback is not transition-aware](project_pushback_not_transition_aware.md) — trash→trash edit re-runs Google delete/cancel; per-op gcalMeta policies undone by next op; batch hydrators read PRE-BATCH rows
 - [Routine create has no row-moved-on reconcile](project_routine_create_no_row_moved_on_reconcile.md) — edits during/just after a routine GCal create never reach Google; no routine carry-forward; unconditional stamp
 - [Route-only item invariants](project_route_only_item_invariants.md) — PATCH-only checks (invalid_all_day_times) bypassed by done_batch + /sync/push; never move into strict op schema
+- [Series master writes: patch, not update](project_gcal_series_master_write_ownership.md) — full replace wiped user reminders/Free-Busy (prod 2026-12-05); recurrence overwrite still drops EXDATE unlike cap

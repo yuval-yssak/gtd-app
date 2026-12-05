@@ -3,11 +3,13 @@ import {
     buildDate,
     buildDateTime,
     buildDeterministicGCalId,
+    buildRecurringSeriesPatch,
     endDate,
     endDateTime,
     isDuplicateIdError,
     seriesStartDate,
 } from '../calendarProviders/GoogleCalendarProvider.js';
+import { markdownToHtml } from '../lib/markdownHtml.js';
 import type { RoutineInterface } from '../types/entities.js';
 
 function makeRoutine(rrule: string, createdTs: string): RoutineInterface {
@@ -186,5 +188,44 @@ describe('isDuplicateIdError', () => {
         expect(isDuplicateIdError(undefined)).toBe(false);
         expect(isDuplicateIdError('boom')).toBe(false);
         expect(isDuplicateIdError({ code: 409 })).toBe(false);
+    });
+});
+
+// A Done edit of a linked routine must change only what Done owns. events.update replaced the whole
+// event, so every save wiped the user's reminders and turned a "Free" birthday "Busy".
+describe('buildRecurringSeriesPatch', () => {
+    const TZ = 'Asia/Jerusalem';
+
+    it('sends only the fields Done owns — never reminders, transparency, colour or location', () => {
+        const body = buildRecurringSeriesPatch(makeRoutine('FREQ=YEARLY', '2023-10-25T00:00:00.000Z'), TZ);
+        expect(Object.keys(body).sort()).toEqual(['description', 'end', 'recurrence', 'start', 'summary']);
+    });
+
+    it('an all-day series clears the timed keys so a timed master really switches', () => {
+        const routine = { ...makeRoutine('FREQ=YEARLY', '2023-10-25T00:00:00.000Z'), calendarItemTemplate: { allDay: true } };
+        const body = buildRecurringSeriesPatch(routine, TZ);
+        expect(body.start).toEqual({ date: '2023-10-25', dateTime: null, timeZone: null });
+        expect(body.end).toEqual({ date: '2023-10-26', dateTime: null, timeZone: null });
+    });
+
+    it('a timed series clears the date key so an all-day master really switches', () => {
+        const body = buildRecurringSeriesPatch(makeRoutine('FREQ=WEEKLY;BYDAY=MO', '2026-01-05T00:00:00.000Z'), TZ);
+        expect(body.start).toEqual({ dateTime: '2026-01-05T09:00:00', timeZone: TZ, date: null });
+        expect(body.end).toEqual({ dateTime: '2026-01-05T09:30:00', timeZone: TZ, date: null });
+    });
+
+    it('carries the rule with its RRULE: prefix, the title, and an emptied description when notes are gone', () => {
+        const body = buildRecurringSeriesPatch(makeRoutine('FREQ=YEARLY', '2023-10-25T00:00:00.000Z'), TZ);
+        expect(body).toMatchObject({ summary: 't', recurrence: ['RRULE:FREQ=YEARLY'], description: '' });
+    });
+
+    it('renders the notes as the description, since Done owns it', () => {
+        const routine = { ...makeRoutine('FREQ=YEARLY', '2023-10-25T00:00:00.000Z'), template: { notes: '**Call** her' } };
+        expect(buildRecurringSeriesPatch(routine, TZ).description).toBe(markdownToHtml('**Call** her'));
+    });
+
+    it('refuses a routine without a calendar template', () => {
+        const { calendarItemTemplate: _template, ...routine } = makeRoutine('FREQ=YEARLY', '2023-10-25T00:00:00.000Z');
+        expect(() => buildRecurringSeriesPatch(routine, TZ)).toThrow(/no calendarItemTemplate/);
     });
 });

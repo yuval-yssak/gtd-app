@@ -15,7 +15,7 @@ import { mintSessionCookie, triggerSync } from '../harness/sync.js';
 /**
  * Section D — timed ↔ all-day, both directions, against the real Google Calendar.
  *
- * App → Google goes through the real pushback (`events.patch` for items, `events.update` for
+ * App → Google goes through the real pushback (`events.patch` for items and
  * series): the point is that Google's patch MERGES nested `start`/`end`, so a switch must clear
  * the other shape's key. Google → app goes through the real sync route.
  */

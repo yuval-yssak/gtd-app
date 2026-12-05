@@ -50,11 +50,13 @@ The report has one row per scenario with pass/fail/skip, duration, and the first
 Implemented for server-side flows:
 - Section A: app-originated routine, app-side change (time, title, trash, master edit, delete)
 - Section B: app-originated routine, GCal-side change (instance edit, master edit, master delete)
+- Section D: timed ↔ all-day switches, both directions
+- Section E: user-owned settings on a series (reminders, Free/Busy, colour, location) survive Done's edits, including extending an ended series
 - Section I: routine deactivation (master deleted in GCal)
 
 Marked skipped pending Playwright layer:
 - Section C: GCal-originated routine + app-side change — needs `generateCalendarItemsToHorizon`
-- Section E: "this and following" splits — client-side logic
+- Section F: "this and following" splits — client-side logic
 - Section A9: offline flush — needs client queue
 
 ## Debugging

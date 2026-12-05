@@ -1112,8 +1112,8 @@ async function pushRoutinePause(snapshot: RoutineInterface, userId: string, buil
 }
 
 /**
- * Resume pushback: clears the pause's UNTIL by pushing the full current rrule back to GCal via
- * events.update, then regenerates future items from the (possibly new) startDate/rrule in the
+ * Resume pushback: clears the pause's UNTIL by patching the full current rrule back to GCal
+ * (events.patch replaces the whole recurrence array), then regenerates future items from the (possibly new) startDate/rrule in the
  * snapshot. No-ops gracefully if the routine isn't linked to GCal yet.
  */
 async function pushRoutineResume(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<PushOutcome | undefined> {

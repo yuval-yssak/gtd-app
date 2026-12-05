@@ -182,6 +182,19 @@ export async function patchMasterEvent(eventId: string, patch: { summary?: strin
     });
 }
 
+/** What a user sets on an event in Google that Done does not own and must never overwrite. */
+export interface UserOwnedEventSettings {
+    reminders: { useDefault: boolean; overrides: { method: 'email' | 'popup'; minutes: number }[] };
+    transparency: 'transparent' | 'opaque';
+    colorId: string;
+    location: string;
+}
+
+/** Sets the user-owned settings on an event the way the Google UI does (a patch of just those fields). */
+export async function setUserOwnedSettings(eventId: string, settings: UserOwnedEventSettings): Promise<void> {
+    await client().events.patch({ calendarId: gcalCalendarId(), eventId, requestBody: settings });
+}
+
 export async function deleteMasterEvent(eventId: string): Promise<void> {
     await deleteEvent(eventId);
 }
