@@ -230,6 +230,35 @@ describe('saveEditWithoutStartDateChange', () => {
         expect(tail?.active).toBe(true);
         expect(tail?.title).toBe('New tail');
     });
+
+    // Extending an ended series continues the same routine (and so the same Google event, with
+    // its reminders): there is no future occurrence of the old rule to split at.
+    it('extends an ended, paused calendar routine in place: drops UNTIL and resumes, no split', async () => {
+        const routine = buildRoutine({
+            routineType: 'calendar',
+            rrule: 'FREQ=YEARLY;UNTIL=20251028T235959Z',
+            calendarItemTemplate: { allDay: true },
+            active: false,
+            createdTs: '2023-10-25T00:00:00.000Z',
+        });
+        await db.put('routines', routine);
+        await db.put('items', buildItem({ _id: 'past-birthday', status: 'done', timeStart: '2025-10-25', timeEnd: '2025-10-26', routineId: routine._id }));
+        await db.clear('syncOperations');
+
+        await saveEditWithoutStartDateChange(
+            db,
+            routine,
+            buildCtx({ routineType: 'calendar', finalRrule: 'FREQ=YEARLY', calendarItemTemplate: { allDay: true }, trimmedTitle: routine.title }),
+        );
+
+        const routines = await db.getAllFromIndex('routines', 'userId', USER_ID);
+        expect(routines).toHaveLength(1);
+        const [extended] = routines;
+        if (!extended) throw new Error('expected the routine');
+        expect(extended.rrule).toBe('FREQ=YEARLY');
+        expect(extended.active).toBe(true);
+        expect(extended.splitFromRoutineId).toBeUndefined();
+    });
 });
 
 describe('saveEditWithStartDateChange (additional)', () => {

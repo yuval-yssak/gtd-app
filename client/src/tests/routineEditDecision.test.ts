@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { canPauseRoutine, isCalendarScheduleChanged, isStartDateChanged } from '../components/routines/routineEditDecision';
+import {
+    canExtendEndedRoutine,
+    canPauseRoutine,
+    hasSplitSuccessor,
+    isCalendarScheduleChanged,
+    isStartDateChanged,
+    wouldStayEnded,
+} from '../components/routines/routineEditDecision';
 import type { StoredRoutine } from '../types/MyDB';
 
 function make(overrides: Partial<StoredRoutine> = {}): StoredRoutine {
@@ -291,5 +298,31 @@ describe('canPauseRoutine', () => {
 
     it('only a calendar series ends — a next-action routine with a past UNTIL still pauses', () => {
         expect(canPauseRoutine(make({ routineType: 'nextAction', rrule: 'FREQ=WEEKLY;BYDAY=MO;UNTIL=20200101T235959Z' }))).toBe(true);
+    });
+});
+
+// An ended calendar routine can be continued by moving its end — unless it is the capped first half
+// of a "this and all following" split: its continuation already runs, so reviving it doubles every occurrence.
+describe('ended-routine extension', () => {
+    const ended = make({ _id: 'head', rrule: 'FREQ=YEARLY;UNTIL=20251028T235959Z', active: false, createdTs: '2023-10-25T00:00:00.000Z' });
+
+    it('hasSplitSuccessor finds the routine split off this one', () => {
+        expect(hasSplitSuccessor(ended, [ended, make({ _id: 'tail', splitFromRoutineId: 'head' })])).toBe(true);
+        expect(hasSplitSuccessor(ended, [ended, make({ _id: 'other', splitFromRoutineId: 'someone-else' })])).toBe(false);
+    });
+
+    it('canExtendEndedRoutine: an ended routine without a continuation can be extended', () => {
+        expect(canExtendEndedRoutine(ended, [ended])).toBe(true);
+    });
+
+    it('canExtendEndedRoutine: not the capped head of a split, and not a routine that has not ended', () => {
+        expect(canExtendEndedRoutine(ended, [ended, make({ _id: 'tail', splitFromRoutineId: 'head' })])).toBe(false);
+        expect(canExtendEndedRoutine(make({ rrule: 'FREQ=YEARLY' }), [])).toBe(false);
+    });
+
+    it('wouldStayEnded: an end still in the past (or Never) decides whether the save continues it', () => {
+        expect(wouldStayEnded(ended, 'FREQ=YEARLY;UNTIL=20251231T235959Z')).toBe(true);
+        expect(wouldStayEnded(ended, 'FREQ=YEARLY')).toBe(false);
+        expect(wouldStayEnded(ended, 'FREQ=YEARLY;COUNT=2')).toBe(true);
     });
 });

@@ -62,3 +62,30 @@ export const PausedRoutine: Story = {
         await expect(canvas.queryByTestId('routineEditorPauseButton')).toBeNull();
     },
 };
+
+const endedBirthday = { ...sampleCalendarRoutine, rrule: 'FREQ=YEARLY;UNTIL=20241028T235959Z', calendarItemTemplate: { allDay: true as const }, active: false };
+
+/** An ended, paused yearly series — the schedule is locked except Ends; Save waits for an end after today. */
+export const EndedRoutine: Story = {
+    args: { routine: endedBirthday, hasPauseAction: true },
+    play: async ({ canvasElement }) => {
+        const canvas = within(canvasElement);
+        await expect(await canvas.findByTestId('routineEndedExtendableNotice')).toBeVisible();
+        await expect(canvas.getByRole('radio', { name: 'Every year' })).toHaveAttribute('aria-disabled', 'true');
+        await expect(canvas.getByTestId('routineEndsNever')).toBeEnabled();
+        await expect(canvas.getByTestId('routineEditorSaveButton')).toBeDisabled();
+    },
+};
+
+/** The capped first half of a split — its continuation runs on, so even Ends is locked. */
+export const EndedSplitHead: Story = {
+    args: { routine: endedBirthday, hasPauseAction: true },
+    decorators: [
+        editorProvidersDecorator({ allRoutines: [endedBirthday, { ...sampleCalendarRoutine, _id: 'split-tail', splitFromRoutineId: endedBirthday._id }] }),
+    ],
+    play: async ({ canvasElement }) => {
+        const canvas = within(canvasElement);
+        await expect(await canvas.findByTestId('routineEndedNotice')).toBeVisible();
+        await expect(canvas.getByTestId('routineEndsNever')).toBeDisabled();
+    },
+};

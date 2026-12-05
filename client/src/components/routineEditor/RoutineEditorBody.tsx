@@ -44,16 +44,18 @@ import { mergeFormGroup } from '../itemEditor/itemEditorLiveMerge';
 import { NotesSection } from '../itemEditor/NotesSection';
 import { ReassignInFlightInline } from '../itemEditor/ReassignInFlightInline';
 import {
+    canExtendEndedRoutine,
     canPauseRoutine,
     isCalendarScheduleChanged,
     isEndedCalendarRoutine,
     isNextActionScheduleChanged,
     isStartDateChanged,
+    wouldStayEnded,
 } from '../routines/routineEditDecision';
 import { UnsavedChangesDialog } from '../UnsavedChangesDialog';
 import styles from './RoutineEditorBody.module.css';
 import { RoutinePauseAction } from './RoutinePauseAction';
-import { RoutineScheduleFields } from './RoutineScheduleFields';
+import { RoutineScheduleFields, type ScheduleLock } from './RoutineScheduleFields';
 import { buildFinalRrule, buildRoutineTemplateFromForm, buildTemplate, type FormState, initFormState, resolveCalendarLink } from './routineFormState';
 
 /**
@@ -431,6 +433,14 @@ export function linkedTypeSwitchSplitDate(routine: StoredRoutine, ctx: SaveConte
         return null;
     }
     return computeSplitDate(routine.rrule, routine.createdTs);
+}
+
+/** How much of an existing routine's schedule the editor locks (see ScheduleLock). Pure. */
+function scheduleLockFor(routine: StoredRoutine | undefined, allRoutines: readonly StoredRoutine[]): ScheduleLock {
+    if (!routine || !isEndedCalendarRoutine(routine)) {
+        return 'none';
+    }
+    return canExtendEndedRoutine(routine, allRoutines) ? 'exceptEnds' : 'all';
 }
 
 /** Computes the `EditDecision` for an edit (schedule-changed + paused→resume). Pure. */
@@ -912,9 +922,15 @@ export function RoutineEditorBody({
         });
     }
 
-    const isEndedCalendar = isEdit && isEndedCalendarRoutine(routine);
+    const scheduleLock = scheduleLockFor(routine, allRoutines);
     const isPausable = hasPauseAction === true && liveRoutine !== undefined && canPauseRoutine(liveRoutine);
-    const saveDisabled = !form.title.trim() || !form.rrule || isSaving;
+    // Saving an extendable routine whose end is still past would resume it only for the exhaustion
+    // check to pause it again — a silent no-op. The ended banner says what to change instead.
+    const isExtensionStillEnded =
+        scheduleLock === 'exceptEnds' &&
+        routine !== undefined &&
+        wouldStayEnded(routine, buildFinalRrule(form.rrule, form.endsMode, form.endsDate, form.endsCount));
+    const saveDisabled = !form.title.trim() || !form.rrule || isSaving || isExtensionStillEnded;
 
     if (reassignInFlight) {
         return (
@@ -941,14 +957,19 @@ export function RoutineEditorBody({
                 </Callout>
             )}
             {/* Live row, not the mount-time prop: a Pause from this editor must show the notice at once. */}
-            {liveRoutine && !liveRoutine.active && (
+            {liveRoutine && !liveRoutine.active && scheduleLock === 'none' && (
                 <Callout tone="info" variant="outline">
                     This routine is paused. Save your changes to resume it.
                 </Callout>
             )}
-            {isEndedCalendar && (
-                <Callout tone="info" variant="outline">
-                    This routine has ended. Only title and notes can be edited.
+            {scheduleLock === 'exceptEnds' && (
+                <Callout tone="info" variant="outline" data-testid="routineEndedExtendableNotice">
+                    This routine has ended. To continue it, set Ends to Never or to a date after today, then save.
+                </Callout>
+            )}
+            {scheduleLock === 'all' && (
+                <Callout tone="info" variant="outline" data-testid="routineEndedNotice">
+                    This routine has ended and continues in a newer routine. Only title and notes can be edited.
                 </Callout>
             )}
 
@@ -987,7 +1008,7 @@ export function RoutineEditorBody({
                 people={pickerPeople}
                 usage={entityUsage}
                 frequencyKey={`${routine?._id ?? 'new'}:${rruleSeedVersion}`}
-                disabled={isEndedCalendar}
+                scheduleLock={scheduleLock}
                 fallbackAnchorDate={routine?.createdTs.slice(0, 10)}
             />
 

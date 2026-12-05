@@ -25,11 +25,15 @@ export interface RoutineScheduleFieldsProps {
     /** Remount key for FrequencyPicker — it seeds internal state from `value` once, so hosts bump
      *  this when they replace the rrule out-of-band (live merge, adopt-theirs). */
     frequencyKey: string;
-    /** Ended calendar routines lock every schedule field (title/notes stay editable in the host). */
-    disabled?: boolean;
+    /** An ended calendar routine locks its schedule (title/notes stay editable in the host):
+     *  `exceptEnds` keeps Ends open — moving the end out continues the same series — and `all`
+     *  locks it too, for the capped half of a split whose continuation already runs. */
+    scheduleLock?: ScheduleLock;
     /** The day an existing routine's schedule falls back to when it has no start date (its creation day). */
     fallbackAnchorDate?: string | undefined;
 }
+
+export type ScheduleLock = 'none' | 'exceptEnds' | 'all';
 
 const ROUTINE_TYPE_OPTIONS: ToggleOption<FormState['routineType']>[] = [
     { value: 'nextAction', label: 'Next Action', 'data-testid': 'routineTypeNextAction' },
@@ -62,9 +66,10 @@ export function RoutineScheduleFields({
     people,
     usage,
     frequencyKey,
-    disabled = false,
+    scheduleLock = 'none',
     fallbackAnchorDate,
 }: RoutineScheduleFieldsProps) {
+    const isScheduleLocked = scheduleLock !== 'none';
     function toggleWorkContext(id: string) {
         const ids = form.workContextIds.includes(id) ? form.workContextIds.filter((x) => x !== id) : [...form.workContextIds, id];
         onPatch({ workContextIds: ids });
@@ -81,7 +86,7 @@ export function RoutineScheduleFields({
                 <ToggleGroup
                     size="sm"
                     value={form.routineType}
-                    disabled={disabled}
+                    disabled={isScheduleLocked}
                     onValueChange={(routineType) => onPatch({ routineType })}
                     options={ROUTINE_TYPE_OPTIONS}
                     data-testid="routineTypeToggle"
@@ -96,7 +101,7 @@ export function RoutineScheduleFields({
                     startDate={form.startDate || fallbackAnchorDate}
                     recurrenceAnchor={form.recurrenceAnchor}
                     onChange={(rrule, recurrenceAnchor) => onPatch({ rrule, recurrenceAnchor })}
-                    disabled={disabled}
+                    disabled={isScheduleLocked}
                 />
             </FieldSection>
 
@@ -106,13 +111,13 @@ export function RoutineScheduleFields({
                 onChange={(startDate) => onPatch({ startDate })}
                 helperText="Optional — anchors the schedule. Leave empty to start today."
                 inputTestId="routineStartDate"
-                disabled={disabled}
+                disabled={isScheduleLocked}
             />
 
-            <EndsFields form={form} onPatch={onPatch} disabled={disabled} />
+            <EndsFields form={form} onPatch={onPatch} disabled={scheduleLock === 'all'} />
 
             {form.routineType === 'calendar' ? (
-                <CalendarSettingsFields form={form} onPatch={onPatch} calendarOptions={calendarOptions} disabled={disabled} />
+                <CalendarSettingsFields form={form} onPatch={onPatch} calendarOptions={calendarOptions} disabled={isScheduleLocked} />
             ) : (
                 <TemplateFields
                     form={form}
@@ -217,7 +222,7 @@ function CalendarPicker({ calendarOptions, value, onChange, disabled }: Calendar
 
 // ── Ends section ──────────────────────────────────────────────────────────────
 
-function EndsFields({ form, onPatch, disabled }: { form: FormState; onPatch: (patch: Partial<FormState>) => void; disabled?: boolean }) {
+function EndsFields({ form, onPatch, disabled }: { form: FormState; onPatch: (patch: Partial<FormState>) => void; disabled: boolean }) {
     return (
         <FieldSection label="Ends" disabled={disabled}>
             <ToggleGroup
@@ -249,6 +254,7 @@ function EndsFields({ form, onPatch, disabled }: { form: FormState; onPatch: (pa
                         className={styles.narrowInput}
                         value={form.endsCount}
                         onChange={(e) => onPatch({ endsCount: e.target.value })}
+                        disabled={disabled}
                         inputProps={{ min: 1, 'aria-label': 'Number of occurrences', 'data-testid': 'routineEndsCountInput' }}
                     />
                     <Text as="span" variant="bodySm">

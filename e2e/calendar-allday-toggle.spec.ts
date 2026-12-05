@@ -174,4 +174,65 @@ test.describe('Routines — yearly date and all-day', () => {
             await expect.poll(async () => (await localRoutine(page, routine._id)).rrule).toBe('FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29');
         });
     });
+
+    test('an ended, paused birthday is continued by changing when it ends — same routine, no split', async ({ browser }) => {
+        // A paused routine whose end date has passed locked its whole schedule, so a birthday the
+        // old exhaustion bug had capped could not be continued from the app.
+        await withOneLoggedInDevice(browser, `allday-yearly-extend-${uniqueStamp()}@example.com`, async (page) => {
+            const born = dayjs().subtract(3, 'year').subtract(1, 'month');
+            const capDay = born.year(dayjs().year() - 1).format('YYYYMMDD');
+            const routine = await gtd.createRoutine(page, {
+                title: 'Old friend birthday',
+                routineType: 'calendar',
+                rrule: `FREQ=YEARLY;UNTIL=${capDay}T235959Z`,
+                startDate: born.format('YYYY-MM-DD'),
+                template: {},
+                active: false,
+                calendarItemTemplate: { allDay: true },
+            });
+
+            await openRoutinePage(page, routine._id);
+            await expect(page.getByRole('radio', { name: 'Every year' })).toHaveAttribute('aria-disabled', 'true');
+            // Its end is still in the past: saving now would change nothing, so Save waits.
+            await expect(page.getByTestId('routineEditorSaveButton')).toBeDisabled();
+            await page.getByTestId('routineEndsNever').click();
+            await page.getByTestId('routineEditorSaveButton').click();
+
+            await expect.poll(async () => (await localRoutine(page, routine._id)).rrule).toBe('FREQ=YEARLY');
+            expect((await localRoutine(page, routine._id)).active).toBe(true);
+            expect((await gtd.listRoutines(page)).filter((r) => r.title === 'Old friend birthday')).toHaveLength(1);
+            const onServer = await serverRoutine(page, routine._id);
+            expect(onServer.rrule).toBe('FREQ=YEARLY');
+            expect(onServer.active).toBe(true);
+        });
+    });
+
+    test('the capped first half of a split stays locked — its continuation already runs', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `allday-split-head-${uniqueStamp()}@example.com`, async (page) => {
+            const born = dayjs().subtract(3, 'year').subtract(1, 'month');
+            const head = await gtd.createRoutine(page, {
+                title: 'Split birthday',
+                routineType: 'calendar',
+                rrule: `FREQ=YEARLY;UNTIL=${born.year(dayjs().year() - 1).format('YYYYMMDD')}T235959Z`,
+                startDate: born.format('YYYY-MM-DD'),
+                template: {},
+                active: false,
+                calendarItemTemplate: { allDay: true },
+            });
+            await gtd.createRoutine(page, {
+                title: 'Split birthday',
+                routineType: 'calendar',
+                rrule: 'FREQ=YEARLY',
+                template: {},
+                active: true,
+                calendarItemTemplate: { allDay: true },
+                splitFromRoutineId: head._id,
+            });
+
+            await openRoutinePage(page, head._id);
+
+            await expect(page.getByTestId('routineEndedNotice')).toBeVisible();
+            await expect(page.getByTestId('routineEndsNever')).toBeDisabled();
+        });
+    });
 });

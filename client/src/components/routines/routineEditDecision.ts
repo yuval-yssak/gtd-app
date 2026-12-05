@@ -120,9 +120,27 @@ export function isStartDateChanged(previous: StoredRoutine, edited: RoutineEditI
     return prev !== next;
 }
 
-/** A calendar series whose UNTIL has passed — nothing left to generate, so it only allows text edits. */
+/** A calendar series whose UNTIL (or COUNT) has passed — nothing left to generate. */
 export function isEndedCalendarRoutine(routine: StoredRoutine) {
-    return routine.routineType === 'calendar' && computeSplitDate(routine.rrule, routine.createdTs) === null;
+    return routine.routineType === 'calendar' && wouldStayEnded(routine, routine.rrule);
+}
+
+/** True when `rrule`, anchored like `routine`, has no occurrence after today. */
+export function wouldStayEnded(routine: StoredRoutine, rrule: string) {
+    return computeSplitDate(rrule, routine.createdTs) === null;
+}
+
+/** True when a "this and all following" split continued `routine` in a newer routine. */
+export function hasSplitSuccessor(routine: StoredRoutine, routines: readonly StoredRoutine[]) {
+    return routines.some((candidate) => candidate.splitFromRoutineId === routine._id);
+}
+
+/**
+ * An ended routine continues when the user moves its end out — unless it is the capped first half
+ * of a split, whose continuation already runs: reviving it would double every occurrence.
+ */
+export function canExtendEndedRoutine(routine: StoredRoutine, routines: readonly StoredRoutine[]) {
+    return isEndedCalendarRoutine(routine) && !hasSplitSuccessor(routine, routines);
 }
 
 /** Whether Pause applies: the routine is running and still has occurrences ahead to stop. */
