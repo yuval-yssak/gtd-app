@@ -418,7 +418,8 @@ export interface StoredRsvpOpPayload {
 /**
  * How the server's pushback treats Google for one op — mirrors `GCalOpMeta` in
  * api-server/src/types/entities.ts. `keepGoogleEvent` rides on a trash that disposes of an item in
- * Done only (a missed past routine occurrence), so Google keeps the event as history.
+ * Done only, leaving Google as it is: a missed past routine occurrence stays as history, and a paused
+ * routine's future occurrences go with the series cap instead of one cancellation each.
  */
 export interface GCalOpMeta {
     sendUpdates: 'all' | 'none';

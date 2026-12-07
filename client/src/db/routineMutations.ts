@@ -88,12 +88,13 @@ export async function removeRoutine(db: IDBPDatabase<MyDB>, routineId: string): 
  * open items are intentionally left alone — the pause invariant is forward-looking, not a cleanup
  * of the user's backlog. Server-side pushback (handleRoutinePush) detects the active-flag transition
  * and caps the GCal master with UNTIL for calendar routines; nothing extra happens for nextAction.
+ * Scoped to `routine.userId` (the owner), never the active session — callers span accounts.
  */
-export async function pauseRoutine(db: IDBPDatabase<MyDB>, userId: string, routine: StoredRoutine): Promise<StoredRoutine> {
+export async function pauseRoutine(db: IDBPDatabase<MyDB>, routine: StoredRoutine): Promise<StoredRoutine> {
     const todayStr = dayjs().startOf('day').format('YYYY-MM-DD');
     // Trash future open items BEFORE flipping active=false so horizon-generator guards that early-
     // return on !active don't accidentally leave items behind on a different device's next sync.
-    await trashFutureItemsFromDate(db, userId, routine._id, todayStr);
+    await trashFutureItemsFromDate(db, routine, todayStr);
     return updateRoutine(db, { ...withoutExceptionsFrom(routine, todayStr), active: false });
 }
 
@@ -115,7 +116,7 @@ export function withoutExceptionsFrom(routine: StoredRoutine, date: string): Sto
  */
 export async function pauseRoutineById(db: IDBPDatabase<MyDB>, routineId: string): Promise<StoredRoutine | null> {
     const stored = await db.get('routines', routineId);
-    return stored ? pauseRoutine(db, stored.userId, stored) : null;
+    return stored ? pauseRoutine(db, stored) : null;
 }
 
 /**

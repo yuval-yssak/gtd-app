@@ -147,7 +147,7 @@ function RoutinesPage() {
         }
         const target = routineToPause;
         setRoutineToPause(null);
-        await pauseRoutine(db, account.id, target);
+        await pauseRoutine(db, target);
         await refreshRoutines();
         await refreshItems();
         // Sync + pull so the GCal-cap echo lands promptly.

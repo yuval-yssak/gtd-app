@@ -6,7 +6,7 @@ import { getCalendarHorizonMonths } from '../lib/calendarHorizon';
 import { hasUsedAllOccurrences } from '../lib/routineOccurrenceCount';
 import { computeFirstOccurrenceDate, mergeRoutineEditIntoOpenItem } from '../lib/routineOpenItemMerge';
 import { computeNextOccurrence, RruleExhaustedError } from '../lib/rruleUtils';
-import type { GCalOwnedRoutineKey, MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
+import type { GCalOpMeta, GCalOwnedRoutineKey, MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
 import { GCAL_OWNED_EXCEPTION_KEYS, GCAL_OWNED_ROUTINE_KEYS } from '../types/MyDB';
 import { writeIfAccountOnDevice } from './accountHelpers';
 import { ROUTINE_ITEMS_LOCK, withCrossContextLock } from './crossContextLock';
@@ -580,21 +580,30 @@ export async function deleteFutureItemsFromDate(db: IDBPDatabase<MyDB>, userId: 
  * LWW — a hard delete would lose the sync breadcrumb that past devices use to clear the item.
  * Past-due open items are intentionally left alone (the pause invariant is forward-looking).
  */
-export async function trashFutureItemsFromDate(db: IDBPDatabase<MyDB>, userId: string, routineId: string, fromDate: string): Promise<void> {
+export async function trashFutureItemsFromDate(db: IDBPDatabase<MyDB>, routine: StoredRoutine, fromDate: string): Promise<void> {
     const now = dayjs().toISOString();
-    const allItems = await db.getAllFromIndex('items', 'userId', userId);
+    const allItems = await db.getAllFromIndex('items', 'userId', routine.userId);
     const futureOpenItems = allItems.filter((i) => {
-        if (i.routineId !== routineId) return false;
+        if (i.routineId !== routine._id) return false;
         if (i.status === 'done' || i.status === 'trash') return false;
         const forwardDate = i.timeStart ?? i.expectedBy ?? '';
         return forwardDate >= fromDate;
     });
+    const gcalMeta = seriesCapGCalMeta(routine);
 
     for (const item of futureOpenItems) {
         const updated: StoredItem = { ...item, status: 'trash', updatedTs: now };
         await putItem(db, updated);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId, ...gcalMeta });
     }
+}
+
+// The pause caps the Google series, which already removes these occurrences there. Cancelling each one
+// as well would send one write per occurrence, and a weekly series yields ~50 — a burst Google rate-limits.
+const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true };
+
+function seriesCapGCalMeta(routine: StoredRoutine) {
+    return routine.routineType === 'calendar' ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {};
 }
 
 /**

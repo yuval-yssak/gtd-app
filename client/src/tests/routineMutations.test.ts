@@ -12,6 +12,7 @@ import type { MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
 const USER_ID = 'user-1';
+const OTHER_USER_ID = 'user-2';
 
 function routineFields(): Omit<StoredRoutine, '_id' | 'createdTs' | 'updatedTs'> {
     return {
@@ -22,6 +23,16 @@ function routineFields(): Omit<StoredRoutine, '_id' | 'createdTs' | 'updatedTs'>
         template: {},
         active: true,
     };
+}
+
+function calendarOccurrence(routineId: string, _id: string, timeStart: string): StoredItem {
+    const now = dayjs().toISOString();
+    return { _id, userId: USER_ID, status: 'calendar', title: 'Recording', routineId, timeStart, timeEnd: timeStart, createdTs: now, updatedTs: now };
+}
+
+function nextActionOccurrence(routineId: string, _id: string, expectedBy: string): StoredItem {
+    const now = dayjs().toISOString();
+    return { _id, userId: USER_ID, status: 'nextAction', title: 'Review', routineId, expectedBy, createdTs: now, updatedTs: now };
 }
 
 let db: IDBPDatabase<MyDB>;
@@ -216,7 +227,7 @@ describe('pauseRoutine', () => {
         await db.put('items', pastDueItem);
         await db.put('items', doneItem);
 
-        await pauseRoutine(db, USER_ID, routine);
+        await pauseRoutine(db, routine);
 
         expect((await db.get('routines', routine._id))?.active).toBe(false);
         expect((await db.get('items', 'future-1'))?.status).toBe('trash');
@@ -249,7 +260,7 @@ describe('pauseRoutine', () => {
         });
         await db.clear('syncOperations');
 
-        await pauseRoutine(db, USER_ID, routine);
+        await pauseRoutine(db, routine);
 
         const stored = await db.get('routines', routine._id);
         expect(stored?.routineExceptions?.map((e) => e.date)).toEqual([yesterday]);
@@ -258,12 +269,58 @@ describe('pauseRoutine', () => {
         expect((routineOp.snapshot as StoredRoutine).routineExceptions?.map((e) => e.date)).toEqual([yesterday]);
     });
 
+    // A paused calendar routine's future occurrences leave Google through the series cap alone: one
+    // cancellation per occurrence would be dozens of writes, and Google rate-limits that burst.
+    it('trashes a calendar routine’s future occurrences without cancelling each one in Google', async () => {
+        const routine = await createRoutine(db, { ...routineFields(), routineType: 'calendar' });
+        await db.clear('syncOperations');
+        const occurrenceDates = [1, 8, 15].map((days) => dayjs().add(days, 'day').format('YYYY-MM-DDT21:15:00'));
+        await Promise.all(occurrenceDates.map((timeStart, index) => db.put('items', calendarOccurrence(routine._id, `occ-${index}`, timeStart))));
+
+        await pauseRoutine(db, routine);
+
+        const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
+        expect(itemOps).toHaveLength(3);
+        expect(itemOps.map((op) => op.gcalMeta)).toEqual(Array(3).fill({ sendUpdates: 'none', keepGoogleEvent: true }));
+    });
+
+    it('leaves a nextAction routine’s trashed items without a Google instruction', async () => {
+        const routine = await createRoutine(db, routineFields());
+        await db.clear('syncOperations');
+        await db.put('items', nextActionOccurrence(routine._id, 'na-1', dayjs().add(1, 'day').format('YYYY-MM-DD')));
+
+        await pauseRoutine(db, routine);
+
+        const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
+        expect(itemOps).toHaveLength(1);
+        const [itemOp] = itemOps;
+        if (!itemOp) throw new Error('expected one item op');
+        expect(itemOp).not.toHaveProperty('gcalMeta');
+    });
+
+    // The routines page and the review walk span every account on the device; the pause must work on
+    // the owner's items, not the signed-in account's.
+    it('trashes the owning account’s occurrences when the routine belongs to another account', async () => {
+        await db.put('activeAccount', { userId: USER_ID }, 'active');
+        const routine = await createRoutine(db, { ...routineFields(), userId: OTHER_USER_ID, routineType: 'calendar' });
+        await db.clear('syncOperations');
+        const occurrence = { ...calendarOccurrence(routine._id, 'other-occ', dayjs().add(1, 'day').format('YYYY-MM-DDT21:15:00')), userId: OTHER_USER_ID };
+        await db.put('items', occurrence);
+
+        await pauseRoutine(db, routine);
+
+        expect((await db.get('items', 'other-occ'))?.status).toBe('trash');
+        const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
+        expect(itemOps).toHaveLength(1);
+        expect(itemOps[0]).toMatchObject({ userId: OTHER_USER_ID, gcalMeta: { sendUpdates: 'none', keepGoogleEvent: true } });
+    });
+
     it('omits routineExceptions entirely when every exception is from today on', async () => {
         const today = dayjs().format('YYYY-MM-DD');
         const routine = await createRoutine(db, { ...routineFields(), routineType: 'calendar', routineExceptions: [{ date: today, type: 'skipped' }] });
         await db.clear('syncOperations');
 
-        await pauseRoutine(db, USER_ID, routine);
+        await pauseRoutine(db, routine);
 
         expect(await db.get('routines', routine._id)).not.toHaveProperty('routineExceptions');
         const [routineOp] = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'routine');

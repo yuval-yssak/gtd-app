@@ -150,9 +150,7 @@ export function RoutineReviewCard({ routine, db, nav, travel, onOccurrenceReview
         setIsPauseConfirmOpen(false);
         setIsPausing(true);
         try {
-            // The routine's OWNER, not the active session's account — the review walk spans every
-            // visible account, and pausing under the wrong userId would strand the owner's items.
-            await pauseRoutine(db, routine.userId, routine);
+            await pauseRoutine(db, routine);
             await refreshRoutines();
             await refreshItems();
         } catch (err) {
