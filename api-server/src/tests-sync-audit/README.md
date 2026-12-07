@@ -53,6 +53,7 @@ Implemented for server-side flows:
 - Section D: timed ↔ all-day switches, both directions
 - Section E: user-owned settings on a series (reminders, Free/Busy, colour, location) survive Done's edits, including extending an ended series
 - Section I: routine deactivation (master deleted in GCal)
+- Section J: series convergence — a pause cap or routine edit that never reached Google is re-sent by "Sync now"
 
 Marked skipped pending Playwright layer:
 - Section C: GCal-originated routine + app-side change — needs `generateCalendarItemsToHorizon`

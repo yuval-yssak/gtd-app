@@ -71,6 +71,9 @@ class OperationsDAO extends AbstractDAO<OperationInterface> {
             // than the redundant index saves on this low-throughput workload.
             { key: { user: 1, ts: 1 } }, // incremental pull: all ops for user since a given ts
             { key: { user: 1, entityType: 1, entityId: 1, ts: 1 } }, // entity history lookup
+            // Failed ops are a sliver of the log: GET /sync/issues and the routine series sweep (on
+            // every client sync cycle) read only these, so index just them.
+            { key: { user: 1, syncFailed: 1 }, partialFilterExpression: { syncFailed: true } },
         ]);
     }
 

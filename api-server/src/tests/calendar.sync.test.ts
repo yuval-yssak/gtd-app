@@ -67,6 +67,54 @@ describe('POST /calendar/integrations/:id/sync', () => {
         expect(await res.json()).toMatchObject({ ok: true, syncedRoutines: 0 });
     });
 
+    // A pause whose cap Google rate-limited: "Sync now" must finish the job without a manual Retry.
+    it('caps a paused routine whose pause push Google rate-limited, and reports it as re-pushed', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        const pausedTs = dayjs().subtract(1, 'hour').toISOString();
+        const paused = makeRoutine(userId, {
+            active: false,
+            calendarEventId: 'gcal-evt-1',
+            calendarIntegrationId: 'int-1',
+            calendarSyncConfigId: 'sync-config-1',
+            lastSyncedFromGCalTs: dayjs().subtract(2, 'hour').toISOString(),
+            updatedTs: pausedTs,
+        });
+        await routinesDAO.insertOne(paused);
+        await operationsDAO.insertOne({
+            _id: 'op-rate-limited-pause',
+            user: userId,
+            deviceId: 'dev-1',
+            ts: pausedTs,
+            entityType: 'routine',
+            entityId: paused._id,
+            opType: 'update',
+            snapshot: paused,
+            syncFailed: true,
+            failureReason: 'transient_exhausted',
+            failureDetail: 'Rate Limit Exceeded',
+            failedTs: pausedTs,
+        });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getExceptions').mockResolvedValue([]);
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent').mockResolvedValue({
+            id: 'gcal-evt-1',
+            title: 'Standup',
+            status: 'confirmed',
+            timeStart: '2025-06-02T09:00:00+03:00',
+            timeEnd: '2025-06-02T09:30:00+03:00',
+            recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+            updated: pausedTs,
+        });
+        const capSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'capRecurringEvent').mockResolvedValue(undefined);
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
+
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ ok: true, repushedRoutines: 1 });
+        expect(capSpy).toHaveBeenCalledExactlyOnceWith('gcal-evt-1', expect.any(String), expect.any(String), expect.any(String));
+    });
+
     it('merges a deleted exception as type:skipped in routineExceptions', async () => {
         const sessionCookie = await loginAsAlice();
         const userId = await getUserId(sessionCookie);

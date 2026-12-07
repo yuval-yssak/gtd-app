@@ -32,6 +32,7 @@ import {
     pushRoutineToGCalWithContext,
     recordedOpsOf,
     runMissedPushSweep,
+    runRoutineSeriesSweep,
     surfacePushFailure,
 } from '../lib/calendarPushback.js';
 import { withSyncLock } from '../lib/calendarSyncLock.js';
@@ -1462,6 +1463,12 @@ calendarRoutes.post('/integrations/:id/sync', authenticateRequest, async (c) => 
             console.error(`[calendar] missed-push sweep failed for integration ${integrationId}:`, err);
             return { repushedItems: 0 };
         });
+        // Same repair for routine series: a pause cap, resume or rename that never reached Google
+        // (rate limit, outage) is re-sent here, so the two sides converge without a manual Retry.
+        const missedSeries = await runRoutineSeriesSweep({ userId, integrationId, before: now }, buildProvider).catch((err) => {
+            console.error('[calendar] routine series sweep failed', { integrationId, err });
+            return { repushedRoutines: 0 };
+        });
 
         return c.json({
             ok: true,
@@ -1471,6 +1478,7 @@ calendarRoutes.post('/integrations/:id/sync', authenticateRequest, async (c) => 
             pushedRoutines: backfill.pushedRoutines,
             relinkedRoutines: backfill.relinkedRoutines,
             repushedItems: missedPushes.repushedItems,
+            repushedRoutines: missedSeries.repushedRoutines,
         });
     } catch (err) {
         console.error(`[calendar] sync failed for integration ${integrationId}:`, err);

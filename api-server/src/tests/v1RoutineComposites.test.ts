@@ -112,6 +112,25 @@ describe('POST /v1/routines/:id/pause', () => {
         expect(done?.status).toBe('done');
     });
 
+    // The pause's series cap removes these occurrences from Google; one cancellation each on top
+    // would be a burst of writes that Google rate-limits.
+    it('leaves a calendar routine’s trashed future occurrences to the series cap in Google', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(makeRoutine(userId, { routineType: 'calendar' }));
+        await itemsDAO.insertOne(
+            makeItem(userId, 'r-1', { _id: 'i-occ', status: 'calendar', timeStart: '2099-01-01T21:15:00', timeEnd: '2099-01-01T21:30:00' }),
+        );
+
+        const res = await app.fetch(
+            new Request('http://localhost:4000/v1/routines/r-1/pause', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }),
+        );
+        expect(res.status).toBe(200);
+
+        const itemOps = await operationsDAO.findArray({ user: userId, entityType: 'item', entityId: 'i-occ' });
+        expect(itemOps.map((op) => op.gcalMeta)).toEqual([{ sendUpdates: 'none', keepGoogleEvent: true }]);
+    });
+
     it('drops exceptions from today on, which the paused series no longer has, and keeps earlier ones', async () => {
         const userId = await login();
         const token = await tokenWith(userId, ['routines.write']);

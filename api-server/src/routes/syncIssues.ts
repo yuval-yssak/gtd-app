@@ -3,9 +3,10 @@ import { authenticateRequest } from '../auth/middleware.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import { buildCalendarProvider } from '../lib/buildCalendarProvider.js';
-import { maybePushToGCal } from '../lib/calendarPushback.js';
+import { maybePushToGCal, retryRoutineOp } from '../lib/calendarPushback.js';
 import { entityDisplayName } from '../lib/entityDisplayName.js';
 import { notifyChanges } from '../lib/notifyChange.js';
+import { RETRYABLE_FAILURE_REASONS } from '../lib/opFailure.js';
 import { allocateOpIdentity } from '../lib/opIdentity.js';
 import { replayRsvpOp } from '../lib/rsvpReplay.js';
 import { hasAtLeastOne } from '../lib/typeUtils.js';
@@ -19,7 +20,6 @@ import type { OperationInterface, OpFailureReason } from '../types/entities.js';
  * Source-of-truth note: this set mirrors the panel's UX contract. Adding a new `OpFailureReason`
  * enum value requires updating BOTH this set AND the client's failure-label map.
  */
-const RETRYABLE_REASONS: ReadonlySet<OpFailureReason> = new Set<OpFailureReason>(['transient_exhausted', 'scope_missing', 'edit_conflict', 'calendar_missing']);
 
 interface IssueRow {
     _id: string;
@@ -69,7 +69,7 @@ function toIssueRow(op: OperationInterface): IssueRow {
         ...(op.failedTs !== undefined ? { failedTs: op.failedTs } : {}),
         failureReason: reason,
         failureDetail: op.failureDetail,
-        retryable: RETRYABLE_REASONS.has(reason),
+        retryable: RETRYABLE_FAILURE_REASONS.has(reason),
     };
 }
 
@@ -145,7 +145,7 @@ export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
             return c.json({ error: 'Op is not in failed state' }, 400);
         }
         const reason = op.failureReason ?? 'terminal';
-        if (!RETRYABLE_REASONS.has(reason)) {
+        if (!RETRYABLE_FAILURE_REASONS.has(reason)) {
             return c.json({ error: 'Op is not retryable' }, 400);
         }
 
@@ -164,6 +164,9 @@ export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
 
         if (retried.opType === 'rsvp') {
             await replayRsvpOp(user.id, retried, buildCalendarProvider);
+        } else if (retried.entityType === 'routine') {
+            const recordedOps = await retryRoutineOp(retried, buildCalendarProvider);
+            await notifyChanges(recordedOps, { suppressGCalPushback: true });
         } else {
             // update / create on a calendar entity — re-fire the generic pushback. Awaited (not
             // fire-and-forget) so the response can report success/failure to the panel. A retried

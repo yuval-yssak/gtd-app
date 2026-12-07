@@ -145,3 +145,4 @@
 - [Routine create has no row-moved-on reconcile](project_routine_create_no_row_moved_on_reconcile.md) — edits during/just after a routine GCal create never reach Google; no routine carry-forward; unconditional stamp
 - [Route-only item invariants](project_route_only_item_invariants.md) — PATCH-only checks (invalid_all_day_times) bypassed by done_batch + /sync/push; never move into strict op schema
 - [Series master writes: patch, not update](project_gcal_series_master_write_ownership.md) — full replace wiped user reminders/Free-Busy (prod 2026-12-05); recurrence overwrite still drops EXDATE unlike cap
+- [Inactive routine is not proof of pause](project_inactive_routine_not_proof_of_pause.md) — same-integration inactive twins + non-push updatedTs bumps make routine series repairs cap/patch LIVE series

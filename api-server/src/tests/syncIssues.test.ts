@@ -188,6 +188,65 @@ async function seedRateLimitedCancellationOp(userId: string): Promise<OperationI
     return op;
 }
 
+/**
+ * A paused calendar routine whose pause op failed on a rate-limited cap, preceded by another paused
+ * op — so replaying the failed op alone sees no active→paused transition.
+ */
+async function seedRateLimitedPauseOp(userId: string): Promise<OperationInterface> {
+    await calendarIntegrationsDAO.insertEncrypted(makeIntegration(userId));
+    await calendarSyncConfigsDAO.insertOne(makeSyncConfig(userId));
+    const pausedTs = dayjs().subtract(1, 'hour').toISOString();
+    const routine: RoutineInterface = {
+        _id: `routine-${crypto.randomUUID()}`,
+        user: userId,
+        title: 'Video recording',
+        routineType: 'calendar',
+        rrule: 'FREQ=WEEKLY;BYDAY=TH',
+        template: {},
+        active: false,
+        createdTs: '2026-07-23T18:15:00.000Z',
+        updatedTs: pausedTs,
+        calendarItemTemplate: { timeOfDay: '21:15', duration: 15 },
+        calendarEventId: 'recurring-master-issues',
+        calendarIntegrationId: 'int-issues',
+        calendarSyncConfigId: 'sync-issues',
+    };
+    await routinesDAO.insertOne(routine);
+    const earlierPause: OperationInterface = {
+        _id: `op-${crypto.randomUUID()}`,
+        user: userId,
+        deviceId: 'dev-1',
+        ts: dayjs(pausedTs).subtract(1, 'second').toISOString(),
+        entityType: 'routine',
+        entityId: routine._id,
+        opType: 'update',
+        snapshot: routine,
+    };
+    await operationsDAO.insertOne(earlierPause);
+    const op = makeFailedOp(userId, {
+        entityType: 'routine',
+        entityId: routine._id,
+        opType: 'update',
+        snapshot: routine,
+        failureReason: 'transient_exhausted',
+        failureDetail: 'Rate Limit Exceeded',
+    });
+    await operationsDAO.insertOne(op);
+    return op;
+}
+
+function runningMaster() {
+    return {
+        id: 'recurring-master-issues',
+        title: 'Video recording',
+        status: 'confirmed' as const,
+        timeStart: '2026-07-23T21:15:00+03:00',
+        timeEnd: '2026-07-23T21:30:00+03:00',
+        recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=TH'],
+        updated: '2026-12-03T19:00:00.000Z',
+    };
+}
+
 // ─── GET /sync/issues ──────────────────────────────────────────────────────
 
 describe('GET /sync/issues', () => {
@@ -523,6 +582,91 @@ describe('POST /sync/issues/:opId/retry', () => {
         const [refreshed] = await operationsDAO.findArray({ user: userId, entityId: op.entityId, syncFailed: true });
         if (!refreshed) throw new Error('expected the re-failed retried op to persist');
         expect(refreshed.failureReason).toBe('transient_exhausted');
+    });
+
+    // 2026-12-05: a pause whose cap was rate-limited. Replaying the op diffed it against the op before
+    // it — also paused — saw no transition, and cleared the row without ever capping the series.
+    it('retrying a rate-limited pause caps the series that Google still runs', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedRateLimitedPauseOp(await getUserId(cookie));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent').mockResolvedValue(runningMaster());
+        const capSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'capRecurringEvent').mockResolvedValue(undefined);
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+        expect(capSpy).toHaveBeenCalledExactlyOnceWith('recurring-master-issues', expect.any(String), expect.any(String), expect.any(String));
+        expect(await operationsDAO.findArray({ user: op.user, entityId: op.entityId, syncFailed: true })).toHaveLength(0);
+    });
+
+    // The retry route republishes the op under a fresh ts; the cap must still land at the pause.
+    it('caps a pause retried days later at the day before the pause, not the retry', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const op = await seedRateLimitedPauseOp(userId);
+        const pausedTs = dayjs().subtract(3, 'day').toISOString();
+        await routinesDAO.updateOne({ _id: op.entityId }, { $set: { updatedTs: pausedTs } });
+        await operationsDAO.updateOne({ _id: op._id }, { $set: { 'snapshot.updatedTs': pausedTs } });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent').mockResolvedValue(runningMaster());
+        const capSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'capRecurringEvent').mockResolvedValue(undefined);
+
+        await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        const expectedUntil = `${dayjs(pausedTs).subtract(1, 'day').utc().format('YYYYMMDD')}T235959Z`;
+        expect(capSpy).toHaveBeenCalledExactlyOnceWith('recurring-master-issues', expectedUntil, expect.any(String), expect.any(String));
+    });
+
+    it('re-marks a pause retry that Google rate-limits again', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const op = await seedRateLimitedPauseOp(userId);
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent').mockResolvedValue(runningMaster());
+        const stillThrottled = Object.assign(new Error('Rate Limit Exceeded'), { code: 403, errors: [{ reason: 'rateLimitExceeded' }] });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'capRecurringEvent').mockRejectedValue(stillThrottled);
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        const body = (await res.json()) as { ok: boolean; failureReason?: string };
+        expect(body).toEqual({ ok: false, failureReason: 'transient_exhausted' });
+        const [refreshed] = await operationsDAO.findArray({ user: userId, entityId: op.entityId, syncFailed: true });
+        if (!refreshed) throw new Error('expected the re-failed retried op to persist');
+        expect(refreshed.failureReason).toBe('transient_exhausted');
+    });
+
+    // Replaying the op would push its stale snapshot: a re-pause or re-link of a routine that is gone.
+    it('settles a routine op retry without touching Google once the routine is deleted', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedRateLimitedPauseOp(await getUserId(cookie));
+        await routinesDAO.deleteByOwner(op.entityId, op.user);
+        const getEventSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent');
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+        expect(getEventSpy).not.toHaveBeenCalled();
+    });
+
+    it('never re-links a routine that was disconnected from Google since the failure', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedRateLimitedPauseOp(await getUserId(cookie));
+        await routinesDAO.updateOne({ _id: op.entityId }, { $set: { lastKnownCalendarEventId: 'recurring-master-issues' } });
+        const getEventSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'getEvent');
+
+        await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect(getEventSpy).not.toHaveBeenCalled();
+    });
+
+    // Reporting success here would drop the row while Google still runs the series.
+    it('keeps the row, asking for a reconnect, when the calendar connection is suspended', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedRateLimitedPauseOp(await getUserId(cookie));
+        await calendarIntegrationsDAO.updateOne({ _id: 'int-issues' }, { $set: { status: 'suspended' } });
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect(await res.json()).toEqual({ ok: false, failureReason: 'scope_missing' });
     });
 
     it("returns 404 when retrying another user's op (tenant isolation)", async () => {

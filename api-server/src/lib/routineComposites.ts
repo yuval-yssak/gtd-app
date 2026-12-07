@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import dayjs from 'dayjs';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
-import type { ItemInterface, OperationInterface, RoutineInterface } from '../types/entities.js';
+import type { GCalOpMeta, ItemInterface, OperationInterface, RoutineInterface } from '../types/entities.js';
 import { applyAndPublishOperation, applyAndPublishOperations, type RawOperation } from './applyOperation.js';
 import { withoutExceptionsFrom, withoutExceptionsPastSeriesEnd } from './routineExceptionPrune.js';
 import { ensureFirstRoutineItem } from './routineItemGeneration.js';
@@ -48,7 +48,7 @@ export async function pauseRoutine(ctx: CompositeContext, routineId: string): Pr
     const now = dayjs().toISOString();
     // User-local today — "future" is judged against the user's calendar day, not the server's.
     const todayStr = await userLocalDate(ctx.userId);
-    await trashFutureOpenItemsForRoutine(ctx, routineId, todayStr, now);
+    await trashFutureOpenItemsForRoutine(ctx, routine, todayStr, now);
     // The pause pushback caps the Google master at yesterday, so exceptions from today on name
     // occurrences that no longer exist — and would wrongly apply to a resumed series on those dates.
     return updateRoutine(ctx, withoutExceptionsFrom(routine, todayStr), { active: false }, now);
@@ -132,8 +132,8 @@ export async function splitRoutine(ctx: CompositeContext, routineId: string, par
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-async function trashFutureOpenItemsForRoutine(ctx: CompositeContext, routineId: string, fromDate: string, now: string): Promise<void> {
-    const candidates = await itemsDAO.findArray({ user: ctx.userId, routineId } as never);
+async function trashFutureOpenItemsForRoutine(ctx: CompositeContext, routine: RoutineInterface, fromDate: string, now: string): Promise<void> {
+    const candidates = await itemsDAO.findArray({ user: ctx.userId, routineId: routine._id } as never);
     const futureOpen = candidates.filter((i) => isFutureOpen(i, fromDate));
     if (!futureOpen.length) {
         return;
@@ -152,9 +152,18 @@ async function trashFutureOpenItemsForRoutine(ctx: CompositeContext, routineId: 
             opType: 'update' as const,
             entityId: item._id ?? '',
             snapshot: { ...rest, status: 'trash' as const, updatedTs: now },
+            ...seriesCapGCalMeta(routine),
         };
     });
     await applyAndPublishOperations(ctx.userId, ops, { deviceId: `api:${ctx.tokenId}`, now, strict: true, skipCalendarLinkCarryForward: true });
+}
+
+// The pause caps the Google series, which already removes these occurrences there. Cancelling each
+// one as well would send one write per occurrence — a burst Google rate-limits. Mirrors the client.
+const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true };
+
+function seriesCapGCalMeta(routine: RoutineInterface) {
+    return routine.routineType === 'calendar' ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {};
 }
 
 /** Trash (update op) every item still in native `nextAction` status for the routine. Trash — not

@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import type { CalendarProvider } from '../calendarProviders/CalendarProvider.js';
+import type { CalendarProvider, GCalEvent } from '../calendarProviders/CalendarProvider.js';
 import { attendeesEqual, buildDeterministicGCalId, isDuplicateIdError, isGoogleApiError } from '../calendarProviders/GoogleCalendarProvider.js';
 import calendarIntegrationsDAO from '../dataAccess/calendarIntegrationsDAO.js';
 import calendarSyncConfigsDAO from '../dataAccess/calendarSyncConfigsDAO.js';
@@ -11,6 +11,7 @@ import type {
     CalendarSyncConfigInterface,
     ItemInterface,
     OperationInterface,
+    OpFailureReason,
     OpType,
     RoutineInterface,
 } from '../types/entities.js';
@@ -23,7 +24,7 @@ import { categorizeGCalError } from './gcalErrorCategorization.js';
 import { markdownToHtml } from './markdownHtml.js';
 import { isDuplicateKeyError } from './mongoErrors.js';
 import { recordOperation } from './operationHelpers.js';
-import { markOpFailed } from './opFailure.js';
+import { markOpFailed, RETRYABLE_FAILURE_REASONS } from './opFailure.js';
 import {
     buildCalendarInstanceEventId,
     normalizeMasterEventId,
@@ -1268,12 +1269,20 @@ async function pushExistingRoutineToGCal(snapshot: RoutineInterface, userId: str
     if (!ctx) {
         return;
     }
-
-    await withAuthFailureHandling(ctx.integration._id, () => ctx.provider.updateRecurringEvent(calendarEventId, snapshot, ctx.config.calendarId, ctx.timeZone));
-    const htmlForSync = snapshot.template.notes !== undefined ? markdownToHtml(snapshot.template.notes) : undefined;
-    await stampRoutineLastPushed(userId, snapshot._id, htmlForSync);
-    await propagateRoutineNotesToItems(snapshot._id, snapshot.template.notes, userId);
+    await updateSeriesWithContext({ routine: snapshot, calendarEventId }, ctx);
     return;
+}
+
+/**
+ * The full series patch plus its bookkeeping: `lastSyncedNotes` keeps the inbound sync from reading
+ * our own description back as a Google edit, and generated items pick up the routine's notes.
+ */
+async function updateSeriesWithContext(series: LinkedSeries, ctx: PushContext): Promise<void> {
+    const { routine, calendarEventId } = series;
+    await withAuthFailureHandling(ctx.integration._id, () => ctx.provider.updateRecurringEvent(calendarEventId, routine, ctx.config.calendarId, ctx.timeZone));
+    const htmlForSync = routine.template.notes !== undefined ? markdownToHtml(routine.template.notes) : undefined;
+    await stampRoutineLastPushed(routine.user, routine._id, htmlForSync);
+    await propagateRoutineNotesToItems(routine._id, routine.template.notes, routine.user);
 }
 
 /** Creates a new GCal recurring event for a calendar routine that isn't linked yet. */
@@ -1605,6 +1614,278 @@ export async function runMissedPushSweep(scope: MissedPushSweepScope, buildProvi
         return repushed + 1;
     }, Promise.resolve(0));
     return { repushedItems: outcomes };
+}
+
+/** A routine with the Google series it is linked to — the id narrowed once, where the link is checked. */
+interface LinkedSeries {
+    routine: RoutineInterface;
+    calendarEventId: string;
+}
+
+/** Most routines one sweep re-sends: each costs Google calls, and the sync route runs on every client sync cycle. */
+const ROUTINE_SERIES_SWEEP_LIMIT = 20;
+
+/** One routine whose series push failed, with the failed ops on record for it (oldest first). Null routine = deleted since. */
+interface FailedRoutinePush {
+    routineId: string;
+    routine: RoutineInterface | null;
+    failedOps: OperationInterface[];
+}
+
+/**
+ * Re-sends routines whose series push failed retryably (rate limit, outage) — the same rows the
+ * SyncIssuesPanel offers a Retry for — and clears those rows when Google accepts. Without it a
+ * rate-limited pause left Google running a series Done showed paused until someone pressed Retry.
+ * Keyed on recorded failures, never on timestamps: an inactive or freshly-touched routine is not
+ * proof of a lost push (duplicates, retirements and server bookkeeping all look like that).
+ */
+export async function runRoutineSeriesSweep(scope: MissedPushSweepScope, buildProvider: ProviderFactory): Promise<{ repushedRoutines: number }> {
+    const failures = await collectFailedRoutinePushes(scope);
+    if (!hasAtLeastOne(failures)) {
+        return { repushedRoutines: 0 };
+    }
+    console.log('[gcal-pushback] routine series sweep', { userId: scope.userId, integrationId: scope.integrationId, candidates: failures.length });
+    const repushedRoutines = await failures.reduce(async (prevPromise: Promise<number>, failure) => {
+        const repushed = await prevPromise;
+        const isSettled = await settleFailedRoutinePush(failure, buildProvider);
+        await sleep(MISSED_PUSH_PACE_MS);
+        return isSettled ? repushed + 1 : repushed;
+    }, Promise.resolve(0));
+    return { repushedRoutines };
+}
+
+async function collectFailedRoutinePushes(scope: MissedPushSweepScope): Promise<FailedRoutinePush[]> {
+    const failedOps = await operationsDAO.findArray(
+        {
+            user: scope.userId,
+            entityType: 'routine',
+            opType: { $ne: 'delete' },
+            syncFailed: true,
+            failureReason: { $in: [...RETRYABLE_FAILURE_REASONS] },
+            ts: { $lt: scope.before },
+        },
+        { sort: { ts: 1 } },
+    );
+    const routineIds = [...new Set(failedOps.map((op) => op.entityId))];
+    const routines = await routinesDAO.findArray({ user: scope.userId, _id: { $in: routineIds } });
+    const routineById = new Map(routines.map((routine) => [routine._id, routine]));
+    // Filtered before the limit: another integration's leftovers (a dead connection's copies) would
+    // otherwise hold the oldest slots forever and starve this integration's routines.
+    return routineIds
+        .map((routineId) => ({ routineId, routine: routineById.get(routineId) ?? null, failedOps: failedOps.filter((op) => op.entityId === routineId) }))
+        .filter(({ routine }) => !routine || routine.calendarIntegrationId === scope.integrationId)
+        .slice(0, ROUTINE_SERIES_SWEEP_LIMIT);
+}
+
+/** Re-sends one failed routine and records the result on its failed ops. True when Google now matches Done. */
+async function settleFailedRoutinePush(failure: FailedRoutinePush, buildProvider: ProviderFactory): Promise<boolean> {
+    const { routine } = failure;
+    if (!routine) {
+        await markOpsFailed(failure.failedOps, 'entity_missing', 'The routine no longer exists');
+        return false;
+    }
+    const outcome = await captureSeriesRepush({ routine, pausedAt: pausedAtOf(failure.failedOps, routine) }, buildProvider);
+    return await recordSeriesRepush(failure.failedOps, outcome);
+}
+
+/**
+ * When a paused routine was paused: the first failed paused snapshot after the last failed active
+ * one (an earlier pause cycle was undone by a resume), else its last edit. The snapshot's
+ * `updatedTs`, never the op's `ts` — a Sync issues Retry republishes the op under a fresh `ts`.
+ */
+function pausedAtOf(failedOps: OperationInterface[], routine: RoutineInterface): string {
+    const snapshots = failedOps.map((op) => op.snapshot as RoutineInterface | null);
+    const lastActiveIndex = snapshots.findLastIndex((snapshot) => snapshot?.active === true);
+    const pauseSnapshot = snapshots.slice(lastActiveIndex + 1).find((snapshot) => snapshot?.active === false);
+    return pauseSnapshot?.updatedTs ?? routine.updatedTs;
+}
+
+/** What one series re-push did. `blocked` can never succeed as things stand; `unavailable` may later. */
+type SeriesRepushResult =
+    | { kind: 'pushed' }
+    | { kind: 'inSync' }
+    | { kind: 'blocked'; reason: string }
+    | { kind: 'unavailable' }
+    | { kind: 'failed'; error: unknown };
+
+/** The routine to re-send and, for a paused one, when it was paused — the series ends the day before. */
+interface SeriesRepush {
+    routine: RoutineInterface;
+    pausedAt: string;
+}
+
+async function captureSeriesRepush(repush: SeriesRepush, buildProvider: ProviderFactory): Promise<SeriesRepushResult> {
+    try {
+        return await repushRoutineSeries(repush, buildProvider);
+    } catch (error) {
+        console.error('[gcal-pushback] routine series re-push failed', { routineId: repush.routine._id, err: error });
+        return { kind: 'failed', error };
+    }
+}
+
+/** Clears the failed ops when Google now matches; marks them Dismiss-only when it never will. */
+async function recordSeriesRepush(failedOps: OperationInterface[], result: SeriesRepushResult): Promise<boolean> {
+    if (result.kind === 'pushed' || result.kind === 'inSync') {
+        await clearOpFailures(failedOps);
+        return true;
+    }
+    if (result.kind === 'blocked') {
+        await markOpsFailed(failedOps, 'terminal', result.reason);
+        return false;
+    }
+    if (result.kind === 'failed' && isGoogleApiError(result.error) && PERMANENT_REJECTION_STATUSES.has(result.error.code)) {
+        await markOpsFailed(failedOps, 'terminal', 'Google Calendar rejected the change');
+    }
+    return false;
+}
+
+async function markOpsFailed(ops: OperationInterface[], reason: OpFailureReason, detail: string): Promise<void> {
+    await Promise.all(ops.map((op) => markOpFailed(op._id, reason, detail)));
+}
+
+async function clearOpFailures(ops: OperationInterface[]): Promise<void> {
+    await Promise.all(
+        ops.map((op) => operationsDAO.updateOne({ _id: op._id }, { $unset: { syncFailed: '', failureReason: '', failureDetail: '', failedTs: '' } })),
+    );
+}
+
+/**
+ * Sync issues Retry of a routine op. A linked routine is re-sent as stored NOW: replaying the op
+ * diffs it against the op before it, so a retried pause after another paused op saw no transition
+ * and never capped the series. A delete replays; a routine that is gone or disconnected (`lastKnown*`)
+ * has nothing to push; a never-linked one replays its creation from the current row, not the op's
+ * possibly stale snapshot. An integration that is not active marks the op `scope_missing` — the
+ * reconnect remediation — rather than reporting a push that never happened as a success.
+ */
+export async function retryRoutineOp(op: OperationInterface, buildProvider: ProviderFactory): Promise<OperationInterface[]> {
+    if (op.opType === 'delete') {
+        return await maybePushToGCal(op, buildProvider);
+    }
+    const routine = await routinesDAO.findByOwnerAndId(op.entityId, op.user);
+    if (!routine || routine.lastKnownCalendarEventId) {
+        return [];
+    }
+    if (!routine.calendarEventId) {
+        return await maybePushToGCal({ ...op, snapshot: routine }, buildProvider);
+    }
+    const pausedAt = pausedAtOf([op], routine);
+    await recordRetriedSeriesRepush(op, await captureSeriesRepush({ routine, pausedAt }, buildProvider));
+    return [];
+}
+
+async function recordRetriedSeriesRepush(op: OperationInterface, result: SeriesRepushResult): Promise<void> {
+    if (result.kind === 'failed') {
+        await markOpFailed(op._id, categorizeGCalError(result.error), result.error instanceof Error ? result.error.message : 'GCal push failed');
+        return;
+    }
+    if (result.kind === 'blocked') {
+        await markOpFailed(op._id, 'terminal', result.reason);
+        return;
+    }
+    if (result.kind === 'unavailable') {
+        await markOpFailed(op._id, 'scope_missing', 'Google Calendar is not connected — reconnect it in Settings');
+    }
+}
+
+/**
+ * Re-sends one routine's series as stored now. An active routine gets the full series patch; a
+ * paused one is capped at the day before `pausedAt`, only while Google still runs it open-ended.
+ * Refuses (`blocked`) whatever could hit a series that is not this routine's alone: another routine
+ * on the same event id (a demoted duplicate, an 18 June reconnect copy), a series Google retired or
+ * deleted, a link whose integration or calendar is gone — never the default-calendar fallback.
+ */
+async function repushRoutineSeries(repush: SeriesRepush, buildProvider: ProviderFactory): Promise<SeriesRepushResult> {
+    const series = await linkedSeriesOf(repush.routine);
+    if ('reason' in series) {
+        return { kind: 'blocked', reason: series.reason };
+    }
+    const ctx = await resolveOwnPushContext(repush.routine, buildProvider);
+    if (ctx === 'missing') {
+        return { kind: 'blocked', reason: 'The routine’s Google Calendar link no longer exists' };
+    }
+    if (!ctx) {
+        return { kind: 'unavailable' };
+    }
+    if (repush.routine.active) {
+        await updateSeriesWithContext(series, ctx);
+        return { kind: 'pushed' };
+    }
+    return await capPausedSeries(series, repush.pausedAt, ctx);
+}
+
+/** The routine's series when it is this routine's alone, or why it must not be pushed. */
+async function linkedSeriesOf(routine: RoutineInterface): Promise<LinkedSeries | { reason: string }> {
+    const { calendarEventId } = routine;
+    if (routine.routineType !== 'calendar' || !calendarEventId || routine.lastKnownCalendarEventId) {
+        return { reason: 'The routine is not linked to Google Calendar' };
+    }
+    if (routine.retiredByGCal) {
+        return { reason: 'Google Calendar ended this series' };
+    }
+    const others = (await findRoutinesOnMasterEvent(calendarEventId, routine.user)).filter((other) => other._id !== routine._id);
+    if (hasAtLeastOne(others.filter((other) => blocksRepushOf(routine, other)))) {
+        return { reason: 'Another routine is linked to the same Google series' };
+    }
+    return { routine, calendarEventId };
+}
+
+/**
+ * Whether another routine on the same event id makes re-pushing this one unsafe. Capping ends the
+ * series for every routine on it, so a paused routine yields to any of them; an active routine's
+ * patch carries its own state, and only another active routine (one per series and integration
+ * by index — so a different integration's) could be overwritten by it. A demoted inactive copy
+ * therefore never blocks repairing the live routine.
+ */
+function blocksRepushOf(routine: RoutineInterface, other: RoutineInterface): boolean {
+    return !routine.active || other.active;
+}
+
+/**
+ * The push context of the routine's own integration and calendar. `'missing'` when either is gone
+ * or they don't belong together; null when the integration is not active (suspended/revoked).
+ */
+async function resolveOwnPushContext(routine: RoutineInterface, buildProvider: ProviderFactory): Promise<PushContext | null | 'missing'> {
+    const { calendarIntegrationId, calendarSyncConfigId } = routine;
+    if (!calendarIntegrationId || !calendarSyncConfigId) {
+        return 'missing';
+    }
+    const [integration, config] = await Promise.all([
+        calendarIntegrationsDAO.findByOwnerAndIdDecrypted(calendarIntegrationId, routine.user),
+        calendarSyncConfigsDAO.findByOwnerAndId(calendarSyncConfigId, routine.user),
+    ]);
+    if (!integration || config?.integrationId !== calendarIntegrationId) {
+        return 'missing';
+    }
+    return await resolvePushContext({ integrationId: calendarIntegrationId, configId: calendarSyncConfigId }, routine.user, buildProvider);
+}
+
+/**
+ * Caps a paused routine's series while Google still runs it open-ended. A series Google already
+ * ends is left alone; one Google deleted is not this code's to interpret.
+ */
+async function capPausedSeries(series: LinkedSeries, pausedAt: string, ctx: PushContext): Promise<SeriesRepushResult> {
+    const { routine, calendarEventId } = series;
+    const googleMaster = await withAuthFailureHandling(ctx.integration._id, () => ctx.provider.getEvent(ctx.config.calendarId, calendarEventId));
+    const googleRule = googleMaster?.status === 'cancelled' ? undefined : googleMaster && googleRRule(googleMaster);
+    if (!googleRule) {
+        return { kind: 'blocked', reason: 'The series no longer exists in Google Calendar' };
+    }
+    if (seriesHasEnd(googleRule)) {
+        return { kind: 'inSync' };
+    }
+    const untilDate = `${dayjs(pausedAt).subtract(1, 'day').utc().format('YYYYMMDD')}T235959Z`;
+    console.log('[gcal-pushback] capping a paused routine series still running in Google', { routineId: routine._id, untilDate });
+    await withAuthFailureHandling(ctx.integration._id, () => ctx.provider.capRecurringEvent(calendarEventId, untilDate, ctx.config.calendarId, ctx.timeZone));
+    return { kind: 'pushed' };
+}
+
+/** The master's RRULE body (without the `RRULE:` prefix), or undefined when Google holds none. */
+function googleRRule(googleMaster: GCalEvent): string | undefined {
+    return googleMaster.recurrence?.find((line) => line.startsWith('RRULE:'))?.slice('RRULE:'.length);
+}
+
+function seriesHasEnd(rrule: string): boolean {
+    return rrule.split(';').some((part) => part.startsWith('UNTIL=') || part.startsWith('COUNT='));
 }
 
 /**

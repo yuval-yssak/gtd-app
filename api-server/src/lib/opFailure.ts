@@ -2,6 +2,14 @@ import dayjs from 'dayjs';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import type { OpFailureReason } from '../types/entities.js';
 
+/** Failure reasons a Retry can still fix — the SyncIssuesPanel offers Retry for these, Dismiss only for the rest. */
+export const RETRYABLE_FAILURE_REASONS: ReadonlySet<OpFailureReason> = new Set<OpFailureReason>([
+    'transient_exhausted',
+    'scope_missing',
+    'edit_conflict',
+    'calendar_missing',
+]);
+
 /** failureDetail is shown in the SyncIssuesPanel — cap so a giant stack trace doesn't blow up the row. */
 export const FAILURE_DETAIL_MAX_LEN = 200;
 

@@ -648,8 +648,9 @@ export type OpFailureReason =
 
 /**
  * How pushback treats Google for one op. `keepGoogleEvent` rides on a trash op that disposes of
- * an item in Done only — a missed past routine occurrence — so the Google event (or instance)
- * stays as history instead of being deleted or cancelled. An op-level sidecar, never an item
+ * an item in Done only, so Google's event (or instance) is left as it is: a missed past routine
+ * occurrence stays as history, and a paused routine's future occurrences go with the series cap
+ * rather than one cancellation each. An op-level sidecar, never an item
  * field: it describes this one write, and a field would linger on a row restored from the trash.
  */
 export interface GCalOpMeta {

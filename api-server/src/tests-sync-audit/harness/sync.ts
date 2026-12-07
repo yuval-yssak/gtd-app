@@ -48,14 +48,14 @@ export async function mintSessionCookie(userId: string): Promise<string> {
 export async function triggerSync(
     sessionCookie: string,
     integrationId: string,
-): Promise<{ ok: boolean; syncedRoutines?: number; syncedCalendars?: number; error?: string }> {
+): Promise<{ ok: boolean; syncedRoutines?: number; syncedCalendars?: number; repushedRoutines?: number; error?: string }> {
     const res = await getApp().fetch(
         new Request(`http://localhost:4000/calendar/integrations/${integrationId}/sync`, {
             method: 'POST',
             headers: { Cookie: `${SESSION_COOKIE_NAME}=${sessionCookie}` },
         }),
     );
-    const body = (await res.json()) as { ok?: boolean; syncedRoutines?: number; syncedCalendars?: number; error?: string };
+    const body = (await res.json()) as { ok?: boolean; syncedRoutines?: number; syncedCalendars?: number; repushedRoutines?: number; error?: string };
     return { ok: res.ok && body.ok === true, ...body };
 }
 
