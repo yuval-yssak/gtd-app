@@ -67,5 +67,15 @@ async function carryForwardOne(userId: string, op: ItemSnapshotOp, opts: ItemCar
     }
     markRepeatTrash(existing, op);
     const withRank = stampStatusBeforeDone(existing, carryForwardRank(existing, op.snapshot));
-    op.snapshot = opts.skipCalendarLink ? withRank : carryForwardCalendarLink(existing, withRank);
+    const hydrated = opts.skipCalendarLink ? withRank : carryForwardCalendarLink(existing, withRank);
+    op.snapshot = isLeftToSeriesCap(op) ? withoutInstanceId(hydrated) : hydrated;
+}
+
+/** A pause's trash of a routine occurrence — see `GCalOpMeta.seriesCapped`. */
+function isLeftToSeriesCap(op: ItemSnapshotOp): boolean {
+    return op.gcalMeta?.seriesCapped === true && op.snapshot.status === 'trash';
+}
+
+function withoutInstanceId({ calendarInstanceEventId: _released, ...rest }: ItemInterface): ItemInterface {
+    return rest;
 }

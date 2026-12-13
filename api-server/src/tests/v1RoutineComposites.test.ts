@@ -128,7 +128,7 @@ describe('POST /v1/routines/:id/pause', () => {
         expect(res.status).toBe(200);
 
         const itemOps = await operationsDAO.findArray({ user: userId, entityType: 'item', entityId: 'i-occ' });
-        expect(itemOps.map((op) => op.gcalMeta)).toEqual([{ sendUpdates: 'none', keepGoogleEvent: true }]);
+        expect(itemOps.map((op) => op.gcalMeta)).toEqual([{ sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true }]);
     });
 
     it('drops exceptions from today on, which the paused series no longer has, and keeps earlier ones', async () => {

@@ -99,6 +99,18 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
         return super.replaceByOwner(entityId, ownerId, markBriefStaleOnDocument(doc));
     }
 
+    /**
+     * Replaces the row only while it still stands as `read` — same owner, status and `updatedTs` —
+     * and never upserts. For server writes built from an earlier read (the resume's revive of a
+     * trashed occurrence): a device op landing in between (a restore, an edit, a hard delete) wins
+     * instead of being overwritten or resurrected. Returns whether the row matched.
+     */
+    async replaceIfUnchanged(read: ItemInterface, doc: ItemInterface): Promise<boolean> {
+        const asRead = { _id: read._id, user: read.user, status: read.status, updatedTs: read.updatedTs };
+        const result = await this.collection.replaceOne(asRead as never, markBriefStaleOnDocument(doc), { upsert: false });
+        return result.matchedCount > 0;
+    }
+
     override async updateOne(
         filter: Parameters<AbstractDAO<ItemInterface>['updateOne']>[0],
         update: UpdateFilter<ItemInterface> | Document[],

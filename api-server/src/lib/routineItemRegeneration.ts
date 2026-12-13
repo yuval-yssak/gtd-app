@@ -88,10 +88,15 @@ function buildExceptionDateSet(routine: RoutineInterface): Set<string> {
     );
 }
 
+/** The last instant the server regenerates occurrences up to. */
+export function generationHorizonEnd(): dayjs.Dayjs {
+    return dayjs().add(HORIZON_MONTHS, 'month').endOf('day');
+}
+
 /** Rrule occurrences from today through the horizon, minus any dates carried by exceptions. */
 function getValidFutureOccurrences(routine: RoutineInterface): Date[] {
     const startDate = dayjs().startOf('day').subtract(1, 'ms').toDate();
-    const endDate = dayjs().add(HORIZON_MONTHS, 'month').endOf('day').toDate();
+    const endDate = generationHorizonEnd().toDate();
     // Parse the anchor as UTC so a startDate like "2026-06-15" doesn't shift a day in non-UTC TZs.
     const anchorTs = routine.startDate ?? routine.createdTs;
     const rule = buildCalendarRule(routine.rrule, dayjs.utc(anchorTs.slice(0, 10)).toDate());
@@ -318,12 +323,43 @@ export async function regenerateFutureRoutineItems(routine: RoutineInterface, us
         return [];
     }
     const liveByDate = await futureLiveItemsByDate(routine, userId, timeZone);
+    // Read BEFORE the orphan trash below, so a row this run trashes is replaced, never revived.
+    const releasedByDate = await releasedTrashByDate(routine._id, userId);
     // Paused routines hold zero future open items: every live item is an orphan (exception-pinned ones
     // included — pause trashes every future occurrence), nothing is required.
     const required = routine.active ? withPinnedDates(await requiredDatesNotAlreadyClaimed(routine, userId), liveByDate) : new Set<string>();
     const trashedOps = await trashOrphanedItems(routine, userId, now, liveByDate, required);
-    const createdOps = await createMissingOccurrences(routine, userId, now, timeZone, liveByDate, required);
+    const missing = missingOccurrenceDates(routine, now, liveByDate, required);
+    const createdOps = await materializeOccurrences({ routine, userId, now, timeZone }, missing, releasedByDate);
     return [...trashedOps, ...createdOps];
+}
+
+/** An item row as stored — its `_id` always set. */
+type StoredOccurrence = ItemInterface & { _id: string };
+
+/** One regeneration pass: the routine, its owner, the pass's write time and the calendar zone for instance ids. */
+interface RegenerationPass {
+    routine: RoutineInterface;
+    userId: string;
+    now: string;
+    timeZone: string | undefined;
+}
+
+/**
+ * Future trashed rows of the routine that hold no `calendarInstanceEventId`, by occurrence date — rows
+ * a pause left to the series cap (`gcalMeta.seriesCapped`), or that a sync-engine path released. The
+ * regeneration revives such a row instead of inserting a fresh one beside it, so a restore from the
+ * trash can never give a date a second row. A trashed row that still holds its id is a user's skip
+ * and is never revived: its id is what keeps the date from coming back.
+ */
+async function releasedTrashByDate(routineId: string, userId: string): Promise<Map<string, StoredOccurrence>> {
+    const todayStr = dayjs().startOf('day').format('YYYY-MM-DD');
+    const trashed = await itemsDAO.findArray({ user: userId, routineId, status: 'trash', timeStart: { $gte: todayStr } });
+    const released = trashed
+        .filter((item): item is StoredOccurrence => !item.calendarInstanceEventId && item._id !== undefined)
+        .sort((a, b) => a.updatedTs.localeCompare(b.updatedTs));
+    // Latest last, so the most recently trashed row of a date wins the map slot.
+    return new Map(released.map((item) => [(item.timeStart ?? '').slice(0, 10), item]));
 }
 
 /**
@@ -432,7 +468,7 @@ async function requiredDatesNotAlreadyClaimed(routine: RoutineInterface, userId:
 /**
  * Trashes only the live items the current schedule no longer wants: a date the rrule no longer
  * produces, or one whose timing/title drifted from what the routine would now generate (so the stale
- * row is replaced by a fresh one in `createMissingOccurrences`). A live item matching its required
+ * row is replaced by a fresh one in `materializeOccurrences`). A live item matching its required
  * date is left untouched — this is what makes an unchanged re-report a no-op.
  */
 async function trashOrphanedItems(
@@ -488,25 +524,28 @@ function itemDriftsFromSchedule(item: ItemInterface, routine: RoutineInterface, 
 }
 
 /**
- * Inserts a fresh calendar item for each required date not already covered by a surviving live item.
- * `required` has already excluded dates held by a disposed item of this routine (done/transformed), so
- * we never duplicate an occurrence the user has already completed or re-homed.
+ * Required dates not covered by a surviving live item. `required` has already excluded dates held by a
+ * disposed item of this routine (done/transformed), so we never duplicate an occurrence the user has
+ * already completed or re-homed.
  */
-async function createMissingOccurrences(
-    routine: RoutineInterface,
-    userId: string,
-    now: string,
-    timeZone: string | undefined,
-    liveByDate: Map<string, LiveOccurrence>,
-    required: Set<string>,
-): Promise<OperationInterface[]> {
+function missingOccurrenceDates(routine: RoutineInterface, now: string, liveByDate: Map<string, LiveOccurrence>, required: Set<string>): string[] {
     // A live item survives (is not recreated) only when its date is required AND it keeps the schedule —
     // mirror that exact predicate so a drifted item, just trashed above, gets a fresh replacement.
     const survivingDates = new Set(
         [...liveByDate].filter(([date, occurrence]) => required.has(date) && keepsSchedule(occurrence, routine, now)).map(([date]) => date),
     );
-    const missing = [...required].filter((date) => !survivingDates.has(date)).map((date) => dayjs.utc(date).toDate());
-    const ops = await Promise.all(missing.map((date) => insertFreshOccurrence(routine, userId, now, date, timeZone)));
+    return [...required].filter((date) => !survivingDates.has(date));
+}
+
+/** Brings each missing date back: by reviving its released trashed row when it has one, else by inserting a fresh row. */
+async function materializeOccurrences(pass: RegenerationPass, dates: string[], releasedByDate: Map<string, StoredOccurrence>): Promise<OperationInterface[]> {
+    const ops = await Promise.all(
+        dates.map((date) => {
+            const released = releasedByDate.get(date);
+            const occurrence = buildCalendarItem(pass.userId, pass.routine, dayjs.utc(date).toDate(), pass.now, pass.timeZone);
+            return released ? reviveOccurrence(pass, released, occurrence) : insertFreshOccurrence(pass, occurrence);
+        }),
+    );
     return ops.filter((op): op is OperationInterface => op !== null);
 }
 
@@ -516,29 +555,44 @@ async function createMissingOccurrences(
  * GCal series already owns this instance date — is swallowed (logged, skipped) so one stray duplicate
  * can never reject the whole regeneration and throw the webhook sync. The other occurrences still insert.
  */
-async function insertFreshOccurrence(
-    routine: RoutineInterface,
-    userId: string,
-    now: string,
-    date: Date,
-    timeZone?: string,
-): Promise<OperationInterface | null> {
-    const item = buildCalendarItem(userId, routine, date, now, timeZone);
+async function insertFreshOccurrence(pass: RegenerationPass, item: ItemInterface): Promise<OperationInterface | null> {
+    const isWritten = await writeUnlessSiblingOwnsInstance(pass, item, () => itemsDAO.insertOne(item));
+    return isWritten && item._id
+        ? recordOperation(pass.userId, { entityType: 'item', entityId: item._id, snapshot: item, opType: 'create', now: pass.now })
+        : null;
+}
+
+/**
+ * Rewrites a released trashed row as the routine's occurrence for its date — same id, live again,
+ * relinked. Written only while the row is still the trashed one read at the start of the pass: a
+ * device that restored, edited or deleted it meanwhile wins, and the date waits for the next pass.
+ */
+async function reviveOccurrence(pass: RegenerationPass, released: StoredOccurrence, occurrence: ItemInterface): Promise<OperationInterface | null> {
+    const item: ItemInterface = { ...occurrence, _id: released._id, createdTs: released.createdTs };
+    const isWritten = await writeUnlessSiblingOwnsInstance(pass, item, () => itemsDAO.replaceIfUnchanged(released, item));
+    return isWritten && item._id
+        ? recordOperation(pass.userId, { entityType: 'item', entityId: item._id, snapshot: item, opType: 'update', now: pass.now })
+        : null;
+}
+
+/**
+ * Runs the write; false when it reports no match (a guarded revive) or the `(user, calendarInstanceEventId)`
+ * index says a sibling routine on the same series owns the instance.
+ */
+async function writeUnlessSiblingOwnsInstance(pass: RegenerationPass, item: ItemInterface, write: () => Promise<unknown>): Promise<boolean> {
     try {
-        await itemsDAO.insertOne(item);
+        return (await write()) !== false;
     } catch (err) {
-        if (isDuplicateKeyError(err)) {
-            console.warn(
-                `[routine] skipped duplicate instance — already owned by a sibling on this GCal series | routineId=${routine._id} calendarInstanceEventId=${item.calendarInstanceEventId} date=${date.toISOString().slice(0, 10)}`,
-            );
-            return null;
+        if (!isDuplicateKeyError(err)) {
+            throw err;
         }
-        throw err;
+        console.warn('[routine] skipped duplicate instance — already owned by a sibling on this GCal series', {
+            routineId: pass.routine._id,
+            calendarInstanceEventId: item.calendarInstanceEventId,
+            date: (item.timeStart ?? '').slice(0, 10),
+        });
+        return false;
     }
-    if (!item._id) {
-        return null;
-    }
-    return recordOperation(userId, { entityType: 'item', entityId: item._id, snapshot: item, opType: 'create', now });
 }
 
 /**

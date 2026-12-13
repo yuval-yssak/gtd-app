@@ -16,7 +16,7 @@ import { markdownToHtml } from '../lib/markdownHtml.js';
 import { normalizeMasterEventId } from '../lib/routineItemRegeneration.js';
 import { extractUntilFromRrule, parseRfc5545DateTime } from '../lib/rruleHelpers.js';
 import type { CalendarIntegrationInterface, GCalAttendee, GCalEventType, GCalPerson, GCalResponseStatus, RoutineInterface } from '../types/entities.js';
-import type { CalendarProvider, CreatedCalendarEvent, EventSyncResult, GCalEvent, GCalException, MasterContent } from './CalendarProvider.js';
+import type { CalendarProvider, CreatedCalendarEvent, EventSyncResult, GCalEvent, GCalException, InstanceWindow, MasterContent } from './CalendarProvider.js';
 import { SyncTokenInvalidError } from './CalendarProvider.js';
 
 // Every google.calendar() client in this file inherits it: a failed push would otherwise carry the
@@ -778,6 +778,34 @@ export class GoogleCalendarProvider implements CalendarProvider {
             }
             throw err;
         }
+    }
+
+    async listLiveInstanceIds(masterEventId: string, calendarId: string, window: InstanceWindow): Promise<Set<string>> {
+        const ids = new Set<string>();
+        for await (const instance of this.seriesInstances(masterEventId, calendarId, window)) {
+            if (instance.id) {
+                ids.add(instance.id);
+            }
+        }
+        return ids;
+    }
+
+    /** Every live occurrence of a recurring master within `window`, across `events.instances` pages. */
+    private async *seriesInstances(masterEventId: string, calendarId: string, window: InstanceWindow) {
+        const cal = google.calendar({ version: 'v3', auth: this.auth });
+        let pageToken: string | undefined;
+        do {
+            const page = await cal.events.instances({
+                calendarId,
+                eventId: masterEventId,
+                ...window,
+                showDeleted: false,
+                maxResults: 250,
+                ...(pageToken ? { pageToken } : {}),
+            });
+            yield* page.data.items ?? [];
+            pageToken = page.data.nextPageToken ?? undefined;
+        } while (pageToken);
     }
 
     /**

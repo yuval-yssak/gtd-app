@@ -1079,6 +1079,27 @@ describe('calendar push-back — failure surfacing (ops marked syncFailed)', () 
         const regenerated = await itemsDAO.findArray({ user: userId, routineId: routine._id, status: 'calendar' });
         expect(regenerated.length).toBeGreaterThan(0);
     });
+
+    // The staging incident: one Save resumes the routine, then the generator stamps lastGeneratedDate
+    // a second later. Only the resume may reach Google; a second series write that close gets rate-limited.
+    it('pushes the series once for a resume-on-save, not again for the generator stamp right behind it', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        const routine = await insertLinkedRoutine(userId, { active: true, lastGeneratedDate: '2027-01-11' });
+        const pausedTs = dayjs().subtract(1, 'minute').toISOString();
+        await operationsDAO.insertOne(
+            makeOp(userId, { _id: 'op-pause', ts: pausedTs, entityType: 'routine', entityId: routine._id, snapshot: { ...routine, active: false } }),
+        );
+        const updateSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'updateRecurringEvent').mockResolvedValue(undefined);
+        const resumedTs = dayjs().subtract(2, 'second').toISOString();
+
+        await pushPersistedOp(userId, { _id: 'op-resume', ts: resumedTs, entityType: 'routine', entityId: routine._id, snapshot: routine });
+        const stamp = { ...routine, lastGeneratedDate: '2027-02-08' };
+        await pushPersistedOp(userId, { _id: 'op-stamp', ts: dayjs().toISOString(), entityType: 'routine', entityId: routine._id, snapshot: stamp });
+
+        expect(updateSpy).toHaveBeenCalledOnce();
+    });
 });
 
 describe('calendar push-back — routines', () => {
@@ -1111,6 +1132,18 @@ describe('calendar push-back — routines', () => {
         const updateSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'updateRecurringEvent').mockResolvedValue(undefined);
 
         await maybePushToGCal(makeOp(userId, { _id: 'op-rank', entityType: 'routine', entityId: routine._id, snapshot: routine }), mockBuildProvider());
+
+        expect(updateSpy).not.toHaveBeenCalled();
+    });
+
+    // A resume-on-save queues the resume op and then the generator's lastGeneratedDate stamp, about
+    // a second apart. Pushing the series again for the stamp got that second write rate-limited.
+    it('skips the GCal push when only lastGeneratedDate (and updatedTs) changed since the prior op', async () => {
+        const { userId, routine } = await seedLinkedRoutineWithPriorOp({ lastGeneratedDate: '2027-01-11' });
+        const updateSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'updateRecurringEvent').mockResolvedValue(undefined);
+        const stamped = { ...routine, lastGeneratedDate: '2027-02-08' };
+
+        await maybePushToGCal(makeOp(userId, { _id: 'op-generated', entityType: 'routine', entityId: routine._id, snapshot: stamped }), mockBuildProvider());
 
         expect(updateSpy).not.toHaveBeenCalled();
     });

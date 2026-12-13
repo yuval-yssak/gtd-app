@@ -22,6 +22,12 @@ export class SyncTokenInvalidError extends Error {
     }
 }
 
+/** An ISO-datetime window over a recurring series' occurrences. */
+export interface InstanceWindow {
+    timeMin: string;
+    timeMax: string;
+}
+
 export interface GCalException {
     originalDate: string; // ISO date of the original rrule occurrence
     type: 'modified' | 'deleted';
@@ -120,6 +126,12 @@ export interface CalendarProvider {
      */
     capRecurringEvent(eventId: string, untilDate: string, calendarId: string, timeZone: string): Promise<void>;
     listCalendars(): Promise<Array<{ id: string; name: string; primary: boolean; accessRole: string }>>;
+    /**
+     * Ids of the series' occurrences that are live (not cancelled) in Google within `window` — the
+     * same ids `calendarInstanceEventId` holds. The resume reads it as evidence of which trashed
+     * occurrences Google still shows.
+     */
+    listLiveInstanceIds(masterEventId: string, calendarId: string, window: InstanceWindow): Promise<Set<string>>;
     /** @param since ISO datetime string — only exceptions after this point are returned */
     getExceptions(eventId: string, calendarId: string, since: string, masterContent?: MasterContent): Promise<GCalException[]>;
     /** Fetches all events (including cancelled) within the given time window. */

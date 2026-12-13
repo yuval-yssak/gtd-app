@@ -25,13 +25,14 @@ import { markdownToHtml } from './markdownHtml.js';
 import { isDuplicateKeyError } from './mongoErrors.js';
 import { recordOperation } from './operationHelpers.js';
 import { markOpFailed, RETRYABLE_FAILURE_REASONS } from './opFailure.js';
+import { type PushedResume, releaseOccurrencesLiveInGoogle } from './resumeInstanceRelease.js';
+import { isGoogleInvisibleRoutineChange } from './routineGoogleInvisibleChange.js';
 import {
     buildCalendarInstanceEventId,
     normalizeMasterEventId,
     regenerateFutureRoutineItems,
     routineGeneratesOccurrenceOnDate,
 } from './routineItemRegeneration.js';
-import { isRankOnlyRoutineChange } from './routineRankChange.js';
 import { isPastSeriesEnd } from './splitChainResolution.js';
 import type { TrashGoogleEffect } from './trashGoogleEffect.js';
 import { hasAtLeastOne } from './typeUtils.js';
@@ -1037,9 +1038,9 @@ async function handleRoutinePush(
         // after a failed series push; the captured outcome propagates here for surfacing.
         return await pushRoutineResume(snapshot, userId, buildProvider);
     }
-    // A /routines reorder only re-keys `rank` — display order Google never sees. Pushing the whole
-    // series for it would send one pointless update per re-keyed routine.
-    if (prior && isRankOnlyRoutineChange(prior, snapshot)) {
+    // A /routines reorder or the generator's `lastGeneratedDate` stamp changes nothing Google shows;
+    // pushing the series for it is a pointless write (and, right after a save's push, a rate-limited one).
+    if (prior && isGoogleInvisibleRoutineChange(prior, snapshot)) {
         return undefined;
     }
     // Steady-state update (or first-ever push): no active transition — skip GCal mutation entirely
@@ -1115,7 +1116,9 @@ async function pushRoutinePause(snapshot: RoutineInterface, userId: string, buil
 /**
  * Resume pushback: clears the pause's UNTIL by patching the full current rrule back to GCal
  * (events.patch replaces the whole recurrence array), then regenerates future items from the (possibly new) startDate/rrule in the
- * snapshot. No-ops gracefully if the routine isn't linked to GCal yet.
+ * snapshot. When the series push succeeded it first frees the instance ids of trashed occurrences
+ * Google shows live again (`releaseOccurrencesLiveInGoogle`), so the regeneration revives them.
+ * No-ops gracefully if the routine isn't linked to GCal yet.
  */
 async function pushRoutineResume(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<PushOutcome | undefined> {
     const now = dayjs().toISOString();
@@ -1132,24 +1135,41 @@ async function pushRoutineResume(snapshot: RoutineInterface, userId: string, bui
     // (which copies from `routine.calendarIntegrationId`/`calendarSyncConfigId` per
     // routineItemRegeneration.ts), defeating the point of the heal.
     const refreshed = (await routinesDAO.findByOwnerAndId(snapshot._id, userId)) ?? snapshot;
-    // Need the calendar TZ to compute `calendarInstanceEventId` on generated items. Resolution can
+    // The context gives the calendar TZ for `calendarInstanceEventId` on generated items. Resolution can
     // fail (integration revoked, no config link); when it does we still regenerate, just without the
     // instance id — the backfill script covers those rows later.
-    const tz = await resolveTimeZoneForRoutine(refreshed, userId, buildProvider);
-    await regenerateFutureRoutineItems(refreshed, userId, now, tz);
+    const ctx = await resolveRoutinePushContext(refreshed, userId, buildProvider);
+    if (ctx && refreshed.calendarEventId && seriesPushOutcome?.status !== 'failed') {
+        await releaseLiveOccurrencesQuietly({ routine: { ...refreshed, calendarEventId: refreshed.calendarEventId }, userId, ctx, now });
+    }
+    await regenerateFutureRoutineItems(refreshed, userId, now, ctx?.timeZone);
     return seriesPushOutcome;
 }
 
-/** Returns the calendar TZ for a routine's pushback context, or undefined if unresolvable. */
-async function resolveTimeZoneForRoutine(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<string | undefined> {
+/**
+ * The release is a repair on top of the resume, never a reason to fail it: a Google read error leaves
+ * the trashed rows as they were (the regeneration then skips those dates, as before the repair existed).
+ */
+async function releaseLiveOccurrencesQuietly(resume: PushedResume): Promise<void> {
+    try {
+        await releaseOccurrencesLiveInGoogle(resume);
+    } catch (err) {
+        console.error('[gcal-pushback] resume could not read the live occurrences; trashed occurrences keep their instance ids', {
+            routineId: resume.routine._id,
+            err,
+        });
+    }
+}
+
+/** The routine's pushback context, or undefined when it has no Google series or the link cannot be resolved. */
+async function resolveRoutinePushContext(snapshot: RoutineInterface, userId: string, buildProvider: ProviderFactory): Promise<PushContext | undefined> {
     if (!snapshot.calendarEventId) {
         return undefined;
     }
     const link: CalendarLink = { integrationId: snapshot.calendarIntegrationId, configId: snapshot.calendarSyncConfigId };
     // Heal the routine here too — the resume path probes for timezone, and if the link is stale
     // the heal also fixes pause+resume's downstream pushes via the same routine row.
-    const ctx = await resolvePushContext(link, userId, buildProvider, { entityType: 'routine', entityId: snapshot._id });
-    return ctx?.timeZone;
+    return (await resolvePushContext(link, userId, buildProvider, { entityType: 'routine', entityId: snapshot._id })) ?? undefined;
 }
 
 /**
@@ -1391,7 +1411,7 @@ export async function pushRoutineToGCalWithContext(snapshot: RoutineInterface, c
  * so the fallback target is unambiguous when an active integration exists.
  *
  * `heal` is the entity identity. Required for heal to engage — callsites that don't have an entity
- * in hand (`resolveTimeZoneForRoutine`'s timezone-only probe) pass undefined and behave as before.
+ * in hand (`resolveRoutinePushContext`'s resume probe) pass undefined and behave as before.
  */
 async function resolvePushContext(link: CalendarLink, userId: string, buildProvider: ProviderFactory, heal?: HealContext): Promise<PushContext | null> {
     if (!link.integrationId) {
@@ -1434,7 +1454,7 @@ async function resolvePushContext(link: CalendarLink, userId: string, buildProvi
  * converge to the healed link without going through their own pushback path first.
  *
  * Skips the persist step when `heal` is undefined — that means the caller is doing a read-only
- * probe (`resolveTimeZoneForRoutine`) and doesn't own a single entity to rewrite. The fallback
+ * probe (`resolveRoutinePushContext`) and doesn't own a single entity to rewrite. The fallback
  * context is still returned so the probe gets a usable timezone.
  */
 async function tryHealStaleLink(

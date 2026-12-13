@@ -160,7 +160,9 @@ async function trashFutureOpenItemsForRoutine(ctx: CompositeContext, routine: Ro
 
 // The pause caps the Google series, which already removes these occurrences there. Cancelling each
 // one as well would send one write per occurrence — a burst Google rate-limits. Mirrors the client.
-const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true };
+// `seriesCapped` makes the apply pipeline drop the instance id too — redundant with the strip above,
+// but it states on the op what the pause meant, the same as a device's pause op.
+const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true };
 
 function seriesCapGCalMeta(routine: RoutineInterface) {
     return routine.routineType === 'calendar' ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {};

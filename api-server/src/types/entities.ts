@@ -256,7 +256,7 @@ export interface RoutineInterface {
      * Manual priority order on the /routines page, within a frequency group (daily, weekly, …): a
      * fractional-indexing key (`lib/itemRank.ts`), compared by code unit. Client-written only; the
      * group itself is derived from `rrule`, never stored. Unranked routines sort after ranked ones.
-     * Display-only — a rank-only change is never pushed to Google Calendar (`isRankOnlyRoutineChange`).
+     * Display-only — a rank-only change is never pushed to Google Calendar (`isGoogleInvisibleRoutineChange`).
      */
     rank?: string;
     /**
@@ -656,6 +656,14 @@ export type OpFailureReason =
 export interface GCalOpMeta {
     sendUpdates: 'all' | 'none';
     keepGoogleEvent?: boolean;
+    /**
+     * The trash is a pause's: the series cap ends this occurrence in Google, and a resume brings it
+     * back. The row gives up its `calendarInstanceEventId` (never carried forward from the stored row)
+     * so the resume's regeneration can claim the instance again on the presence-partial
+     * `(user, calendarInstanceEventId)` unique index. A missed occurrence keeps its id: its Google
+     * instance stays as history and nothing regenerates it.
+     */
+    seriesCapped?: boolean;
 }
 
 export interface OperationInterface {
