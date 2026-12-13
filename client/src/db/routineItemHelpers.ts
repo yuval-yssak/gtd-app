@@ -589,21 +589,31 @@ export async function trashFutureItemsFromDate(db: IDBPDatabase<MyDB>, routine: 
         const forwardDate = i.timeStart ?? i.expectedBy ?? '';
         return forwardDate >= fromDate;
     });
-    const gcalMeta = seriesCapGCalMeta(routine);
+    const isLeftToSeriesCap = routine.routineType === 'calendar';
 
     for (const item of futureOpenItems) {
-        const updated: StoredItem = { ...item, status: 'trash', updatedTs: now };
+        const trashed: StoredItem = { ...item, status: 'trash', updatedTs: now };
+        const updated = isLeftToSeriesCap ? withoutInstanceId(trashed) : trashed;
         await putItem(db, updated);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId, ...gcalMeta });
+        await queueSyncOp(db, {
+            opType: 'update',
+            entityType: 'item',
+            entityId: updated._id,
+            snapshot: updated,
+            userId: updated.userId,
+            ...(isLeftToSeriesCap ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {}),
+        });
     }
 }
 
 // The pause caps the Google series, which already removes these occurrences there. Cancelling each one
 // as well would send one write per occurrence, and a weekly series yields ~50 — a burst Google rate-limits.
-const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true };
+// `seriesCapped` frees each row's instance id (server: GCalOpMeta.seriesCapped) so a resume revives the same row.
+const LEAVE_TO_SERIES_CAP: GCalOpMeta = { sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true };
 
-function seriesCapGCalMeta(routine: StoredRoutine) {
-    return routine.routineType === 'calendar' ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {};
+/** A pause left to the series cap frees the occurrence's Google instance id, so the resume can claim it again. */
+function withoutInstanceId({ calendarInstanceEventId: _released, ...rest }: StoredItem): StoredItem {
+    return rest;
 }
 
 /**

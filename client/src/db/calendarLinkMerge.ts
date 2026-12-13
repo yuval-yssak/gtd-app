@@ -39,7 +39,8 @@ const CALENDAR_DETACH_STATUSES: ReadonlySet<StoredItem['status']> = new Set(['in
  *  - nothing when the local row names ANOTHER event or integration (a re-targeted row): the pulled
  *    link and its anchors all describe the old event — and a row's missing ids can be a choice
  *    ("Default" calendar), not a gap;
- *  - otherwise the link group when the snapshot carries one, and the anchors field by field.
+ *  - otherwise the link group when the snapshot carries one, and the anchors field by field —
+ *    except `calendarInstanceEventId` into a trash row (see `anchorFieldsFor`).
  *
  * Known limit: a later server op that intentionally REMOVES one of these fields (dead-twin
  * demotion, a sync-engine trash freeing `calendarInstanceEventId`) also loses LWW to the newer
@@ -51,10 +52,20 @@ export function mergeServerOwnedCalendarFields(local: StoredItem, incoming: Stor
     if (local.userId !== incoming.userId || CALENDAR_DETACH_STATUSES.has(local.status) || namesAnotherEvent(local, incoming)) {
         return null;
     }
-    const anchors = pickAbsentFields(local, incoming, CALENDAR_SYNC_ANCHOR_FIELDS);
+    const anchors = pickAbsentFields(local, incoming, anchorFieldsFor(local));
     const link = incoming.calendarEventId ? pickAbsentFields(local, incoming, CALENDAR_LINK_FIELDS) : {};
     const merged = { ...anchors, ...link };
     return Object.keys(merged).length > 0 ? { ...local, ...merged } : null;
+}
+
+/**
+ * A trash row never gets `calendarInstanceEventId` back: a pause frees it so the resume can claim the
+ * instance again, and an older pulled snapshot still carrying it would let a later edit of the trashed
+ * row re-claim it. Deliberately stricter than the server's carry-forward, which restores the id from
+ * its stored row — so a revive still relinks whenever the server row kept the id.
+ */
+function anchorFieldsFor(local: StoredItem): readonly CarriedField[] {
+    return local.status === 'trash' ? CALENDAR_SYNC_ANCHOR_FIELDS.filter((field) => field !== 'calendarInstanceEventId') : CALENDAR_SYNC_ANCHOR_FIELDS;
 }
 
 /** Mirrors the server's `namesAnotherEvent`, with the roles swapped: here the LOCAL row is the one that may have moved to another event. */

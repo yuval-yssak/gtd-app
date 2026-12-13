@@ -41,6 +41,16 @@ describe('mergeServerOwnedCalendarFields', () => {
         expect(mergeServerOwnedCalendarFields({ ...base, status: 'trash' }, linkStamp)?.calendarEventId).toBe('gtd-evt-1');
     });
 
+    // A pause frees each trashed occurrence's instance id so the resume can claim it again. An older
+    // pulled snapshot must not hand it back: a later edit of the trashed row would re-claim it. A
+    // revive still relinks — the server carries the id forward from its stored row when it has one.
+    it('never hands a trash row its instance id back, while still merging the rest', () => {
+        const merged = mergeServerOwnedCalendarFields({ ...base, status: 'trash' }, linkStamp);
+        if (!merged) throw new Error('expected a merge');
+        expect(merged).not.toHaveProperty('calendarInstanceEventId');
+        expect(merged).toMatchObject({ ...link, lastPushedToGCalTs: anchors.lastPushedToGCalTs });
+    });
+
     it.each(['inbox', 'nextAction', 'waitingFor', 'somedayMaybe'] as const)(
         'refuses to re-link a local %s row — the detach stripped the link on purpose',
         (status) => {

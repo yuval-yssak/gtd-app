@@ -123,7 +123,7 @@ export async function pauseRoutineById(db: IDBPDatabase<MyDB>, routineId: string
  * Persists a /routines reorder within one frequency group (`group`: the whole group's members,
  * hidden-by-search ones included). Each planned rank is written onto the row as stored NOW — a remote edit made meanwhile
  * is kept, a routine deleted meanwhile is skipped (never resurrected). Rank-only writes are not
- * pushed to Google Calendar (server: `isRankOnlyRoutineChange`). True when anything was written.
+ * pushed to Google Calendar (server: `isGoogleInvisibleRoutineChange`). True when anything was written.
  */
 export async function reorderRoutine(db: IDBPDatabase<MyDB>, group: readonly StoredRoutine[], move: RoutineMove): Promise<boolean> {
     // `group` names the members; their order and keys come from storage — a commit queued behind

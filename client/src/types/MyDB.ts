@@ -424,6 +424,8 @@ export interface StoredRsvpOpPayload {
 export interface GCalOpMeta {
     sendUpdates: 'all' | 'none';
     keepGoogleEvent?: boolean;
+    /** A pause's trash: the row gives up its `calendarInstanceEventId` so a resume can regenerate it. */
+    seriesCapped?: boolean;
 }
 
 export interface SyncOperation {

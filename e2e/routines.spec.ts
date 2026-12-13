@@ -123,6 +123,40 @@ test.describe('routines', () => {
         });
     });
 
+    // A pause leaves Google to the series cap, and a resume regenerates the occurrences. The server's
+    // unique index on the Google instance id skips every date a trashed row still holds, so the pause
+    // must free those ids on the device and on the server alike.
+    test('pause calendar routine: trashed occurrences give up their Google instance id', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `routine-pause-cal-${uniqueStamp()}@example.com`, async (page) => {
+            const routine = await gtd.createRoutine(page, {
+                title: 'Weekly sync',
+                routineType: 'calendar',
+                rrule: 'FREQ=WEEKLY',
+                template: {},
+                calendarItemTemplate: { timeOfDay: '09:00', duration: 60 },
+                active: true,
+            });
+            await gtd.generateCalendarItemsToHorizon(page, routine._id);
+            const [first] = (await gtd.listItems(page)).filter((i) => i.routineId === routine._id && i.status === 'calendar');
+            if (!first) throw new Error('expected a generated occurrence');
+            // As if the server had linked the occurrence to its Google instance and the device pulled it.
+            await gtd.updateItem(page, { ...first, calendarInstanceEventId: `gcal-master_${uniqueStamp()}` });
+            await gtd.flush(page);
+
+            await gtd.pauseRoutine(page, routine._id);
+
+            const pauseOp = (await gtd.queuedOps(page)).find((op) => op.entityType === 'item' && op.entityId === first._id);
+            if (!pauseOp) throw new Error('expected the pause to queue a trash op');
+            expect(pauseOp.gcalMeta).toEqual({ sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true });
+            expect(await gtd.getItem(page, first._id)).not.toHaveProperty('calendarInstanceEventId');
+            await gtd.flush(page);
+            const onServer = (await gtd.fetchBootstrap(page)).items.find((i) => i._id === first._id);
+            if (!onServer) throw new Error('expected the trashed occurrence on the server');
+            expect(onServer.status).toBe('trash');
+            expect(onServer).not.toHaveProperty('calendarInstanceEventId');
+        });
+    });
+
     test('resume routine via updateRoutine with new startDate materializes items', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `routine-resume-${uniqueStamp()}@example.com`, async (page) => {
             const routine = await gtd.createRoutine(page, {

@@ -281,7 +281,28 @@ describe('pauseRoutine', () => {
 
         const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
         expect(itemOps).toHaveLength(3);
-        expect(itemOps.map((op) => op.gcalMeta)).toEqual(Array(3).fill({ sendUpdates: 'none', keepGoogleEvent: true }));
+        expect(itemOps.map((op) => op.gcalMeta)).toEqual(Array(3).fill({ sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true }));
+    });
+
+    // A resume regenerates these occurrences, and the server's unique index on the instance id
+    // would skip every date a trashed row still holds — Google runs again, Done does not.
+    it('frees each trashed occurrence’s Google instance id, on the row and on the op', async () => {
+        const routine = await createRoutine(db, { ...routineFields(), routineType: 'calendar' });
+        await db.clear('syncOperations');
+        const timeStart = dayjs().add(1, 'day').format('YYYY-MM-DDT21:15:00');
+        await db.put('items', { ...calendarOccurrence(routine._id, 'linked-occ', timeStart), calendarInstanceEventId: 'gcal-master_20990101T211500Z' });
+
+        await pauseRoutine(db, routine);
+
+        const trashed = await db.get('items', 'linked-occ');
+        if (!trashed) throw new Error('expected the occurrence row');
+        expect(trashed.status).toBe('trash');
+        expect(trashed).not.toHaveProperty('calendarInstanceEventId');
+        const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
+        expect(itemOps).toHaveLength(1);
+        const [itemOp] = itemOps;
+        if (!itemOp) throw new Error('expected one item op');
+        expect(itemOp.snapshot).not.toHaveProperty('calendarInstanceEventId');
     });
 
     it('leaves a nextAction routine’s trashed items without a Google instruction', async () => {
@@ -312,7 +333,7 @@ describe('pauseRoutine', () => {
         expect((await db.get('items', 'other-occ'))?.status).toBe('trash');
         const itemOps = (await db.getAll('syncOperations')).filter((o) => o.entityType === 'item');
         expect(itemOps).toHaveLength(1);
-        expect(itemOps[0]).toMatchObject({ userId: OTHER_USER_ID, gcalMeta: { sendUpdates: 'none', keepGoogleEvent: true } });
+        expect(itemOps[0]).toMatchObject({ userId: OTHER_USER_ID, gcalMeta: { sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true } });
     });
 
     it('omits routineExceptions entirely when every exception is from today on', async () => {
