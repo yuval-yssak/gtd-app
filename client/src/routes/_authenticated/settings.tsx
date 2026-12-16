@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useState, useTransition } from 'react
 import { getPushStatus } from '../../api/pushApi';
 import { AppErrorBoundary } from '../../components/AppErrorBoundary';
 import { AccountDataSection } from '../../components/settings/AccountDataSection';
+import { BriefLengthSection } from '../../components/settings/BriefLengthSection';
 import { CalendarIntegrations } from '../../components/settings/CalendarIntegrations';
 import { CalendarIntegrationsSkeleton } from '../../components/settings/CalendarIntegrationsSkeleton';
 import { ClaudeRoutineSection } from '../../components/settings/ClaudeRoutineSection';
@@ -161,12 +162,19 @@ function WeeklyReviewSection() {
             title="Weekly review"
             description={
                 <>
-                    A brief is a one-line condensation of an item's title and notes. When shown, review cards lead with the brief and fold the notes behind
-                    &ldquo;Show notes&rdquo;. This device only.
+                    A brief is a short condensation of an item's title and notes. When shown, review cards lead with the brief and fold the notes behind
+                    &ldquo;Show notes&rdquo;.
                 </>
             }
         >
-            <Switch label="Show briefs" checked={isShowBriefsOn} onCheckedChange={setShowBriefs} data-testid="settingsShowBriefsToggle" />
+            <Switch
+                label="Show briefs"
+                description="This device only"
+                checked={isShowBriefsOn}
+                onCheckedChange={setShowBriefs}
+                data-testid="settingsShowBriefsToggle"
+            />
+            <BriefLengthSection />
         </SettingsSection>
     );
 }

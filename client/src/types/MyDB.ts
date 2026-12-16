@@ -1,4 +1,5 @@
 import type { DBSchema } from 'idb';
+import type { BriefLength } from '../lib/briefLength';
 
 export type OAuthProvider = 'google' | 'github';
 export type EnergyLevel = 'low' | 'medium' | 'high';
@@ -271,6 +272,7 @@ export interface StoredItemBrief {
     origin: BriefOrigin;
     sourceHash: string; // briefSourceHash(item.title, item.notes) at generation/authoring time
     model?: string; // model id for origin 'model'
+    length?: BriefLength; // preset a model brief was written under; absent = 'standard'. Server-owned: the sweep rewrites briefs at another length.
     generatedTs: string; // ISO datetime the text was produced
     createdTs: string;
     updatedTs: string; // LWW anchor for THIS entity only

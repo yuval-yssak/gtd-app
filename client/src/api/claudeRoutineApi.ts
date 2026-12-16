@@ -1,4 +1,5 @@
 import { API_SERVER } from '../constants/globals';
+import { asLooseObject } from '../lib/wireBody';
 import type { ClaudeAskOutcome, StoredClaudeAsk } from '../types/MyDB';
 
 /**
@@ -62,14 +63,6 @@ export class ClaudeRoutineApiError extends Error {
         this.code = failure.code;
         this.retryAfterSeconds = failure.retryAfterSeconds;
     }
-}
-
-/**
- * Reads a wire body as an object with only the named keys, each `unknown`. Safe cast: every
- * property stays `unknown` and gets narrowed by the caller, so nothing is trusted from the wire.
- */
-function asLooseObject<K extends string>(value: unknown): { [P in K]?: unknown } | undefined {
-    return typeof value === 'object' && value !== null ? (value as { [P in K]?: unknown }) : undefined;
 }
 
 function readRetryAfterSeconds(response: Response): number | undefined {

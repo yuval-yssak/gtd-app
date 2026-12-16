@@ -93,3 +93,4 @@
 - [Grouped CSS rule overridden later](project_grouped_css_rule_overridden_later.md) — `.a, .b {}` above `.b {}` loses repeated props (centeredArea kept inline-size:100%); e2e checked only `.a`.
 - [UTC-blind day-boundary fixture](project_utc_blind_day_boundary_fixture.md) — startOf('day').toISOString() anchors discriminate only off-UTC; rerun pre-fix code with TZ=UTC.
 - [Ended predicate includes split heads](project_ended_predicate_includes_split_heads.md) — split heads are 'ended' at once; unlocking Ends/resume on ended routines lets a head overlap its tail (dup items + GCal series).
+- [Reconnect reload clobbers optimistic save](project_reconnect_reload_clobbers_optimistic_save.md) — Settings preference hooks re-GET on online flip; account-only guard lets a stale GET overwrite an optimistic PUT.
