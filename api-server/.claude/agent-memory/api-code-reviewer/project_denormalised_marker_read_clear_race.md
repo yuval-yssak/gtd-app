@@ -17,6 +17,13 @@ until something else happens to touch it. Found on `items.briefStale` / `clearBr
 (2026-09-21), where the single-item sibling `clearBriefStale` DID carry an `updatedTs` guard, so
 the asymmetry was visible in the same file.
 
+**Second shape (2026-12-17, brief length preset):** the decision depended on a value from ANOTHER
+collection (the per-user `userPreferences.briefLength`, read once per walk), so a content guard on
+the settle cannot protect it. A preset save (store then `markOpenItemsBriefStale`) that lands between
+the walk's preset read and the cursor fetch gets its marks erased by `clearBriefStaleBatch` — the
+comment again claimed "a change mid-walk re-marks itself". The writer path got it right (settle, then
+re-read the preset, then re-mark); the walk needs the same settle-then-re-read.
+
 **How to apply:** whenever a review turns up a "clear the flag on rows I just examined" batch, check
 that the clear is conditioned on the same anchor the decision used (`updatedTs`, a version, or the
 flag value the read saw) — in this repo `updatedTs` is the standing conflict anchor, and a

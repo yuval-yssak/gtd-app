@@ -30,6 +30,7 @@ export const USER_DATA_FIXTURES: Record<string, (owner: FixtureOwner) => Documen
     reviewInboxes: (o) => ({ user: o.userId, name: 'ri' }),
     itemBriefs: (o) => ({ user: o.userId, itemId: 'i', text: null }),
     claudeAsks: (o) => ({ user: o.userId, itemId: 'i', prompt: 'p', sessionId: 's', sessionUrl: 'https://claude.ai/code/s' }),
+    userPreferences: (o) => ({ _id: o.userId, user: o.userId, briefLength: 'short' }),
     claudeRoutineConnections: (o) => ({ _id: o.userId, user: o.userId, claudeRoutineId: 'trig_x', tokenEncrypted: 'enc-token', tokenHint: 'abcd' }),
     operations: (o) => ({ user: o.userId, entityType: 'item', opType: 'update', ts: dayjs().toISOString() }),
     deviceSyncState: (o) => ({ user: o.userId, deviceId: `dev-${o.userId}` }),

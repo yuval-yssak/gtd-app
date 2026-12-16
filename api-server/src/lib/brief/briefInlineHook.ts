@@ -41,7 +41,7 @@ async function runInlineBrief(userId: string, itemId: string): Promise<void> {
     const target = await service.loadBriefTarget(userId, itemId);
     // `isBriefTarget` is load-bearing here (unlike the on-demand path): a fresh model brief must
     // not be regenerated just because the item was touched again.
-    if (!target || !isBriefTarget(target.item, target.brief)) {
+    if (!target || !isBriefTarget(target.item, target.brief, target.length)) {
         return;
     }
     const plan = service.planFromTarget(target, false);

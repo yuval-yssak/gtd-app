@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import itemBriefsDAO from '../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
+import { saveBriefLength } from '../lib/brief/briefLengthPreference.js';
 import { writeModelBrief, writeSkippedBrief } from '../lib/brief/briefWriter.js';
 import { briefSourceHash } from '../lib/briefSource.js';
 import { writeAuthoredBrief } from '../lib/itemBriefs.js';
@@ -19,7 +20,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-    await Promise.all([db.collection('items').deleteMany({}), db.collection('itemBriefs').deleteMany({}), db.collection('operations').deleteMany({})]);
+    await Promise.all(['items', 'itemBriefs', 'operations', 'userPreferences'].map((name) => db.collection(name).deleteMany({})));
 });
 
 const USER = 'user-a';
@@ -70,7 +71,7 @@ async function seedBrief(item: ItemInterface, origin: BriefOrigin, overrides: Pa
     return brief;
 }
 
-const GENERATED = { text: 'Passport renewal still blocked on photos.', model: 'claude-haiku-4-5' };
+const GENERATED = { text: 'Passport renewal still blocked on photos.', model: 'claude-haiku-4-5', length: 'standard' as const };
 
 function modelWrite(item: ItemInterface, extra: { force?: boolean; deviceId?: string; sourceHash?: string } = {}) {
     return writeModelBrief({
@@ -257,5 +258,51 @@ describe('writeSkippedBrief', () => {
         const moved = await seedItem({ notes: 'short' });
         await itemsDAO.updateOne({ _id: idOf(moved) }, { $set: { notes: 'edited' } });
         expect((await skipWrite(moved)).outcome).toBe('discarded_stale');
+    });
+});
+
+describe('writeModelBrief — length preset', () => {
+    function writeAtLength(item: ItemInterface, length: 'short' | 'standard' | 'detailed') {
+        return writeModelBrief({
+            userId: USER,
+            itemId: idOf(item),
+            sourceHash: briefSourceHash(item.title, item.notes),
+            generated: { ...GENERATED, length },
+            deviceId: 'server:brief-batch',
+        });
+    }
+
+    it('leaves a standard brief unstamped, so default rows keep the shape they always had', async () => {
+        const item = await seedItem();
+        await writeAtLength(item, 'standard');
+        const stored = await itemBriefsDAO.findByOwnerAndId(idOf(item), USER);
+        expect(stored).not.toHaveProperty('length');
+    });
+
+    it('stamps the row with the preset it was written under and settles the item', async () => {
+        const item = await seedItem();
+        await saveBriefLength(USER, 'short');
+        await writeAtLength(item, 'short');
+        expect(await itemBriefsDAO.findByOwnerAndId(idOf(item), USER)).toMatchObject({ origin: 'model', length: 'short' });
+        expect(await markerOf(idOf(item))).toBe(false);
+    });
+
+    it('drops the stamp when a short brief is replaced by a standard one', async () => {
+        const item = await seedItem();
+        await saveBriefLength(USER, 'short');
+        await writeAtLength(item, 'short');
+        await saveBriefLength(USER, 'standard');
+        await writeAtLength(item, 'standard');
+        expect(await itemBriefsDAO.findByOwnerAndId(idOf(item), USER)).not.toHaveProperty('length');
+    });
+
+    it('keeps the item in the sweep when the preset moved on while the brief was being generated', async () => {
+        // A batch submitted under "standard" and harvested after the user picked "short": the text
+        // is still a valid brief, so it is stored — but the item must be regenerated, not settled.
+        const item = await seedItem();
+        await saveBriefLength(USER, 'short');
+        const written = await writeAtLength(item, 'standard');
+        expect(written.outcome).toBe('written');
+        expect(await markerOf(idOf(item))).toBe(true);
     });
 });

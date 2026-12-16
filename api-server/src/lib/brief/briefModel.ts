@@ -1,6 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
+import type { BriefLength } from '../../types/entities.js';
 import { classifyAgentError } from '../claude/agentError.js';
 import { getAnthropicClient } from '../claude/anthropicClient.js';
+import { DEFAULT_BRIEF_LENGTH } from './briefLength.js';
 import { type BriefSourceItem, buildBriefRequest } from './briefPrompt.js';
 
 export interface GeneratedBrief {
@@ -8,6 +10,8 @@ export interface GeneratedBrief {
     text: string | null;
     /** Model id that produced it (`'fake'` under the test seam). */
     model: string;
+    /** The length preset the text was asked for — stamped onto the stored row. */
+    length: BriefLength;
 }
 
 export type BriefGenerationErrorCode = 'refusal' | 'malformed_output';
@@ -35,17 +39,22 @@ function firstSentence(notes: string | undefined): string | null {
     return head.trim().slice(0, FAKE_FIRST_SENTENCE_MAX_CHARS);
 }
 
+/** `[fake]` for the default; any other preset is named, so a spec can see which one wrote the brief. */
+function fakeTag(length: BriefLength): string {
+    return length === DEFAULT_BRIEF_LENGTH ? '[fake]' : `[fake ${length}]`;
+}
+
 /** Deterministic stand-in for e2e (`BRIEF_FAKE_MODEL=1`); production refuses to boot with the flag set (config.ts). */
-function fakeBrief(item: BriefSourceItem): GeneratedBrief {
+function fakeBrief(item: BriefSourceItem, length: BriefLength): GeneratedBrief {
     const sentence = firstSentence(item.notes);
-    return { text: sentence === null ? null : `[fake] ${sentence}`, model: FAKE_MODEL };
+    return { text: sentence === null ? null : `${fakeTag(length)} ${sentence}`, model: FAKE_MODEL, length };
 }
 
 /**
  * Normalizes what the model returned: trims, and collapses empty-after-trim to `null` (same
  * meaning as the model's explicit null).
  *
- * The prompt's ~160-char target (`BRIEF_TARGET_MAX_CHARS` in `briefPrompt.ts`) is a SOFT limit
+ * The prompt's length target (`BRIEF_LENGTH_TARGET_CHARS` in `briefLength.ts`) is a SOFT limit
  * — the prompt asks for it, but an overlong brief is
  * stored whole. Truncating used to append an ellipsis, which told the reader "this abstraction is
  * incomplete, go open the notes" — the exact opposite of a brief's job. A slightly long but
@@ -106,13 +115,13 @@ export function parseBriefResponse(response: Anthropic.Message): string | null {
 }
 
 /** One direct `messages.create` call; the request itself comes from the shared pure builder. */
-export async function generateBriefText(item: BriefSourceItem): Promise<GeneratedBrief> {
+export async function generateBriefText(item: BriefSourceItem, length: BriefLength): Promise<GeneratedBrief> {
     if (process.env.BRIEF_FAKE_MODEL === '1') {
-        return fakeBrief(item);
+        return fakeBrief(item, length);
     }
-    const request = buildBriefRequest(item);
+    const request = buildBriefRequest(item, length);
     const response = await getAnthropicClient().messages.create(request);
-    return { text: parseBriefResponse(response), model: request.model };
+    return { text: parseBriefResponse(response), model: request.model, length };
 }
 
 export interface BriefHttpError {

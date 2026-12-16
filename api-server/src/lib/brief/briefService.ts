@@ -1,7 +1,8 @@
 import itemsDAO from '../../dataAccess/itemsDAO.js';
-import type { ItemBriefInterface, ItemInterface } from '../../types/entities.js';
+import type { BriefLength, ItemBriefInterface, ItemInterface } from '../../types/entities.js';
 import { briefSourceHash, isPinnedOrigin, shouldSkipBrief } from '../briefSource.js';
 import { loadBrief } from '../itemBriefs.js';
+import { loadBriefLength } from './briefLengthPreference.js';
 import { generateBriefText } from './briefModel.js';
 import { isBriefableStatus } from './briefScope.js';
 import { type BriefWriteOutcome, writeModelBrief, writeSkippedBrief } from './briefWriter.js';
@@ -30,6 +31,8 @@ export type PersistedItem = ItemInterface & { _id: string };
 export interface BriefTarget {
     item: PersistedItem;
     brief: ItemBriefInterface | null;
+    /** The owner's length preset — what a generated brief for this item is written at. */
+    length: BriefLength;
 }
 
 /**
@@ -43,15 +46,16 @@ export type BriefPlan =
     | { kind: 'not_briefable'; item: PersistedItem }
     | { kind: 'pinned'; brief: ItemBriefInterface }
     | { kind: 'skip'; item: PersistedItem; sourceHash: string }
-    | { kind: 'model'; item: PersistedItem; sourceHash: string };
+    | { kind: 'model'; item: PersistedItem; sourceHash: string; length: BriefLength };
 
-/** Loads an item with its brief row; `null` when the item is missing or owned by someone else. */
+/** Loads an item with its brief row and its owner's length preset; `null` when the item is missing or owned by someone else. */
 export async function loadBriefTarget(userId: string, itemId: string): Promise<BriefTarget | null> {
     const item = await itemsDAO.findByOwnerAndId(itemId, userId);
     if (!item) {
         return null;
     }
-    return { item, brief: await loadBrief(userId, itemId) };
+    const [brief, length] = await Promise.all([loadBrief(userId, itemId), loadBriefLength(userId)]);
+    return { item, brief, length };
 }
 
 /**
@@ -72,8 +76,9 @@ export function planFromTarget(target: BriefTarget | null, force: boolean): Brie
     if (target.brief && isPinnedOrigin(target.brief.origin) && !force) {
         return { kind: 'pinned', brief: target.brief };
     }
-    const sourceHash = briefSourceHash(target.item.title, target.item.notes);
-    return { kind: shouldSkipBrief(target.item.notes) ? 'skip' : 'model', item: target.item, sourceHash };
+    const { item, length } = target;
+    const sourceHash = briefSourceHash(item.title, item.notes);
+    return shouldSkipBrief(item.notes) ? { kind: 'skip', item, sourceHash } : { kind: 'model', item, sourceHash, length };
 }
 
 export async function planBriefGeneration({ userId, itemId, force }: Omit<GenerateBriefParams, 'deviceId'>): Promise<BriefPlan> {
@@ -109,7 +114,7 @@ export async function executeBriefPlan(plan: BriefPlan, { userId, itemId, device
     if (plan.kind === 'skip') {
         return asSkipped(await writeSkippedBrief({ userId, itemId, sourceHash, deviceId, force }));
     }
-    const generated = await generateBriefText(plan.item);
+    const generated = await generateBriefText(plan.item, plan.length);
     const written = await writeModelBrief({ userId, itemId, sourceHash, generated, deviceId, force });
     // The model writer never reports `unchanged` (it always writes when allowed); narrow for the contract.
     return written.outcome === 'unchanged' ? { outcome: 'written', brief: written.brief } : written;

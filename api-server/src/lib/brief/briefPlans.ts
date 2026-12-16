@@ -17,7 +17,7 @@ export interface PartitionedPlans {
 
 /** Plans every target once; pinned/not-found never occur here — the selection already excludes them. */
 export function partitionPlans(targets: BriefTarget[]): PartitionedPlans {
-    const plans = targets.map((target) => planFromTarget({ item: target.item, brief: target.brief ?? null }, false));
+    const plans = targets.map((target) => planFromTarget({ ...target, brief: target.brief ?? null }, false));
     return {
         skips: plans.filter((plan): plan is SkipPlan => plan.kind === 'skip'),
         models: plans.filter((plan): plan is ModelPlan => plan.kind === 'model'),

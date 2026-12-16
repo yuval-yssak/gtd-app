@@ -13,6 +13,7 @@ import { noStoreCache } from './lib/noStoreCache.js';
 import { v1RequestLogger } from './lib/v1Logger.js';
 import { auth, loadDataAccess } from './loaders/mainLoader.js';
 import { accountRoutes, exportRoutes } from './routes/account.js';
+import { briefPreferencesRoutes } from './routes/briefPreferences.js';
 import { calendarRoutes } from './routes/calendar.js';
 import { claudeRoutineRoutes } from './routes/claudeRoutine.js';
 import { deviceRoutes } from './routes/devices.js';
@@ -90,6 +91,9 @@ const app = new Hono()
     // editor starts it. Bearer callers never reach these.
     .use('/account/claude-routine/*', strictCors())
     .route('/account/claude-routine', claudeRoutineRoutes)
+    // Session-authed: Settings → Weekly review stores the brief length preset here.
+    .use('/account/brief-preferences/*', strictCors())
+    .route('/account/brief-preferences', briefPreferencesRoutes)
     // Remote MCP server (OAuth 2.1 + Streamable HTTP). Mounted top-level, OUTSIDE /v1, so the Claude
     // client's well-known discovery paths resolve at the API origin and the bearer model is distinct
     // from the public REST surface. See routes/mcpOAuth.ts + routes/mcp.ts.

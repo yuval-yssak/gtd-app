@@ -1,4 +1,5 @@
 import type { Collection, Document, MongoClient, OptionalUnlessRequiredId, UpdateFilter } from 'mongodb';
+import { LIVE_STATUSES } from '../lib/brief/briefScope.js';
 import {
     BRIEF_STALE_FILTER,
     type BriefSourceGuard,
@@ -147,6 +148,18 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
      */
     async markBriefStale(entityId: string, userId: string): Promise<void> {
         await super.updateOne({ _id: entityId, user: userId } as never, { $set: { briefStale: true } } as never);
+    }
+
+    /**
+     * Puts every OPEN item of one user back into the sweep's candidate set — what a change of the
+     * brief length preset needs (`lib/brief/briefLengthPreference.ts`). One server-side command, so
+     * a large account costs one round trip; the sweep then hashes each item once and settles all
+     * but the model briefs written at another length. Closed items are never briefed, so they stay
+     * out. Calls `super` for the same reason as `markBriefStale`.
+     */
+    async markOpenItemsBriefStale(userId: string): Promise<number> {
+        const result = await super.updateMany({ user: userId, status: { $in: LIVE_STATUSES } } as never, { $set: { briefStale: true } } as never);
+        return result.modifiedCount;
     }
 
     /**

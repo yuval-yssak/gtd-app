@@ -488,6 +488,13 @@ export interface ReviewInboxInterface {
 export type BriefOrigin = 'model' | 'user' | 'agent' | 'skipped';
 
 /**
+ * How long the user wants their generated briefs — a preset rather than a number, because the
+ * model treats length as a target and overshoots (`lib/brief/briefLength.ts` maps each to one).
+ */
+export const BRIEF_LENGTHS = ['short', 'standard', 'detailed'] as const;
+export type BriefLength = (typeof BRIEF_LENGTHS)[number];
+
+/**
  * One-line review-oriented condensation of an item's title + notes ("what the commitment is and
  * why it is still open"). A sidecar entity rather than an item field so a server-generated brief
  * has its own LWW anchor and can never clobber an offline item edit (see docs/plans/item-brief.md,
@@ -506,6 +513,12 @@ export interface ItemBriefInterface {
     sourceHash: string;
     /** Model id when `origin === 'model'`. */
     model?: string;
+    /**
+     * Length preset a `model` brief was written under. ABSENT means `standard` — every row that
+     * predates the preset, and every standard row since, so the default never rewrites a corpus.
+     * The sweep regenerates a model brief whose length differs from the owner's current preset.
+     */
+    length?: BriefLength;
     /** ISO datetime the text was produced. */
     generatedTs: string;
     createdTs: string;
@@ -562,6 +575,21 @@ export interface ClaudeRoutineConnectionInterface {
     updatedTs: string;
 }
 
+/**
+ * Account-wide preferences the SERVER acts on (device-only choices such as the colour scheme stay
+ * in the browser). Server-only, one row per user, created on the first change — an absent row or
+ * field means the default.
+ */
+export interface UserPreferencesInterface {
+    /** The owning user's id — one row per user. */
+    _id: string;
+    user: string;
+    /** Absent = `standard`. */
+    briefLength?: BriefLength;
+    createdTs: string;
+    updatedTs: string;
+}
+
 export type BriefBatchStatus = 'processing' | 'harvested' | 'expired' | 'failed';
 
 /** Per-result tallies of one harvested Message Batch (`lib/brief/briefBatch.ts`). */
@@ -612,6 +640,8 @@ export interface BriefBatchRequestInterface {
     itemId: string;
     /** Hash of the title + notes the request was built from — the compare-and-set anchor at harvest. */
     sourceHash: string;
+    /** Length preset the request asked for (absent = `standard`), stamped onto the harvested brief. */
+    length?: BriefLength;
     createdTs: string;
     /** BSON Date TTL anchor (see the DAO): rows stranded by a crash between paired writes are reaped, not kept forever. */
     expiresAt: Date;

@@ -5,7 +5,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { assertBriefFakeModelNotInProduction } from '../config.js';
 import { BriefGenerationError, briefErrorToHttp, fitBriefText, generateBriefText } from '../lib/brief/briefModel.js';
-import { BRIEF_MODEL } from '../lib/brief/briefPrompt.js';
+import { BRIEF_MODEL, buildBriefRequest } from '../lib/brief/briefPrompt.js';
 
 const messagesCreate = vi.fn();
 vi.mock('../lib/claude/anthropicClient.js', () => ({
@@ -31,7 +31,11 @@ describe('generateBriefText', () => {
     it('parses { brief } from the text block and stamps the model id', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', 'k');
         messagesCreate.mockResolvedValue(modelReply(JSON.stringify({ brief: 'Passport renewal still blocked on photos.' })));
-        await expect(generateBriefText(ITEM)).resolves.toEqual({ text: 'Passport renewal still blocked on photos.', model: BRIEF_MODEL });
+        await expect(generateBriefText(ITEM, 'standard')).resolves.toEqual({
+            text: 'Passport renewal still blocked on photos.',
+            model: BRIEF_MODEL,
+            length: 'standard',
+        });
         expect(messagesCreate).toHaveBeenCalledWith(expect.objectContaining({ model: BRIEF_MODEL, max_tokens: 2048 }));
     });
 
@@ -45,13 +49,17 @@ describe('generateBriefText', () => {
                 { type: 'text', text: JSON.stringify({ brief: 'Close the loop on the migration meeting.' }) },
             ],
         });
-        await expect(generateBriefText(ITEM)).resolves.toEqual({ text: 'Close the loop on the migration meeting.', model: BRIEF_MODEL });
+        await expect(generateBriefText(ITEM, 'standard')).resolves.toEqual({
+            text: 'Close the loop on the migration meeting.',
+            model: BRIEF_MODEL,
+            length: 'standard',
+        });
     });
 
     it('returns a null brief when the model says the title already covers it', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', 'k');
         messagesCreate.mockResolvedValue(modelReply(JSON.stringify({ brief: null })));
-        await expect(generateBriefText(ITEM)).resolves.toEqual({ text: null, model: BRIEF_MODEL });
+        await expect(generateBriefText(ITEM, 'standard')).resolves.toEqual({ text: null, model: BRIEF_MODEL, length: 'standard' });
     });
 
     it('passes an overlong brief through whole rather than truncating it', async () => {
@@ -59,14 +67,14 @@ describe('generateBriefText', () => {
         const words = Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ');
         expect(words.length).toBeGreaterThan(160);
         messagesCreate.mockResolvedValue(modelReply(JSON.stringify({ brief: words })));
-        await expect(generateBriefText(ITEM)).resolves.toEqual({ text: words, model: BRIEF_MODEL });
+        await expect(generateBriefText(ITEM, 'standard')).resolves.toEqual({ text: words, model: BRIEF_MODEL, length: 'standard' });
     });
 
     it('names a max_tokens stop instead of surfacing it as an opaque JSON parse failure', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', 'k');
         // Newly reachable once nothing caps the length: the budget cuts the JSON mid-string.
         messagesCreate.mockResolvedValue({ stop_reason: 'max_tokens', content: [{ type: 'text', text: '{"brief": "half a sen' }] });
-        await expect(generateBriefText(ITEM)).rejects.toMatchObject({
+        await expect(generateBriefText(ITEM, 'standard')).rejects.toMatchObject({
             name: 'BriefGenerationError',
             code: 'malformed_output',
             message: expect.stringContaining('token budget'),
@@ -76,22 +84,22 @@ describe('generateBriefText', () => {
     it('throws a refusal BriefGenerationError on stop_reason refusal', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', 'k');
         messagesCreate.mockResolvedValue({ stop_reason: 'refusal', content: [] });
-        await expect(generateBriefText(ITEM)).rejects.toMatchObject({ name: 'BriefGenerationError', code: 'refusal' });
+        await expect(generateBriefText(ITEM, 'standard')).rejects.toMatchObject({ name: 'BriefGenerationError', code: 'refusal' });
     });
 
     it('throws malformed_output on unparseable JSON, a missing text block, or a wrong shape', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', 'k');
         messagesCreate.mockResolvedValueOnce(modelReply('not json'));
-        await expect(generateBriefText(ITEM)).rejects.toMatchObject({ code: 'malformed_output' });
+        await expect(generateBriefText(ITEM, 'standard')).rejects.toMatchObject({ code: 'malformed_output' });
         messagesCreate.mockResolvedValueOnce({ stop_reason: 'end_turn', content: [] });
-        await expect(generateBriefText(ITEM)).rejects.toMatchObject({ code: 'malformed_output' });
+        await expect(generateBriefText(ITEM, 'standard')).rejects.toMatchObject({ code: 'malformed_output' });
         messagesCreate.mockResolvedValueOnce(modelReply(JSON.stringify({ brief: 42 })));
-        await expect(generateBriefText(ITEM)).rejects.toMatchObject({ code: 'malformed_output' });
+        await expect(generateBriefText(ITEM, 'standard')).rejects.toMatchObject({ code: 'malformed_output' });
     });
 
     it('maps a missing API key to 503 agent_unavailable', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', '');
-        const err = await generateBriefText(ITEM).catch((e: unknown) => e);
+        const err = await generateBriefText(ITEM, 'standard').catch((e: unknown) => e);
         expect(briefErrorToHttp(err)).toMatchObject({ status: 503, code: 'agent_unavailable' });
         expect(messagesCreate).not.toHaveBeenCalled();
     });
@@ -99,13 +107,38 @@ describe('generateBriefText', () => {
     it('fake seam: returns "[fake] <first sentence>" and never touches the SDK', async () => {
         vi.stubEnv('ANTHROPIC_API_KEY', '');
         vi.stubEnv('BRIEF_FAKE_MODEL', '1');
-        await expect(generateBriefText(ITEM)).resolves.toEqual({ text: '[fake] Expires in March; need photos and the old passport', model: 'fake' });
-        await expect(generateBriefText({ ...ITEM, notes: 'Call Dana!\nThen book.' })).resolves.toEqual({ text: '[fake] Call Dana', model: 'fake' });
-        await expect(generateBriefText({ ...ITEM, notes: '   ' })).resolves.toEqual({ text: null, model: 'fake' });
+        await expect(generateBriefText(ITEM, 'standard')).resolves.toEqual({
+            text: '[fake] Expires in March; need photos and the old passport',
+            model: 'fake',
+            length: 'standard',
+        });
+        await expect(generateBriefText({ ...ITEM, notes: 'Call Dana!\nThen book.' }, 'standard')).resolves.toEqual({
+            text: '[fake] Call Dana',
+            model: 'fake',
+            length: 'standard',
+        });
+        await expect(generateBriefText({ ...ITEM, notes: '   ' }, 'standard')).resolves.toEqual({ text: null, model: 'fake', length: 'standard' });
         const giant = 'a'.repeat(400);
-        const { text } = await generateBriefText({ ...ITEM, notes: giant });
+        const { text } = await generateBriefText({ ...ITEM, notes: giant }, 'standard');
         expect(text).toBe(`[fake] ${'a'.repeat(150)}`);
         expect(messagesCreate).not.toHaveBeenCalled();
+    });
+
+    it('fake seam: names a non-standard length in the tag so a spec can see which preset wrote the brief', async () => {
+        vi.stubEnv('BRIEF_FAKE_MODEL', '1');
+        await expect(generateBriefText(ITEM, 'short')).resolves.toEqual({
+            text: '[fake short] Expires in March; need photos and the old passport',
+            model: 'fake',
+            length: 'short',
+        });
+        await expect(generateBriefText(ITEM, 'detailed')).resolves.toMatchObject({ text: expect.stringMatching(/^\[fake detailed\] /), length: 'detailed' });
+    });
+
+    it('sends the length preset to the model and reports it back with the text', async () => {
+        vi.stubEnv('ANTHROPIC_API_KEY', 'k');
+        messagesCreate.mockResolvedValue(modelReply(JSON.stringify({ brief: 'Renew the passport.' })));
+        await expect(generateBriefText(ITEM, 'short')).resolves.toEqual({ text: 'Renew the passport.', model: BRIEF_MODEL, length: 'short' });
+        expect(messagesCreate).toHaveBeenCalledWith(buildBriefRequest(ITEM, 'short'));
     });
 });
 

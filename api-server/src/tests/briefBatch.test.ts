@@ -18,6 +18,7 @@ import {
     newBriefCustomId,
     submitBriefBatch,
 } from '../lib/brief/briefBatch.js';
+import { saveBriefLength } from '../lib/brief/briefLengthPreference.js';
 import { BRIEF_MODEL, buildBriefRequest } from '../lib/brief/briefPrompt.js';
 import { briefSourceHash } from '../lib/briefSource.js';
 import { writeAuthoredBrief } from '../lib/itemBriefs.js';
@@ -49,7 +50,9 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-    await Promise.all(['items', 'itemBriefs', 'operations', 'briefBatches', 'briefBatchRequests'].map((name) => db.collection(name).deleteMany({})));
+    await Promise.all(
+        ['items', 'itemBriefs', 'operations', 'briefBatches', 'briefBatchRequests', 'userPreferences'].map((name) => db.collection(name).deleteMany({})),
+    );
     batchesCreate.mockReset().mockResolvedValue({ id: 'msgbatch_1', processing_status: 'in_progress' });
     batchesRetrieve.mockReset();
     batchesResults.mockReset();
@@ -185,7 +188,7 @@ describe('submitBriefBatch', () => {
         expect(params.requests).toHaveLength(1);
         const [request] = params.requests;
         if (!request) throw new Error('expected one request');
-        expect(request.params).toEqual(buildBriefRequest(long));
+        expect(request.params).toEqual(buildBriefRequest(long, 'standard'));
         expect(request.custom_id).toMatch(CUSTOM_ID_PATTERN);
 
         const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
@@ -520,5 +523,67 @@ describe('harvestBriefBatches', () => {
         await harvestBriefBatches();
         const rows: BriefBatchRequestInterface[] = await briefBatchRequestsDAO.findArray({});
         expect(rows).toEqual([]);
+    });
+});
+
+// ─── length preset ──────────────────────────────────────────────────────────
+
+describe('brief batch — length preset', () => {
+    async function submittedRequest() {
+        const [call] = batchesCreate.mock.calls;
+        if (!call) throw new Error('expected one batches.create call');
+        const [params] = call as [{ requests: { custom_id: string; params: unknown }[] }];
+        const [request] = params.requests;
+        if (!request) throw new Error('expected one request');
+        return request;
+    }
+
+    it("asks for each owner's own preset and records it on the request row", async () => {
+        const item = await seedItem();
+        await saveBriefLength(USER, 'short');
+
+        await submitBriefBatch({ limit: 100 });
+
+        const request = await submittedRequest();
+        expect(request.params).toEqual(buildBriefRequest(item, 'short'));
+        const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
+        expect(rows.get(request.custom_id)).toMatchObject({ itemId: item._id, length: 'short' });
+    });
+
+    it('leaves a standard request row unstamped', async () => {
+        await seedItem();
+        await submitBriefBatch({ limit: 100 });
+        const request = await submittedRequest();
+        const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
+        expect(rows.get(request.custom_id)).not.toHaveProperty('length');
+    });
+
+    it('stamps the harvested brief with the length its request asked for', async () => {
+        const item = await seedItem();
+        await saveBriefLength(USER, 'detailed');
+        await submitBriefBatch({ limit: 100 });
+        const request = await submittedRequest();
+        batchesRetrieve.mockResolvedValue({ id: 'msgbatch_1', processing_status: 'ended' });
+        resultsStream([succeeded(request.custom_id, 'A longer brief. With a second sentence.')]);
+
+        await harvestBriefBatches();
+
+        expect(await briefOf(item._id)).toMatchObject({ origin: 'model', length: 'detailed', text: 'A longer brief. With a second sentence.' });
+    });
+
+    it('resubmits an item whose brief was harvested under a preset the user has since changed', async () => {
+        const item = await seedItem();
+        await submitBriefBatch({ limit: 100 });
+        const request = await submittedRequest();
+        await saveBriefLength(USER, 'short');
+        batchesRetrieve.mockResolvedValue({ id: 'msgbatch_1', processing_status: 'ended' });
+        resultsStream([succeeded(request.custom_id, 'A standard-length brief.')]);
+        await harvestBriefBatches();
+
+        batchesCreate.mockClear().mockResolvedValue({ id: 'msgbatch_2', processing_status: 'in_progress' });
+        const summary = await submitBriefBatch({ limit: 100 });
+
+        expect(summary).toMatchObject({ submitted: 1, batchId: 'msgbatch_2' });
+        expect((await submittedRequest()).params).toEqual(buildBriefRequest(item, 'short'));
     });
 });

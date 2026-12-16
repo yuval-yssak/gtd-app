@@ -23,6 +23,7 @@ import pushSubscriptionsDAO from '../dataAccess/pushSubscriptionsDAO.js';
 import reviewInboxesDAO from '../dataAccess/reviewInboxesDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import sentEmailsDAO from '../dataAccess/sentEmailsDAO.js';
+import userPreferencesDAO from '../dataAccess/userPreferencesDAO.js';
 import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
 import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
@@ -107,6 +108,7 @@ async function loadDataAccess(customDBName?: string) {
         itemBriefsDAO.init(dbClient, resolvedDBName),
         claudeAsksDAO.init(dbClient, resolvedDBName),
         claudeRoutineConnectionsDAO.init(dbClient, resolvedDBName),
+        userPreferencesDAO.init(dbClient, resolvedDBName),
         briefBatchesDAO.init(dbClient, resolvedDBName),
         briefBatchRequestsDAO.init(dbClient, resolvedDBName),
         calendarIntegrationsDAO.init(dbClient, resolvedDBName),

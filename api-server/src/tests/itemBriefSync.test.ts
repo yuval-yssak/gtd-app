@@ -293,5 +293,17 @@ describe('itemBrief sync', () => {
             expect(res.status).toBe(200);
             expect(await storedBrief('item-1')).toMatchObject({ text: null, origin: 'skipped', model: 'claude-haiku-4-5' });
         });
+
+        it('accepts the optional length stamp, so a device round-tripping a short or detailed brief never jams its queue', async () => {
+            const { res } = await pushBrief(makeBriefSnapshot('item-1', dayjs().toISOString(), { length: 'short' }));
+            expect(res.status).toBe(200);
+            expect(await storedBrief('item-1')).toMatchObject({ length: 'short' });
+        });
+
+        it('400s a length that is not one of the presets', async () => {
+            const { res, body } = await pushBrief(makeBriefSnapshot('item-1', dayjs().toISOString(), { length: 'enormous' }));
+            expect(res.status).toBe(400);
+            expect(body.path).toEqual(['snapshot', 'length']);
+        });
     });
 });

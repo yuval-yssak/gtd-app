@@ -42,7 +42,7 @@ async function fireDebounce(): Promise<void> {
 beforeEach(() => {
     vi.useFakeTimers();
     vi.stubEnv('BRIEF_INLINE_ON_WRITE', '1');
-    loadBriefTarget.mockReset().mockResolvedValue({ item: { title: 't', notes: 'n' }, brief: null });
+    loadBriefTarget.mockReset().mockResolvedValue({ item: { title: 't', notes: 'n' }, brief: null, length: 'short' });
     isBriefTarget.mockReset().mockReturnValue(true);
     planFromTarget.mockReset().mockReturnValue(MODEL_PLAN);
     chargeBriefGeneration.mockReset().mockReturnValue(null);
@@ -64,7 +64,9 @@ describe('scheduleInlineBrief', () => {
         expect(executeBriefPlan).not.toHaveBeenCalled();
         await fireDebounce();
         expect(executeBriefPlan).toHaveBeenCalledTimes(1);
-        expect(planFromTarget).toHaveBeenCalledWith({ item: { title: 't', notes: 'n' }, brief: null }, false);
+        // The owner's length preset decides whether a fresh brief still needs rewriting.
+        expect(isBriefTarget).toHaveBeenCalledWith({ title: 't', notes: 'n' }, null, 'short');
+        expect(planFromTarget).toHaveBeenCalledWith({ item: { title: 't', notes: 'n' }, brief: null, length: 'short' }, false);
         expect(executeBriefPlan).toHaveBeenCalledWith(MODEL_PLAN, { userId: 'u1', itemId: 'item-1', deviceId: 'server:brief-inline', force: false });
     });
 

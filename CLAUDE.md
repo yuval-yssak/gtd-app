@@ -123,7 +123,7 @@ All server-side interfaces live in `api-server/src/types/entities.ts`. Client-si
 | `ItemBriefInterface` | `itemBriefs` | One-to-one AI/user brief sidecar for an item (`_id === item._id`). |
 | `ClaudeAskInterface` | `claudeAsks` | One "Ask Claude" request on an item (prompt, Claude Code session link, Claude's reported result). Server-written only. |
 
-Everything else (`operations`, `deviceSyncState`, `calendarIntegrations`, `apiTokens`, `briefBatches`, …) is **server-only** and never reaches a client; one DAO per collection under `api-server/src/dataAccess/` is the inventory.
+Everything else (`operations`, `deviceSyncState`, `calendarIntegrations`, `apiTokens`, `briefBatches`, `userPreferences`, …) is **server-only** and never reaches a client; one DAO per collection under `api-server/src/dataAccess/` is the inventory.
 
 Adding a synced entity is a **client change too**: `client/src/db/syncHelpers.ts` needs the new `case` arm and the IDB store, or pre-upgrade tabs silently skip the ops.
 
@@ -175,6 +175,7 @@ A **brief** is a one-line, review-oriented condensation of an item's title + not
 
 - `sourceHash` (`briefSourceHash`, mirrored in `api-server/src/lib/briefSource.ts` ↔ `client/src/lib/briefSource.ts` with a parity test) gates display: a `model` brief is shown only while it matches the item's current title+notes hash, otherwise it degrades to the notes preview.
 - `origin`: `model` / `skipped` are server-written only; `user` / `agent` are **pinned** and the sweeper never overwrites them.
+- Length: the account's preset (`short` / `standard` / `detailed`, Settings → Weekly review, stored in the server-only `userPreferences`). Each `model` row records the `length` it was written under (absent = `standard`); a preset change re-marks the open items and the sweep rewrites the briefs at another length. Length is never part of `sourceHash` — that would hide every brief until the rewrite lands.
 - Generation paths: the Message Batches sweep (`lib/brief/briefBatch.ts`, `POST /maintenance/briefs/sweep`, driven by a Cloud Scheduler job), on-demand `POST /v1/items/:id/brief/generate`, and authored writes via `PUT /v1/items/:id/brief` / MCP.
 - Model is `BRIEF_MODEL` in `lib/brief/briefPrompt.ts`. `BRIEF_FAKE_MODEL=1` returns a deterministic stand-in for e2e (production refuses to boot with it set); `BRIEF_INLINE_ON_WRITE=1` is an off-by-default operator escape hatch that regenerates after each item write.
 

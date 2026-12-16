@@ -1,8 +1,10 @@
 import type { Filter } from 'mongodb';
 import itemBriefsDAO from '../../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../../dataAccess/itemsDAO.js';
-import type { ItemBriefInterface, ItemInterface } from '../../types/entities.js';
+import type { BriefLength, ItemBriefInterface, ItemInterface } from '../../types/entities.js';
 import { briefSourceHash, isPinnedOrigin } from '../briefSource.js';
+import { isWrittenAtAnotherLength } from './briefLength.js';
+import { loadBriefLength } from './briefLengthPreference.js';
 import { isBriefableStatus, LIVE_STATUSES } from './briefScope.js';
 import type { PersistedItem } from './briefService.js';
 import type { SettledBriefItem } from './briefStaleMarker.js';
@@ -11,6 +13,8 @@ import type { SettledBriefItem } from './briefStaleMarker.js';
 export interface BriefTarget {
     item: PersistedItem;
     brief?: ItemBriefInterface;
+    /** The owner's length preset — what the replacement brief is written at. */
+    length: BriefLength;
 }
 
 /** Items per Mongo page and briefs per `$in` lookup — well under the 16 MB query ceiling. */
@@ -18,22 +22,30 @@ const PAGE_SIZE = 500;
 
 /**
  * Selection rule shared by the sweep, the inline hook and the on-demand re-check: an item needs
- * generation when its status is briefable AND it has no brief row, or its row is stale (hash
- * mismatch) AND replaceable (`model` / `skipped`). Pinned rows are never targets, stale or not.
- * Items whose notes are too short ARE targets when no row exists — the caller records the skip so
- * they drop out next time.
+ * generation when its status is briefable AND it has no brief row, or its row is replaceable
+ * (`model` / `skipped`) AND either stale (hash mismatch) or a model brief written at another length
+ * than `length`, the owner's current preset. Pinned rows are never targets, stale or not. Items
+ * whose notes are too short ARE targets when no row exists — the caller records the skip so they
+ * drop out next time.
  *
  * The status test is repeated here even though the page query already bounds it: this function is
  * also the guard for the single-item paths (inline hook, on-demand), which never see that query.
  */
-export function isBriefTarget(item: Pick<ItemInterface, 'title' | 'notes' | 'status'>, brief: ItemBriefInterface | undefined | null): boolean {
+export function isBriefTarget(
+    item: Pick<ItemInterface, 'title' | 'notes' | 'status'>,
+    brief: ItemBriefInterface | undefined | null,
+    length: BriefLength,
+): boolean {
     if (!isBriefableStatus(item.status)) {
         return false;
     }
     if (!brief) {
         return true;
     }
-    return brief.sourceHash !== briefSourceHash(item.title, item.notes) && !isPinnedOrigin(brief.origin);
+    if (isPinnedOrigin(brief.origin)) {
+        return false;
+    }
+    return brief.sourceHash !== briefSourceHash(item.title, item.notes) || isWrittenAtAnotherLength(brief, length);
 }
 
 /**
@@ -111,18 +123,49 @@ interface PageVerdict {
     settled: SettledBriefItem[];
 }
 
-async function classifyPage(userId: string, page: PersistedItem[]): Promise<PageVerdict> {
+/** One user's walk: the owner and the preset every verdict in it is judged against. */
+interface PresetWalk {
+    userId: string;
+    length: BriefLength;
+}
+
+interface OwnedPage extends PresetWalk {
+    page: PersistedItem[];
+}
+
+async function classifyPage({ userId, length, page }: OwnedPage): Promise<PageVerdict> {
     const briefs = await loadBriefsForPage(userId, page);
     const targets = page.flatMap((item) => {
         const brief = briefs.get(item._id);
-        if (!isBriefTarget(item, brief)) {
+        if (!isBriefTarget(item, brief, length)) {
             return [];
         }
-        return [brief ? { item, brief } : { item }];
+        return [brief ? { item, brief, length } : { item, length }];
     });
     const targeted = new Set(targets.map((target) => target.item._id));
     const settled = page.filter((item) => !targeted.has(item._id)).map(({ _id, title, notes, status }) => ({ _id, title, notes, status }));
     return { targets, settled };
+}
+
+/**
+ * Settles a page's non-targets, then hands the user's open items back to the sweep if the preset
+ * the page was judged against is no longer the stored one.
+ *
+ * The settle is guarded on each item's CONTENT only, so a `saveBriefLength` landing between this
+ * walk's preset read and the settle would have its re-mark erased, stranding a brief at the old
+ * length with nothing to bring it back. `saveBriefLength` stores the preset before it marks, so
+ * such a save either marks after this settle or is visible to the re-read below — the same
+ * settle-then-re-read order as `briefWriter`'s `requeueIfLengthMovedOn`.
+ *
+ * Returns whether the preset moved, so the walk can stop judging against a value that is gone.
+ */
+async function settlePage({ userId, length }: PresetWalk, settled: SettledBriefItem[]): Promise<boolean> {
+    await itemsDAO.clearBriefStaleBatch(userId, settled);
+    const hasPresetMoved = (await loadBriefLength(userId)) !== length;
+    if (hasPresetMoved) {
+        await itemsDAO.markOpenItemsBriefStale(userId);
+    }
+    return hasPresetMoved;
 }
 
 /**
@@ -133,9 +176,14 @@ async function classifyPage(userId: string, page: PersistedItem[]): Promise<Page
  */
 export async function findUserBriefTargets(userId: string, remaining: number): Promise<BriefTarget[]> {
     const collected: BriefTarget[] = [];
+    const length = await loadBriefLength(userId);
     for await (const page of pageItems(userId)) {
-        const { targets, settled } = await classifyPage(userId, page);
-        await itemsDAO.clearBriefStaleBatch(userId, settled);
+        const { targets, settled } = await classifyPage({ userId, length, page });
+        if (await settlePage({ userId, length }, settled)) {
+            // Every open item is marked again, so the next sweep redoes this walk at the new
+            // preset; handing out targets now would only generate briefs at the old one.
+            return [];
+        }
         collected.push(...targets);
         if (collected.length >= remaining) {
             break;

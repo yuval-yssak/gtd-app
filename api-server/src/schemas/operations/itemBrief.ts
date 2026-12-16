@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import { BRIEF_LENGTHS } from '../../types/entities.js';
 import { isoDateTime, nonEmptyString } from './shared.js';
 
 export const briefOriginSchema = z.enum(['model', 'user', 'agent', 'skipped']);
+export const briefLengthSchema = z.enum(BRIEF_LENGTHS);
 
 // Strict, and a strict SUPERSET of ItemBriefInterface (every optional field allowed): a snapshot
 // schema narrower than the entity interface jams every client push queue that round-trips a
@@ -15,6 +17,7 @@ export const ItemBriefSnapshotSchema = z
         origin: briefOriginSchema,
         sourceHash: nonEmptyString,
         model: z.string().optional(),
+        length: briefLengthSchema.optional(),
         generatedTs: isoDateTime,
         createdTs: isoDateTime,
         updatedTs: isoDateTime,

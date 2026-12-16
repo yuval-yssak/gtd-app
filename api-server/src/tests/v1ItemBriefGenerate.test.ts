@@ -10,6 +10,7 @@ import apiTokensDAO from '../dataAccess/apiTokensDAO.js';
 import itemBriefsDAO from '../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import { generationBucket } from '../lib/brief/briefCap.js';
+import { saveBriefLength } from '../lib/brief/briefLengthPreference.js';
 import { BRIEF_MODEL } from '../lib/brief/briefPrompt.js';
 import { briefSourceHash } from '../lib/briefSource.js';
 import { auth, closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
@@ -54,6 +55,7 @@ beforeEach(async () => {
         db.collection('itemBriefs').deleteMany({}),
         db.collection('operations').deleteMany({}),
         db.collection('apiTokens').deleteMany({}),
+        db.collection('userPreferences').deleteMany({}),
     ]);
     __resetDefaultStoreForTests();
     messagesCreate.mockReset();
@@ -367,6 +369,34 @@ describe('POST /v1/items/:id/brief/generate — outcomes', () => {
         const body = (await (await generate(itemId, session)).json()) as GenerateResponse;
         expect(body.brief).toMatchObject({ model: 'fake', text: '[fake] Expires in March; need photos and the old passport' });
         expect(messagesCreate).not.toHaveBeenCalled();
+    });
+});
+
+describe('POST /v1/items/:id/brief/generate — length preset', () => {
+    it('asks the model for the caller’s preset and stamps the brief with it', async () => {
+        const session = await login();
+        const itemId = await seedItem(session.userId);
+        await saveBriefLength(session.userId, 'short');
+        modelSays('Renew the passport.');
+
+        const res = await generate(itemId, session);
+
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as GenerateResponse;
+        expect(body.brief).toMatchObject({ origin: 'model', length: 'short', text: 'Renew the passport.' });
+        const [call] = messagesCreate.mock.calls;
+        if (!call) throw new Error('expected one model call');
+        const [request] = call as [{ messages: { content: string }[] }];
+        expect(request.messages[0]?.content).toContain('<length>at most 80 characters');
+    });
+
+    it('keeps the length stamp out of the public item projection', async () => {
+        const session = await login();
+        const itemId = await seedItem(session.userId);
+        await saveBriefLength(session.userId, 'detailed');
+        modelSays('A longer brief. With a second sentence.');
+        const body = (await (await generate(itemId, session)).json()) as GenerateResponse;
+        expect(body.item.brief).not.toHaveProperty('length');
     });
 });
 
