@@ -5,7 +5,7 @@ import styles from './BriefLengthSection.module.css';
 import { BRIEF_LENGTH_OPTIONS, isBriefLengthLocked } from './briefLengthSectionLogic';
 import { type BriefLengthPreferenceState, useBriefLengthPreference } from './useBriefLengthPreference';
 
-/** Settings → Weekly review → "Brief length": how long the account's generated briefs are. */
+/** Settings → Briefs → "Brief length": how long the account's generated briefs are. */
 export function BriefLengthSection() {
     return <BriefLengthSectionView state={useBriefLengthPreference()} />;
 }

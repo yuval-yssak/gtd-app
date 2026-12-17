@@ -11,7 +11,7 @@ interface NotesSectionProps {
     notes: string;
     onNotesChange: (next: string) => void;
     /**
-     * Review presentation with a brief on show: the notes start folded behind a "Show notes"
+     * An item with a brief on show, in any presentation: the notes start folded behind a "Show notes"
      * disclosure (the brief already says what the item is) and expand in place on demand.
      */
     collapsible?: boolean | undefined;

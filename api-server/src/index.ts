@@ -91,7 +91,7 @@ const app = new Hono()
     // editor starts it. Bearer callers never reach these.
     .use('/account/claude-routine/*', strictCors())
     .route('/account/claude-routine', claudeRoutineRoutes)
-    // Session-authed: Settings → Weekly review stores the brief length preset here.
+    // Session-authed: Settings → Briefs stores the brief length preset here.
     .use('/account/brief-preferences/*', strictCors())
     .route('/account/brief-preferences', briefPreferencesRoutes)
     // Remote MCP server (OAuth 2.1 + Streamable HTTP). Mounted top-level, OUTSIDE /v1, so the Claude

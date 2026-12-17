@@ -1,7 +1,7 @@
 import { BRIEF_LENGTHS, type BriefLength, type ItemBriefInterface } from '../../types/entities.js';
 
 /**
- * The user's brief length preset (Settings → Weekly review). A preset, not a word count: the model
+ * The user's brief length preset (Settings → Briefs). A preset, not a word count: the model
  * treats length as a target and overshoots, so a number would promise a precision it cannot keep.
  *
  * Length is deliberately NOT part of `briefSourceHash`. Folding it in would hide every brief the

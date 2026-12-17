@@ -11,7 +11,7 @@ function readBriefLength(body: unknown) {
 }
 
 /**
- * Session-authed (cookie) brief preferences — Settings → Weekly review. Not under /v1: the preset
+ * Session-authed (cookie) brief preferences — Settings → Briefs. Not under /v1: the preset
  * decides how the server spends model calls on the whole account, which is the user's choice to
  * make in the app, not an agent's.
  */

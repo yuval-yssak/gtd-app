@@ -153,7 +153,7 @@ test.describe('Item title and brief wrap instead of clipping to one line', () =>
             // for switching to the field variant, which IS the element this fix changed.
             await expect(card.getByTestId('briefLine')).toHaveText(LONG_BRIEF);
 
-            // "Show briefs" off swaps to the ordinary `field` variant; its pencil opens the brief
+            // "Fold notes" off swaps to the ordinary `field` variant; its pencil opens the brief
             // TextField — the review's only rendering of it, and otherwise untested for wrapping.
             await page.getByTestId('reviewHeaderStrip').click();
             await page.getByTestId('showBriefsToggle').click();

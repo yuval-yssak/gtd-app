@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from 'react';
 
 /**
- * Device-local "show briefs" preference: whether the weekly review renders an item's brief in
- * place of its notes preview. Same storage pattern as `colorTheme.ts`; storage access is wrapped
- * because localStorage can throw (private mode, blocked site data) and the review must still open.
+ * Device-local preference shown as "Fold notes behind the brief": whether an item that has a brief
+ * opens with its notes folded (the brief stands in for them) or with the notes on show. The brief
+ * itself is visible either way — the "show briefs" name predates that. Same storage pattern as
+ * `colorScheme.ts`; storage access is wrapped because localStorage can throw (private mode, blocked
+ * site data) and the review must still open.
  */
 export const SHOW_BRIEFS_KEY = 'gtd:showBriefs';
 const DEFAULT_SHOW_BRIEFS = true;

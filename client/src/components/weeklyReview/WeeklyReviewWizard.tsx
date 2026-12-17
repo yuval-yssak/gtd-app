@@ -377,8 +377,8 @@ function WizardHeader({ flow, stage, itemProgress, onSkipStage, hasStageActivity
                 </div>
                 <div className={styles.headerControls}>
                     {/* Device-local: whether item cards lead with their brief (notes folded) or
-                        show the notes preview. Mirrors the Settings → Weekly review switch. */}
-                    <Switch label="Show briefs" checked={isShowBriefsOn} onCheckedChange={setShowBriefs} data-testid="showBriefsToggle" />
+                        show the notes preview. Mirrors the Settings → Briefs switch. */}
+                    <Switch label="Fold notes" checked={isShowBriefsOn} onCheckedChange={setShowBriefs} data-testid="showBriefsToggle" />
                     <Button tone="neutral" size="sm" onClick={onSkipStage} data-testid="skipStageButton">
                         Skip stage →
                     </Button>

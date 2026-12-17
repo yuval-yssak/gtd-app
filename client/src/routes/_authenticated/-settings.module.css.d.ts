@@ -1,4 +1,5 @@
 declare const styles: {
+    readonly foldNotesSwitch: string;
     readonly horizonSelect: string;
     readonly legalLinks: string;
     readonly pageTitle: string;

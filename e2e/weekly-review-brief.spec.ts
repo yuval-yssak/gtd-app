@@ -5,7 +5,7 @@ import { briefInputOf, briefTextOf, openBriefEditor } from './helpers/itemEditor
 import { uniqueStamp } from './helpers/uniqueStamp';
 
 // Weekly-review presentation of item briefs: a review card with a brief on show leads with the
-// brief line and folds the notes behind "Show notes"; the header's "Show briefs" switch restores
+// brief line and folds the notes behind "Show notes"; the header's "Fold notes" switch restores
 // the plain notes preview; editing the notes keeps a user-authored (Pinned) brief on show, now
 // labelled Stale too. The `declined` state (a text-less row) is covered both ways: a `skipped` row arises
 // naturally from the review-start sweep on short notes, and a `model` row is seeded through
@@ -59,7 +59,7 @@ test.describe('weekly review — briefs', () => {
             await expect(card.getByTestId('pageNotesPreview')).toContainText('Renewal form is half filled in');
             await expect(card.getByTestId('briefLine')).toBeVisible();
 
-            // Header "Show briefs" off → plain editor: the notes preview is back without a
+            // Header "Fold notes" off → plain editor: the notes preview is back without a
             // disclosure and the brief renders in its ordinary `field` variant — read-only text
             // under a "Brief" section label. The full header is one strip-tap away in item stages.
             await page.getByTestId('reviewHeaderStrip').click();

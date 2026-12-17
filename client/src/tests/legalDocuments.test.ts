@@ -102,9 +102,11 @@ describe('privacy policy', () => {
         expect(privacy.markdown).toContain('including any text it writes into your account, never the rest of the conversation');
     });
 
-    it('does not promise a briefs opt-out the server lacks — the Settings switch only hides them', () => {
+    it('does not promise a briefs opt-out the server lacks — the Settings switch only folds the notes', () => {
         expect(privacy.markdown).not.toMatch(/turned off in Settings/);
-        expect(privacy.markdown).toContain('hides them on that device but does not stop generation');
+        expect(privacy.markdown).not.toMatch(/Show briefs|hides them/);
+        expect(privacy.markdown).toContain('"Fold notes behind the brief" switch in Settings only changes, on that device,');
+        expect(privacy.markdown).toContain('it does not stop generation');
     });
 
     it('limits product research to usage metrics, opt-in content review that excludes Google data, and no model training', () => {

@@ -21,3 +21,8 @@
     margin-block-start: var(--space-3);
     font-size: var(--type-sm-size);
 }
+
+/* Sets the device-only switch apart from the account-wide length choice above it. */
+.foldNotesSwitch {
+    margin-block-start: var(--space-4);
+}

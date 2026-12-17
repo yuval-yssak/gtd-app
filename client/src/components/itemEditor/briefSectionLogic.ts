@@ -149,8 +149,8 @@ export type EditorPresentation = 'edit' | 'review';
 
 /**
  * Review presentation only: the card leads with the brief line and folds the notes behind a
- * disclosure — but only when there is a brief worth showing AND the user has not turned briefs
- * off. Otherwise the editor renders exactly as it does everywhere else (notes preview).
+ * disclosure — but only when there is a brief worth showing AND the user has not turned notes
+ * folding off. Otherwise the editor renders exactly as it does everywhere else (notes preview).
  *
  * `declined` is deliberately NOT brief-first: there is no brief LINE to lead with, only a one-line
  * "no brief, and here is why" caption, so the notes preview must stay on show as it does for `none`.

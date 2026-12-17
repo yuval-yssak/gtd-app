@@ -5,7 +5,7 @@ import { gtd } from './helpers/gtd';
 import { uniqueStamp } from './helpers/uniqueStamp';
 
 /**
- * Settings → Weekly review → "Brief length": an account-wide preset (short / standard / detailed)
+ * Settings → Briefs → "Brief length": an account-wide preset (short / standard / detailed)
  * stored on the server. Changing it hands the account's open items back to the brief sweep, which
  * rewrites every model brief at the new length; the old brief stays in place until then.
  *
@@ -161,6 +161,27 @@ test.describe('brief length setting', () => {
             isFailing = false;
             await page.getByTestId('briefLengthRetryButton').click();
             await expect(lengthRadio(page, 'standard')).toBeChecked();
+        });
+    });
+
+    test('the Briefs section explains the notes-folding switch and keeps it under the length choice', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-fold-${uniqueStamp()}@example.com`, async (page) => {
+            await page.goto('/settings');
+            const foldSwitch = page.getByRole('switch', { name: 'Fold notes behind the brief' });
+            await expect(foldSwitch).toBeChecked();
+            await expect(foldSwitch).toHaveAccessibleDescription(/weekly review and in the item editor.*Saved on this device/);
+
+            const lengthBox = await page.getByTestId('briefLengthSection').boundingBox();
+            const switchBox = await page.getByTestId('settingsShowBriefsToggle').boundingBox();
+            if (!lengthBox || !switchBox) {
+                throw new Error('expected both brief controls to be laid out');
+            }
+            // A clear gap, so the device-only switch does not read as a fourth length option.
+            expect(switchBox.y - (lengthBox.y + lengthBox.height)).toBeGreaterThanOrEqual(12);
+
+            await foldSwitch.click();
+            await page.reload();
+            await expect(page.getByRole('switch', { name: 'Fold notes behind the brief' })).not.toBeChecked();
         });
     });
 

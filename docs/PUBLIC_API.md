@@ -313,7 +313,7 @@ The stored brief is hashed against the item's **current** title + notes, so it r
 
 ### `POST /v1/items/:id/brief/generate` — generate the item's brief with the server's model
 
-Asks the server's model (`claude-haiku-5-5`) to write a `model`-origin brief from the item's **current** title + notes. This is the endpoint behind the in-app "Generate brief" button, so it accepts **either** a bearer token carrying `items.write` **or** the first-party session cookie (browser callers get the credentialed CORS profile pinned to the web app's origin). The brief is written at the account's brief length preset (Settings → Weekly review: short, standard or detailed); the preset itself is not readable or writable through `/v1`.
+Asks the server's model (`claude-haiku-5-5`) to write a `model`-origin brief from the item's **current** title + notes. This is the endpoint behind the in-app "Generate brief" button, so it accepts **either** a bearer token carrying `items.write` **or** the first-party session cookie (browser callers get the credentialed CORS profile pinned to the web app's origin). The brief is written at the account's brief length preset (Settings → Briefs: short, standard or detailed); the preset itself is not readable or writable through `/v1`.
 
 **Request body** (optional)
 

@@ -74,7 +74,7 @@ function SettingsPage() {
             </SettingsSection>
             <CalendarHorizonSection />
             <RoutineIndicatorSection />
-            <WeeklyReviewSection />
+            <BriefsSection />
             <NotificationsSection db={db} />
             <SettingsSection
                 title="Connected devices"
@@ -154,27 +154,30 @@ function AppearanceSection() {
     );
 }
 
-function WeeklyReviewSection() {
+function BriefsSection() {
     const isShowBriefsOn = useShowBriefs();
 
     return (
         <SettingsSection
-            title="Weekly review"
-            description={
-                <>
-                    A brief is a short condensation of an item's title and notes. When shown, review cards lead with the brief and fold the notes behind
-                    &ldquo;Show notes&rdquo;.
-                </>
-            }
+            title="Briefs"
+            description="A brief is a short summary of an item's title and notes, written automatically for open items whose notes are long enough to need one."
         >
-            <Switch
-                label="Show briefs"
-                description="This device only"
-                checked={isShowBriefsOn}
-                onCheckedChange={setShowBriefs}
-                data-testid="settingsShowBriefsToggle"
-            />
             <BriefLengthSection />
+            {/* The brief shows either way; the switch only decides whether it stands in for the notes. */}
+            <div className={styles.foldNotesSwitch}>
+                <Switch
+                    label="Fold notes behind the brief"
+                    description={
+                        <>
+                            An item with an up-to-date brief opens with its notes folded behind &ldquo;Show notes&rdquo;, in the weekly review and in the item
+                            editor. Turn this off to always see the notes. Saved on this device.
+                        </>
+                    }
+                    checked={isShowBriefsOn}
+                    onCheckedChange={setShowBriefs}
+                    data-testid="settingsShowBriefsToggle"
+                />
+            </div>
         </SettingsSection>
     );
 }

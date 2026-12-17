@@ -94,3 +94,4 @@
 - [UTC-blind day-boundary fixture](project_utc_blind_day_boundary_fixture.md) — startOf('day').toISOString() anchors discriminate only off-UTC; rerun pre-fix code with TZ=UTC.
 - [Ended predicate includes split heads](project_ended_predicate_includes_split_heads.md) — split heads are 'ended' at once; unlocking Ends/resume on ended routines lets a head overlap its tail (dup items + GCal series).
 - [Reconnect reload clobbers optimistic save](project_reconnect_reload_clobbers_optimistic_save.md) — Settings preference hooks re-GET on online flip; account-only guard lets a stale GET overwrite an optimistic PUT.
+- [Legal copy names UI controls](project_legal_copy_names_ui_controls.md) — privacy policy quotes Settings labels (test-pinned); relabels skip it + api/docs "Settings → X" crumbs.
