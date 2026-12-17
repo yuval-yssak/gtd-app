@@ -1,5 +1,5 @@
 import { type BriefState, briefState } from '../../../lib/briefSource.js';
-import type { BriefOrigin, ItemBriefInterface, ItemInterface } from '../../../types/entities.js';
+import type { BriefOrigin, BriefVariants, ItemBriefInterface, ItemInterface } from '../../../types/entities.js';
 
 /**
  * Allowlist projection for API responses. We use an allowlist (not an omit) so that a future
@@ -43,7 +43,10 @@ export type PublicItem = Pick<
  * `sourceHash`, `user`, `itemId` and the LWW timestamps stay internal.
  */
 export interface PublicItemBrief {
+    /** The standard-length brief. */
     text: string | null;
+    /** The short headline and the detailed rendering of a model brief; absent on authored, declined and older briefs. */
+    variants?: BriefVariants;
     origin: BriefOrigin;
     state: BriefState;
     generatedTs: string;
@@ -89,7 +92,8 @@ export function presentBrief(item: ItemInterface, brief: ItemBriefInterface | nu
     if (!brief) {
         return null;
     }
-    return { text: brief.text, origin: brief.origin, state: briefState(item, brief), generatedTs: brief.generatedTs };
+    const lengths = brief.variants ? { variants: brief.variants } : {};
+    return { text: brief.text, ...lengths, origin: brief.origin, state: briefState(item, brief), generatedTs: brief.generatedTs };
 }
 
 /** `brief` is always present (null when the item has no sidecar row) so callers can rely on the key. */

@@ -137,6 +137,20 @@ describe('itemBrief sync', () => {
         expect(briefOps[0]).toMatchObject({ entityId: itemId, opType: 'create' });
     });
 
+    it.each([
+        ['a legacy single-length row', { origin: 'model', model: 'claude-haiku-5-5', length: 'short' }],
+        [
+            'a row carrying every length',
+            { origin: 'model', model: 'claude-haiku-5-5', variants: { short: 'Passport renewal', detailed: 'Passport renewal, blocked on photos.' } },
+        ],
+    ])('accepts %s round-tripped by a device — the snapshot schema stays a superset of what devices hold', async (_shape, overrides) => {
+        const { cookie, itemId } = await seedAliceWithBriefedItem();
+        const later = dayjs().add(1, 'second').toISOString();
+        const res = await push(cookie, 'device-a', [makeClientOp('itemBrief', itemId, 'update', makeBriefSnapshot(itemId, later, overrides))]);
+        expect(res.status).toBe(200);
+        expect(await storedBrief(itemId)).toMatchObject(overrides);
+    });
+
     it('update applies last-write-wins: a stale snapshot does not overwrite a newer row', async () => {
         const { cookie, itemId } = await seedAliceWithBriefedItem();
         const staleTs = dayjs().subtract(1, 'hour').toISOString();

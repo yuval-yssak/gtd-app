@@ -1,10 +1,8 @@
 import dayjs from 'dayjs';
 import itemsDAO from '../../dataAccess/itemsDAO.js';
-import type { BriefLength, ItemBriefInterface } from '../../types/entities.js';
+import type { ItemBriefInterface } from '../../types/entities.js';
 import { briefSourceHash, isPinnedOrigin } from '../briefSource.js';
 import { loadBrief, upsertBriefRow, withBriefWriteLock } from '../itemBriefs.js';
-import { briefLengthStamp } from './briefLength.js';
-import { loadBriefLength } from './briefLengthPreference.js';
 import type { GeneratedBrief } from './briefModel.js';
 import type { BriefSourceGuard } from './briefStaleMarker.js';
 
@@ -86,21 +84,6 @@ async function settleBriefStale(write: SkippedBriefWrite, source: BriefSourceGua
     await itemsDAO.clearBriefStale(write.itemId, write.userId, source);
 }
 
-/**
- * Hands the item back to the sweep when the owner's preset is no longer the one this brief was
- * written at — a batch harvested after the user changed it, say. The text is still a valid brief,
- * so it was stored; it just must not be the last word.
- *
- * Runs AFTER the settle and re-reads the preset then, so it cannot lose to a concurrent
- * `saveBriefLength`, which stores the preset before re-queueing the items: whichever of the two
- * finishes last leaves the marker set.
- */
-async function requeueIfLengthMovedOn(write: SkippedBriefWrite, writtenAt: BriefLength): Promise<void> {
-    if ((await loadBriefLength(write.userId)) !== writtenAt) {
-        await itemsDAO.markBriefStale(write.itemId, write.userId);
-    }
-}
-
 /** The identity + timestamp fields every generated row shares; the caller adds text/origin/model. */
 function buildRowBase(write: SkippedBriefWrite, existing: ItemBriefInterface | null) {
     const now = dayjs().toISOString();
@@ -129,16 +112,14 @@ export function writeModelBrief(write: ModelBriefWrite): Promise<BriefWriteOutco
         const snapshot: ItemBriefInterface = {
             ...buildRowBase(write, decision.existing),
             text: write.generated.text,
+            // A decline has no renderings; omitting the key (rather than `undefined`) keeps the
+            // stored row and its op snapshot identical in shape.
+            ...(write.generated.variants ? { variants: write.generated.variants } : {}),
             origin: 'model',
             model: write.generated.model,
-            ...briefLengthStamp(write.generated.length),
         };
         await upsertBriefRow({ userId: write.userId, snapshot, existing: decision.existing, deviceId: write.deviceId });
         await settleBriefStale(write, decision.source);
-        // A declined brief (no text) has no length to be wrong, so the preset cannot outdate it.
-        if (write.generated.text !== null) {
-            await requeueIfLengthMovedOn(write, write.generated.length);
-        }
         return { outcome: 'written', brief: snapshot };
     });
 }

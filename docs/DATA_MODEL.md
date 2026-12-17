@@ -43,7 +43,8 @@ It lives in its own synced entity, `itemBrief` (collection `itemBriefs`), **not*
 
 - **`sourceHash`** — `briefSourceHash(title, notes)` (cyrb53 over `title + '\n' + notes`, mirrored in `api-server/src/lib/briefSource.ts` and `client/src/lib/briefSource.ts` with a parity test) at generation/authoring time. A brief is shown only while it matches the item's current hash; a stale one degrades to the notes preview instead of showing a lie.
 - **`origin`** — `model` (generated), `skipped` (notes empty or under 160 chars after trim; `text: null`, written without a model call so the sweeper does not reselect the item), `user` (typed in the editor), `agent` (written via `PUT /v1/items/:id/brief` / MCP `done_set_brief`). `model` and `skipped` rows are **server-written only** (`lib/brief/briefWriter.ts`, stamped `deviceId: 'server:brief-ondemand' | 'server:brief-inline' | 'api:<tokenId>'`); the public batch surface rejects them, and every generation write is a compare-and-set on `sourceHash` so a result never lands on content it does not describe.
-- **`length`** — the preset a `model` brief was written under: `short`, `standard` or `detailed` (soft targets of 80 / 160 / 280 characters, `lib/brief/briefLength.ts`). **Absent means `standard`**, so rows written before the preset existed, and every default row since, keep one shape. The user picks the preset in Settings → Briefs; it is stored server-side in [`userPreferences`](#userpreferences-server-only) and sent to the model in the user turn, never the system prompt, so all users share one cached prefix. Length is deliberately **not** part of `sourceHash`: changing the preset re-marks the account's open items `briefStale`, the next sweep regenerates every `model` brief with text written at another length, and the old brief stays on screen until its replacement lands. Pinned briefs, `skipped` rows and text-less `model` rows are left alone. The rewrite normally lands within one or two 15-minute sweep ticks; it takes longer when an earlier batch is still `processing` (submits wait for it), when the account has more model briefs than one batch carries (`BRIEF_BATCH_DEFAULT_LIMIT`), or when Anthropic is slow to finish the batch.
+- **`variants`** — `{ short, detailed }`: the same `model` brief at the other two lengths, written by the same model call as `text` (which is the standard one). `short` is a headline of at most 8 words (usually 5–6) naming the commitment only; `detailed` runs to about 280 characters. The prompt defines all three in the cached system block, so the user turn carries nothing per-user. Absent on `user` / `agent` (one wording at every length), `skipped` and text-less rows. Which length is **shown** is a display choice: the account default (Settings → Briefs, stored in [`userPreferences`](#userpreferences-server-only)) overridden per page by a switch — changing it rewrites nothing. A `model` row with text but no `variants` predates this (2026-12-17) and is a sweep target (`lacksBriefVariants` in `lib/brief/briefLength.ts`); a boot-time pass marks the open ones.
+- **`length`** — legacy, read-only: the one length a `model` brief was written at while an account preset chose it (2026-12-16 to 2026-12-17). Nothing writes it now; the snapshot schema still accepts it because devices may push rows that carry it.
 - **Pinned briefs** — `user` and `agent` origins are never overwritten by the sweeper, and the UI keeps showing them after the notes change with a "notes changed since" marker (explicit Regenerate overrides).
 - **Derived state** (`briefState(item, brief)`): `none` (no row, or a non-pinned row whose hash no longer matches), `declined` (hash matches but `text` is `null` — the server decided against a brief for exactly this text; the UI says which reason from `origin` rather than rendering an empty field, since a silent blank is indistinguishable from a broken or pending feature), `fresh` (hash matches, text present), `pinnedStale` (hash mismatch on a pinned origin). A `declined` decision lapses to `none` once the title/notes move on, so the next sweep reconsiders it.
 - **Targeting scope** — briefs are generated for OPEN items only (`inbox`, `nextAction`, `calendar`, `waitingFor`, `somedayMaybe`). A `done` / `trash` item is never reviewed, so a brief for one can never be read; the on-demand endpoint refuses with `409 brief_not_applicable` and `force` does not override it. This reversed an earlier "all statuses" decision on 2026-09-21 — see `docs/plans/item-brief.md` § Targeting scope.
@@ -299,7 +300,8 @@ interface ItemBriefInterface {
     origin: BriefOrigin;
     sourceHash: string;      // briefSourceHash(item.title, item.notes) when produced
     model?: string;          // model id when origin === 'model'
-    length?: BriefLength;    // preset a model brief was written under; absent = 'standard'
+    variants?: BriefVariants; // { short, detailed } — model rows only; text is the standard length
+    length?: BriefLength;    // legacy: the single length a model brief was written at; nothing writes it now
     generatedTs: string;     // ISO datetime the text was produced
     createdTs: string;
     updatedTs: string;       // LWW anchor for THIS entity only
@@ -334,13 +336,13 @@ MongoDB indexes: `{ user }`, `{ user, itemId, createdTs: -1 }`. Op schema `schem
 
 ### `userPreferences` (server-only)
 
-Account-wide preferences the server acts on. Device-only choices (colour scheme, "Fold notes behind the brief") stay in the browser. One row per user, created on the first change; an absent row or field means the default. Read and written through the session-authed `GET` / `PUT /account/brief-preferences`.
+Account-wide preferences that follow the user across devices. Device-only choices (colour scheme, "Fold notes behind the brief") stay in the browser. One row per user, created on the first change; an absent row or field means the default. Read and written through the session-authed `GET` / `PUT /account/brief-preferences`.
 
 ```typescript
 interface UserPreferencesInterface {
     _id: string;               // === user (one row per user)
     user: string;
-    briefLength?: BriefLength; // 'short' | 'standard' | 'detailed'; absent = 'standard'
+    briefLength?: BriefLength; // default brief display length: 'short' | 'standard' | 'detailed'; absent = 'standard'
     createdTs: string;
     updatedTs: string;
 }
@@ -385,7 +387,6 @@ interface BriefBatchRequestInterface {
     user: string;
     itemId: string;
     sourceHash: string;           // the compare-and-set anchor at harvest
-    length?: BriefLength;         // preset the request asked for (absent = 'standard'), stamped onto the harvested brief
     createdTs: string;
     expiresAt: Date;              // BSON Date — TTL anchor, createdTs + 48 h
 }

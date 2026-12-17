@@ -11,17 +11,17 @@ function readBriefLength(body: unknown) {
 }
 
 /**
- * Session-authed (cookie) brief preferences — Settings → Briefs. Not under /v1: the preset
- * decides how the server spends model calls on the whole account, which is the user's choice to
- * make in the app, not an agent's.
+ * Session-authed (cookie) brief preferences — Settings → Briefs. Not under /v1: the default
+ * length is how the app presents briefs to the user, an app setting rather than data an agent
+ * works with.
  */
 export const briefPreferencesRoutes = new Hono<{ Variables: AuthVariables }>()
     .use('*', authenticateRequest)
 
-    // GET /account/brief-preferences — the caller's brief length preset.
+    // GET /account/brief-preferences — the caller's default brief length.
     .get('/', async (c) => c.json({ briefLength: await loadBriefLength(c.get('session').user.id) }))
 
-    // PUT /account/brief-preferences — change it; the brief sweep rewrites the open items' briefs.
+    // PUT /account/brief-preferences — change it. Display only: no brief is rewritten.
     .put('/', async (c) => {
         const briefLength = readBriefLength(await c.req.json<unknown>().catch(() => null));
         if (briefLength === null) {

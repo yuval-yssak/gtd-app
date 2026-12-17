@@ -3,8 +3,6 @@ import dayjs from 'dayjs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import itemBriefsDAO from '../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
-import userPreferencesDAO from '../dataAccess/userPreferencesDAO.js';
-import { saveBriefLength } from '../lib/brief/briefLengthPreference.js';
 import { isBriefableStatus, LIVE_STATUSES } from '../lib/brief/briefScope.js';
 import { briefTargetPageQuery, findBriefTargets, findUserBriefTargets, isBriefTarget } from '../lib/brief/briefTargets.js';
 import { briefSourceHash } from '../lib/briefSource.js';
@@ -26,9 +24,28 @@ beforeEach(async () => {
 
 const ITEM = { title: 'Renew passport', notes: 'Expires in March; need photos and the old passport.', status: 'nextAction' as const };
 
+/** A current-shape row: a model brief carries all three lengths, as the sweep writes it today. */
 function brief(origin: BriefOrigin, sourceHash: string): ItemBriefInterface {
     const now = dayjs().toISOString();
-    return { _id: 'x', user: 'u', itemId: 'x', text: origin === 'skipped' ? null : 'b', origin, sourceHash, generatedTs: now, createdTs: now, updatedTs: now };
+    const lengths = origin === 'model' ? { variants: { short: 's', detailed: 'd' } } : {};
+    return {
+        _id: 'x',
+        user: 'u',
+        itemId: 'x',
+        text: origin === 'skipped' ? null : 'b',
+        ...lengths,
+        origin,
+        sourceHash,
+        generatedTs: now,
+        createdTs: now,
+        updatedTs: now,
+    };
+}
+
+/** A model brief written before every length was generated: text only. */
+function legacyBrief(sourceHash: string): ItemBriefInterface {
+    const { variants: _dropped, ...row } = brief('model', sourceHash);
+    return row;
 }
 
 describe('isBriefableStatus', () => {
@@ -46,37 +63,36 @@ describe('isBriefTarget', () => {
     const fresh = briefSourceHash(ITEM.title, ITEM.notes);
 
     it('is true with no row, and for a stale model or skipped row', () => {
-        expect(isBriefTarget(ITEM, undefined, 'standard')).toBe(true);
-        expect(isBriefTarget(ITEM, null, 'standard')).toBe(true);
-        expect(isBriefTarget(ITEM, brief('model', 'stale'), 'standard')).toBe(true);
-        expect(isBriefTarget(ITEM, brief('skipped', 'stale'), 'standard')).toBe(true);
+        expect(isBriefTarget(ITEM, undefined)).toBe(true);
+        expect(isBriefTarget(ITEM, null)).toBe(true);
+        expect(isBriefTarget(ITEM, brief('model', 'stale'))).toBe(true);
+        expect(isBriefTarget(ITEM, brief('skipped', 'stale'))).toBe(true);
     });
 
     it('is false for any fresh row and for a pinned row, stale or not', () => {
-        expect(isBriefTarget(ITEM, brief('model', fresh), 'standard')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('skipped', fresh), 'standard')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('user', 'stale'), 'standard')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('agent', 'stale'), 'standard')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('user', fresh), 'standard')).toBe(false);
+        expect(isBriefTarget(ITEM, brief('model', fresh))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('skipped', fresh))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('user', 'stale'))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('agent', 'stale'))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('user', fresh))).toBe(false);
     });
 
-    it('is true for a fresh model brief written under another length preset', () => {
-        expect(isBriefTarget(ITEM, brief('model', fresh), 'short')).toBe(true);
-        expect(isBriefTarget(ITEM, { ...brief('model', fresh), length: 'short' }, 'standard')).toBe(true);
-        expect(isBriefTarget(ITEM, { ...brief('model', fresh), length: 'short' }, 'short')).toBe(false);
+    it('is true for a fresh model brief written before every length was generated', () => {
+        expect(isBriefTarget(ITEM, legacyBrief(fresh))).toBe(true);
+        expect(isBriefTarget(ITEM, { ...legacyBrief(fresh), length: 'short' })).toBe(true);
     });
 
-    it('leaves pinned, skipped and declined rows alone when only the length preset differs', () => {
-        expect(isBriefTarget(ITEM, brief('user', fresh), 'short')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('agent', fresh), 'short')).toBe(false);
-        expect(isBriefTarget(ITEM, brief('skipped', fresh), 'short')).toBe(false);
-        expect(isBriefTarget(ITEM, { ...brief('model', fresh), text: null }, 'short')).toBe(false);
+    it('leaves pinned, skipped and declined rows alone — they have no lengths to miss', () => {
+        expect(isBriefTarget(ITEM, brief('user', fresh))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('agent', fresh))).toBe(false);
+        expect(isBriefTarget(ITEM, brief('skipped', fresh))).toBe(false);
+        expect(isBriefTarget(ITEM, { ...legacyBrief(fresh), text: null })).toBe(false);
     });
 
     it('is false for a closed item however stale — a done/trash item is never reviewed', () => {
         for (const status of ['done', 'trash'] as const) {
-            expect(isBriefTarget({ ...ITEM, status }, undefined, 'standard')).toBe(false);
-            expect(isBriefTarget({ ...ITEM, status }, brief('model', 'stale'), 'standard')).toBe(false);
+            expect(isBriefTarget({ ...ITEM, status }, undefined)).toBe(false);
+            expect(isBriefTarget({ ...ITEM, status }, brief('model', 'stale'))).toBe(false);
         }
     });
 });
@@ -330,38 +346,16 @@ describe('findUserBriefTargets', () => {
     });
 });
 
-describe('findUserBriefTargets — preset changed during the walk', () => {
-    it('re-queues the open items when the preset it judged against is no longer the stored one', async () => {
-        // The walk read "standard" just before the user saved "short": the save's re-mark is
-        // already in place when the walk settles this standard brief as current, erasing it.
+describe('findUserBriefTargets — legacy single-length briefs', () => {
+    it('targets a fresh model brief that lacks its short and detailed renderings, and settles the current ones', async () => {
         await seed([
-            { id: 'standard-brief', updatedTs: t(1), brief: { origin: 'model' } },
-            { id: 'no-row', updatedTs: t(2) },
+            { id: 'current', updatedTs: t(1), brief: { origin: 'model' } },
+            { id: 'legacy', updatedTs: t(2) },
         ]);
-        await saveBriefLength('user-a', 'short');
-        const now = dayjs().toISOString();
-        vi.spyOn(userPreferencesDAO, 'findOne').mockResolvedValueOnce({
-            _id: 'user-a',
-            user: 'user-a',
-            briefLength: 'standard',
-            createdTs: now,
-            updatedTs: now,
-        });
+        const hash = briefSourceHash('Item legacy', ITEM.notes);
+        await itemBriefsDAO.insertOne({ ...legacyBrief(hash), _id: 'legacy', itemId: 'legacy', user: 'user-a' });
 
-        // Nothing is handed out for generation at the outdated preset — not even the item with no brief.
-        expect(await findUserBriefTargets('user-a', 10)).toEqual([]);
-
-        expect(await markedIds()).toEqual(['no-row', 'standard-brief']);
-        const next = await findUserBriefTargets('user-a', 10);
-        expect(next.map((target) => [target.item._id, target.length]).sort()).toEqual([
-            ['no-row', 'short'],
-            ['standard-brief', 'short'],
-        ]);
-    });
-
-    it('settles normally when the preset did not move', async () => {
-        await seed([{ id: 'standard-brief', updatedTs: t(1), brief: { origin: 'model' } }]);
-        await findUserBriefTargets('user-a', 10);
-        expect(await markedIds()).toEqual([]);
+        expect((await findUserBriefTargets('user-a', 10)).map((target) => target.item._id)).toEqual(['legacy']);
+        expect(await markedIds()).toEqual(['legacy']);
     });
 });

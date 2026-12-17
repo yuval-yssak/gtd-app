@@ -60,7 +60,9 @@ const capture = defineTool({
 // Read-only `brief` field on every item response. The state is derived server-side against the
 // item's CURRENT title + notes, so the model never has to recompute a hash.
 const BRIEF_FIELD_DESCRIPTION =
-    'Each item carries a read-only `brief` field: `{ text, origin, state, generatedTs }` or null. `state` is "fresh" ' +
+    'Each item carries a read-only `brief` field: `{ text, variants?, origin, state, generatedTs }` or null. `text` is the standard ' +
+    'one-sentence brief; a model brief also carries `variants: { short, detailed }` (a 5–8 word headline and a longer ' +
+    'version). `state` is "fresh" ' +
     '(brief matches the current title + notes), "pinnedStale" (a user/agent-authored brief whose notes changed since), ' +
     '"declined" (the server judged exactly this text and wrote no brief — the model found nothing worth condensing, or ' +
     'the notes were too short to ask; `text` is null) or "none" (no usable brief). Briefs are ' +
@@ -205,8 +207,8 @@ const generateBrief = defineTool({
     title: 'Generate item brief',
     safety: CHANGES,
     description:
-        "Ask the SERVER's model to write an item's brief from its current title + notes (at the length the user chose in Done's settings — " +
-        'one sentence of ~160 chars by default — and never truncated: an overlong brief is stored whole; origin "model"). Outcomes: `written` (a new brief), `skipped` (notes too short — under 160 chars — so a ' +
+        "Ask the SERVER's model to write an item's brief from its current title + notes, at every length in one call (a short headline, " +
+        'the standard ~160-char sentence as `text`, and a detailed version — never truncated; origin "model"). Outcomes: `written` (a new brief), `skipped` (notes too short — under 160 chars — so a ' +
         '`text: null` marker was recorded and no model was called), `discarded_stale` (the item changed while ' +
         'generating; nothing written — retry). Fails with 409 `brief_pinned` when a user- or agent-authored brief ' +
         'exists: pass `force: true` to REPLACE that authored brief with a model one (only when the user asked for it). ' +

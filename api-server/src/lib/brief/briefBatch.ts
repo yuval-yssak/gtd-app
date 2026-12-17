@@ -5,7 +5,6 @@ import briefBatchesDAO from '../../dataAccess/briefBatchesDAO.js';
 import briefBatchRequestsDAO from '../../dataAccess/briefBatchRequestsDAO.js';
 import type { BriefBatchInterface, BriefBatchRequestInterface, BriefBatchResultCounts } from '../../types/entities.js';
 import { getAnthropicClient } from '../claude/anthropicClient.js';
-import { briefLengthStamp, stampedBriefLength } from './briefLength.js';
 import { BriefGenerationError, parseBriefResponse } from './briefModel.js';
 import { executePlansSerially, type ModelPlan, partitionPlans } from './briefPlans.js';
 import { buildBriefRequest } from './briefPrompt.js';
@@ -90,7 +89,7 @@ interface BatchEntry {
 /** The plan travels with its request so the row insert never re-derives the pairing by index. */
 function toBatchEntry(plan: ModelPlan): BatchEntry {
     const customId = newBriefCustomId();
-    return { plan, customId, request: { custom_id: customId, params: buildBriefRequest(plan.item, plan.length) } };
+    return { plan, customId, request: { custom_id: customId, params: buildBriefRequest(plan.item) } };
 }
 
 function toRequestRow(batchId: string, { plan, customId }: BatchEntry, created: dayjs.Dayjs): BriefBatchRequestInterface {
@@ -100,7 +99,6 @@ function toRequestRow(batchId: string, { plan, customId }: BatchEntry, created: 
         user: plan.item.user,
         itemId: plan.item._id,
         sourceHash: plan.sourceHash,
-        ...briefLengthStamp(plan.length),
         createdTs: created.toISOString(),
         expiresAt: created.add(BRIEF_BATCH_REQUEST_TTL_HOURS, 'hour').toDate(),
     };
@@ -165,15 +163,14 @@ function isPermanentError(result: Extract<BatchResult['result'], { type: 'errore
 
 /** Writes one succeeded result through the CAS writer; the row the request was built from anchors the check. */
 async function writeSucceeded(request: BriefBatchRequestInterface, message: Anthropic.Message): Promise<keyof BriefBatchResultCounts> {
-    const text = parseBriefResponse(message);
+    const parsed = parseBriefResponse(message);
     const written = await writeModelBrief({
         userId: request.user,
         itemId: request.itemId,
         sourceHash: request.sourceHash,
         // The model that served THIS result, not today's constant: a batch submitted before a model
         // switch can be harvested after the deploy (batches live up to 24 h), and its row must say so.
-        // Likewise the length the REQUEST asked for, not the owner's preset today.
-        generated: { text, model: message.model, length: stampedBriefLength(request) },
+        generated: { ...parsed, model: message.model },
         deviceId: BRIEF_BATCH_DEVICE_ID,
     });
     if (written.outcome === 'discarded_stale') {

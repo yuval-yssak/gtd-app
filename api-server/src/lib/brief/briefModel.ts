@@ -1,17 +1,22 @@
 import Anthropic from '@anthropic-ai/sdk';
-import type { BriefLength } from '../../types/entities.js';
+import type { BriefVariants } from '../../types/entities.js';
 import { classifyAgentError } from '../claude/agentError.js';
 import { getAnthropicClient } from '../claude/anthropicClient.js';
-import { DEFAULT_BRIEF_LENGTH } from './briefLength.js';
 import { type BriefSourceItem, buildBriefRequest } from './briefPrompt.js';
 
-export interface GeneratedBrief {
-    /** The one-line brief, or `null` when the model judged the title already says it all. */
-    text: string | null;
+/** One model answer: the standard text plus the other two lengths, or a decline (no text, no variants). */
+export type ParsedBrief = { text: string; variants: BriefVariants } | { text: null; variants?: never };
+
+export type GeneratedBrief = ParsedBrief & {
     /** Model id that produced it (`'fake'` under the test seam). */
     model: string;
-    /** The length preset the text was asked for — stamped onto the stored row. */
-    length: BriefLength;
+};
+
+/** The model's raw three-length answer, before trimming. */
+interface BriefTexts {
+    short: string;
+    standard: string;
+    detailed: string;
 }
 
 export type BriefGenerationErrorCode = 'refusal' | 'malformed_output';
@@ -39,22 +44,24 @@ function firstSentence(notes: string | undefined): string | null {
     return head.trim().slice(0, FAKE_FIRST_SENTENCE_MAX_CHARS);
 }
 
-/** `[fake]` for the default; any other preset is named, so a spec can see which one wrote the brief. */
-function fakeTag(length: BriefLength): string {
-    return length === DEFAULT_BRIEF_LENGTH ? '[fake]' : `[fake ${length}]`;
-}
+const FAKE_SHORT_WORDS = 6;
 
 /** Deterministic stand-in for e2e (`BRIEF_FAKE_MODEL=1`); production refuses to boot with the flag set (config.ts). */
-function fakeBrief(item: BriefSourceItem, length: BriefLength): GeneratedBrief {
+function fakeBrief(item: BriefSourceItem): GeneratedBrief {
     const sentence = firstSentence(item.notes);
-    return { text: sentence === null ? null : `${fakeTag(length)} ${sentence}`, model: FAKE_MODEL, length };
+    if (sentence === null) {
+        return { text: null, model: FAKE_MODEL };
+    }
+    // Tagged per length, so a spec can see which rendering is on screen.
+    const headline = sentence.split(/\s+/).slice(0, FAKE_SHORT_WORDS).join(' ');
+    return { text: `[fake] ${sentence}`, variants: { short: `[fake short] ${headline}`, detailed: `[fake detailed] ${sentence}` }, model: FAKE_MODEL };
 }
 
 /**
  * Normalizes what the model returned: trims, and collapses empty-after-trim to `null` (same
  * meaning as the model's explicit null).
  *
- * The prompt's length target (`BRIEF_LENGTH_TARGET_CHARS` in `briefLength.ts`) is a SOFT limit
+ * The prompt's length targets (`briefPrompt.ts`) are SOFT limits
  * — the prompt asks for it, but an overlong brief is
  * stored whole. Truncating used to append an ellipsis, which told the reader "this abstraction is
  * incomplete, go open the notes" — the exact opposite of a brief's job. A slightly long but
@@ -65,7 +72,7 @@ export function fitBriefText(raw: string | null): string | null {
     return trimmed.length === 0 ? null : trimmed;
 }
 
-function parseBriefOutput(response: Anthropic.Message): string | null {
+function parseBriefOutput(response: Anthropic.Message): BriefTexts | null {
     if (response.stop_reason === 'refusal') {
         throw new BriefGenerationError('refusal', 'the model refused to produce a brief');
     }
@@ -82,28 +89,50 @@ function parseBriefOutput(response: Anthropic.Message): string | null {
     return parseBriefJson(textBlock.text);
 }
 
-function parseBriefJson(text: string): string | null {
+function isBriefTexts(value: unknown): value is BriefTexts {
+    if (!value || typeof value !== 'object') {
+        return false;
+    }
+    const candidate: Partial<Record<keyof BriefTexts, unknown>> = value;
+    return typeof candidate.short === 'string' && typeof candidate.standard === 'string' && typeof candidate.detailed === 'string';
+}
+
+function parseBriefJson(text: string): BriefTexts | null {
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || !('brief' in parsed)) {
         throw new BriefGenerationError('malformed_output', 'response JSON is not { brief }');
     }
     const { brief } = parsed;
-    if (brief !== null && typeof brief !== 'string') {
-        throw new BriefGenerationError('malformed_output', 'brief must be a string or null');
+    // A bare string is the pre-rewrite one-length answer — a batch built before the deploy. Refusing
+    // it leaves the item marked, so the next sweep asks again with the current prompt.
+    if (brief !== null && !isBriefTexts(brief)) {
+        throw new BriefGenerationError('malformed_output', 'brief must be { short, standard, detailed } or null');
     }
     return brief;
 }
 
 /**
- * The brief text out of ONE model message, trimmed (the length target is soft — see
+ * Trims every length. An empty standard means the model had nothing to say — the whole brief is a
+ * decline; an empty short or detailed borrows the standard text rather than store a blank length.
+ */
+export function fitBriefTexts(texts: BriefTexts | null): ParsedBrief {
+    const standard = fitBriefText(texts?.standard ?? null);
+    if (texts === null || standard === null) {
+        return { text: null };
+    }
+    return { text: standard, variants: { short: fitBriefText(texts.short) ?? standard, detailed: fitBriefText(texts.detailed) ?? standard } };
+}
+
+/**
+ * The brief out of ONE model message, every length trimmed (the length targets are soft — see
  * `fitBriefText`). Shared by the direct call below and the Message Batches harvest
  * (`briefBatch.ts`), so a batch result is interpreted exactly like a synchronous one. Throws
  * `BriefGenerationError` for a refusal or an unusable payload (a JSON parse failure is folded
  * into `malformed_output`).
  */
-export function parseBriefResponse(response: Anthropic.Message): string | null {
+export function parseBriefResponse(response: Anthropic.Message): ParsedBrief {
     try {
-        return fitBriefText(parseBriefOutput(response));
+        return fitBriefTexts(parseBriefOutput(response));
     } catch (err) {
         if (err instanceof SyntaxError) {
             // The parser's message quotes a snippet of the input — model output derived from item text — and
@@ -115,13 +144,13 @@ export function parseBriefResponse(response: Anthropic.Message): string | null {
 }
 
 /** One direct `messages.create` call; the request itself comes from the shared pure builder. */
-export async function generateBriefText(item: BriefSourceItem, length: BriefLength): Promise<GeneratedBrief> {
+export async function generateBriefText(item: BriefSourceItem): Promise<GeneratedBrief> {
     if (process.env.BRIEF_FAKE_MODEL === '1') {
-        return fakeBrief(item, length);
+        return fakeBrief(item);
     }
-    const request = buildBriefRequest(item, length);
+    const request = buildBriefRequest(item);
     const response = await getAnthropicClient().messages.create(request);
-    return { text: parseBriefResponse(response), model: request.model, length };
+    return { ...parseBriefResponse(response), model: request.model };
 }
 
 export interface BriefHttpError {

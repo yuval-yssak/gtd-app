@@ -28,6 +28,7 @@ import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
 import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
 import { backfillBriefStaleMarkers } from '../lib/brief/briefStaleBackfill.js';
+import { requeueSingleLengthBriefs } from '../lib/brief/briefVariantsBackfill.js';
 import { migrateLegacyClarifyScope } from './apiTokenScopeMigration.js';
 import { dedupeCalendarItemsPerEvent } from './calendarItemDuplicateMigration.js';
 import { migrateDeviceSyncStateToPerUserCursor } from './deviceSyncStateMigration.js';
@@ -140,6 +141,9 @@ async function loadDataAccess(customDBName?: string) {
     // can select by index instead of walking the collection. One server-side updateMany; idempotent
     // and a no-op once converged — see briefStaleBackfill.ts.
     await backfillBriefStaleMarkers();
+    // Hand briefs written at one length back to the sweep so it rewrites them at every length.
+    // Convergent and cheap once done — see briefVariantsBackfill.ts.
+    await requeueSingleLengthBriefs();
     auth = createAuth(db);
 }
 

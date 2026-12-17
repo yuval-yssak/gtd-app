@@ -17,6 +17,8 @@ export const ItemBriefSnapshotSchema = z
         origin: briefOriginSchema,
         sourceHash: nonEmptyString,
         model: z.string().optional(),
+        variants: z.object({ short: z.string(), detailed: z.string() }).strict().optional(),
+        // Legacy: written while one account preset chose the length; still accepted on push.
         length: briefLengthSchema.optional(),
         generatedTs: isoDateTime,
         createdTs: isoDateTime,

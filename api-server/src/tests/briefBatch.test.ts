@@ -121,11 +121,22 @@ async function ttlSecondsOf(collection: string, field: string): Promise<number |
     return ttl?.expireAfterSeconds;
 }
 
-function succeeded(customId: string, brief: string | null, model = BRIEF_MODEL) {
+/** A succeeded line whose JSON body is `payload` verbatim — for shapes the current prompt never asks for. */
+function succeededWith(customId: string, payload: unknown, model = BRIEF_MODEL) {
     return {
         custom_id: customId,
-        result: { type: 'succeeded', message: { model, stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ brief }) }] } },
+        result: { type: 'succeeded', message: { model, stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(payload) }] } },
     };
+}
+
+/** The three-length renderings a test result carries around a given standard text. */
+function lengthsAround(standard: string) {
+    return { short: `Headline: ${standard}`, standard, detailed: `${standard} In detail.` };
+}
+
+/** A succeeded line in the current shape: `standard` plus derived short/detailed, or a decline. */
+function succeeded(customId: string, standard: string | null, model = BRIEF_MODEL) {
+    return succeededWith(customId, { brief: standard === null ? null : lengthsAround(standard) }, model);
 }
 
 function errored(customId: string, type: string) {
@@ -188,7 +199,7 @@ describe('submitBriefBatch', () => {
         expect(params.requests).toHaveLength(1);
         const [request] = params.requests;
         if (!request) throw new Error('expected one request');
-        expect(request.params).toEqual(buildBriefRequest(long, 'standard'));
+        expect(request.params).toEqual(buildBriefRequest(long));
         expect(request.custom_id).toMatch(CUSTOM_ID_PATTERN);
 
         const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
@@ -396,7 +407,7 @@ describe('harvestBriefBatches', () => {
         batchesRetrieve.mockResolvedValue({ id: batch._id, processing_status: 'ended' });
         const content = [
             { type: 'thinking', thinking: '', signature: 'sig' },
-            { type: 'text', text: JSON.stringify({ brief: 'Close the loop on the migration meeting.' }) },
+            { type: 'text', text: JSON.stringify({ brief: lengthsAround('Close the loop on the migration meeting.') }) },
         ];
         resultsStream([{ custom_id: id, result: { type: 'succeeded', message: { model: BRIEF_MODEL, stop_reason: 'end_turn', content } } }]);
         await harvestBriefBatches();
@@ -526,9 +537,9 @@ describe('harvestBriefBatches', () => {
     });
 });
 
-// ─── length preset ──────────────────────────────────────────────────────────
+// ─── all three lengths ──────────────────────────────────────────────────────
 
-describe('brief batch — length preset', () => {
+describe('brief batch — all three lengths', () => {
     async function submittedRequest() {
         const [call] = batchesCreate.mock.calls;
         if (!call) throw new Error('expected one batches.create call');
@@ -538,52 +549,47 @@ describe('brief batch — length preset', () => {
         return request;
     }
 
-    it("asks for each owner's own preset and records it on the request row", async () => {
+    it('sends the same request whatever the owner’s default length — one request covers every length', async () => {
         const item = await seedItem();
         await saveBriefLength(USER, 'short');
 
         await submitBriefBatch({ limit: 100 });
 
         const request = await submittedRequest();
-        expect(request.params).toEqual(buildBriefRequest(item, 'short'));
-        const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
-        expect(rows.get(request.custom_id)).toMatchObject({ itemId: item._id, length: 'short' });
-    });
-
-    it('leaves a standard request row unstamped', async () => {
-        await seedItem();
-        await submitBriefBatch({ limit: 100 });
-        const request = await submittedRequest();
+        expect(request.params).toEqual(buildBriefRequest(item));
         const rows = await briefBatchRequestsDAO.findByBatch('msgbatch_1');
         expect(rows.get(request.custom_id)).not.toHaveProperty('length');
     });
 
-    it('stamps the harvested brief with the length its request asked for', async () => {
+    it('stores the standard text and its short and detailed renderings from one result', async () => {
         const item = await seedItem();
-        await saveBriefLength(USER, 'detailed');
         await submitBriefBatch({ limit: 100 });
         const request = await submittedRequest();
         batchesRetrieve.mockResolvedValue({ id: 'msgbatch_1', processing_status: 'ended' });
-        resultsStream([succeeded(request.custom_id, 'A longer brief. With a second sentence.')]);
+        resultsStream([succeeded(request.custom_id, 'Passport renewal still blocked on photos.')]);
 
         await harvestBriefBatches();
 
-        expect(await briefOf(item._id)).toMatchObject({ origin: 'model', length: 'detailed', text: 'A longer brief. With a second sentence.' });
+        expect(await briefOf(item._id)).toMatchObject({
+            origin: 'model',
+            text: 'Passport renewal still blocked on photos.',
+            variants: { short: 'Headline: Passport renewal still blocked on photos.', detailed: 'Passport renewal still blocked on photos. In detail.' },
+        });
     });
 
-    it('resubmits an item whose brief was harvested under a preset the user has since changed', async () => {
+    it('counts a result in the pre-rewrite single-string shape as errored and resubmits the item with the current prompt', async () => {
         const item = await seedItem();
         await submitBriefBatch({ limit: 100 });
         const request = await submittedRequest();
-        await saveBriefLength(USER, 'short');
         batchesRetrieve.mockResolvedValue({ id: 'msgbatch_1', processing_status: 'ended' });
-        resultsStream([succeeded(request.custom_id, 'A standard-length brief.')]);
-        await harvestBriefBatches();
+        resultsStream([succeededWith(request.custom_id, { brief: 'Written with the old prompt.' })]);
 
+        const harvest = await harvestBriefBatches();
+
+        expect(harvest.resultCounts).toMatchObject({ succeeded: 1, errored: 1, written: 0 });
+        expect(await briefOf(item._id)).toBeNull();
         batchesCreate.mockClear().mockResolvedValue({ id: 'msgbatch_2', processing_status: 'in_progress' });
-        const summary = await submitBriefBatch({ limit: 100 });
-
-        expect(summary).toMatchObject({ submitted: 1, batchId: 'msgbatch_2' });
-        expect((await submittedRequest()).params).toEqual(buildBriefRequest(item, 'short'));
+        expect(await submitBriefBatch({ limit: 100 })).toMatchObject({ submitted: 1, batchId: 'msgbatch_2' });
+        expect((await submittedRequest()).params).toEqual(buildBriefRequest(item));
     });
 });

@@ -25,3 +25,11 @@ matches?" If the normal runtime path does, it is a recurring full-collection wri
 migration — require a tri-state marker (e.g. `false` for settled instead of `$unset`), a persisted
 migration-version row, or move it off boot to a cron/maintenance endpoint. See
 [[unguarded-index-build-on-boot]] for the other boot-time hazard in the same block.
+
+Second axis — READ convergence (2026-12-17, `briefVariantsBackfill.ts`): write-convergent is not
+enough when the selector keeps matching rows nothing will ever change (legacy brief rows on CLOSED
+items match `variants $exists:false` forever) — every cold start pays a cross-user COLLSCAN with no
+exit. Counterpoint the same review surfaced: during a deploy's two-instance overlap the OLD instance
+can write a legacy-shape row and settle its marker AFTER the new instance's boot pass, so a per-boot
+pass is what heals it. Recommend keeping it per-boot for a bounded window, then removing it (or a
+version row), rather than "make it one-shot" on day one.

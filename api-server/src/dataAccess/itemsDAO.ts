@@ -151,14 +151,18 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
     }
 
     /**
-     * Puts every OPEN item of one user back into the sweep's candidate set — what a change of the
-     * brief length preset needs (`lib/brief/briefLengthPreference.ts`). One server-side command, so
-     * a large account costs one round trip; the sweep then hashes each item once and settles all
-     * but the model briefs written at another length. Closed items are never briefed, so they stay
-     * out. Calls `super` for the same reason as `markBriefStale`.
+     * Puts the OPEN items among `itemIds` back into the sweep's candidate set — the single-length
+     * brief backfill (`lib/brief/briefVariantsBackfill.ts`). Already-marked items are left out of
+     * the update, so the returned count is what this call changed and reaches 0 once converged.
+     * Closed items are never briefed, so they stay out. Calls `super` for the same reason as
+     * `markBriefStale`.
      */
-    async markOpenItemsBriefStale(userId: string): Promise<number> {
-        const result = await super.updateMany({ user: userId, status: { $in: LIVE_STATUSES } } as never, { $set: { briefStale: true } } as never);
+    async markOpenItemsBriefStaleByIds(itemIds: string[]): Promise<number> {
+        if (itemIds.length === 0) {
+            return 0;
+        }
+        const filter = { _id: { $in: itemIds }, status: { $in: LIVE_STATUSES }, briefStale: { $ne: true } };
+        const result = await super.updateMany(filter as never, { $set: { briefStale: true } } as never);
         return result.modifiedCount;
     }
 

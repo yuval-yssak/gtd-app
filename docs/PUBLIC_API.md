@@ -146,7 +146,7 @@ The full item shape is `ItemInterface` in `api-server/src/types/entities.ts`. Th
 | `createdTs` | string | Server-assigned on create. |
 | `updatedTs` | string | Server-assigned on every write. Conflict-resolution anchor. |
 | `externalId` | string? | Caller-provided dedupe key. Unique per `(user, externalId)`. |
-| `brief` | `{ text, origin, state, generatedTs } \| null` | Read-only. The item's one-line brief sidecar (see [Item briefs](#item-briefs)); `null` when the item has none. Written through `PUT /v1/items/:id/brief`, never through `PATCH`. |
+| `brief` | `{ text, variants?, origin, state, generatedTs } \| null` | Read-only. The item's brief sidecar (see [Item briefs](#item-briefs)); `null` when the item has none. Written through `PUT /v1/items/:id/brief`, never through `PATCH`. |
 | `rank` | string? | Read-only on `PATCH` (`400 forbidden_field`). The item's position in the Next Actions priority order inside its expected-day section — a fractional-indexing key compared by code unit, minted by the server when an item is created, re-minted when an inbox item is clarified into `nextAction`, and changed by reordering in the app or through [`POST /v1/items/:id/move`](#post-v1itemsidmove--change-priority-order). To read the order, list with [`sort=priority`](#sort-orders) rather than comparing keys. Absent until minted (`POST /v1/operations/batch` creates are not minted; the app sorts an unranked item to the top of its section). Round-trips through `/v1/operations/batch`. |
 | `location` | string? | Read-only. Mirror of the linked Google Calendar event's location, present only on items the calendar sync has linked and whose event names a place. Google-owned: `PATCH` rejects it with `400 forbidden_field` — change it on the Google event and the sync mirrors it back. |
 | `statusBeforeDone` | string? | Read-only on `PATCH`. On a `done` item, the open status it was completed from (`inbox`, `nextAction`, `calendar`, `waitingFor`, `somedayMaybe`), recorded on every completion — `POST /complete`, `PATCH` to `done`, `/v1/operations/batch` and the app alike. Present only on `done` items (and trashed done items); a revive clears it. `PATCH` rejects it with `400 forbidden_field`; `/v1/operations/batch` round-trips it (a done snapshot's value is kept, a missing one is filled in from the stored row, and an open snapshot's is dropped). Absent on items completed before the field existed. |
@@ -161,7 +161,8 @@ Every item read carries a read-only `brief` object, or `null` when the item has 
 
 | Field | Type | Notes |
 |---|---|---|
-| `text` | string \| null | The brief. `null` on a row that records a decision *not* to write one: `origin: "skipped"` (notes too short to bother condensing) or `origin: "model"` (the model read the notes and judged there was nothing worth condensing — returning `null` is a valid model result, not a failure). |
+| `text` | string \| null | The brief at standard length (one sentence, about 160 characters). `null` on a row that records a decision *not* to write one: `origin: "skipped"` (notes too short to bother condensing) or `origin: "model"` (the model read the notes and judged there was nothing worth condensing — returning `null` is a valid model result, not a failure). |
+| `variants` | `{ short, detailed }` (optional) | The same brief at the other two lengths: `short` is a 5–8 word headline, `detailed` runs to about 280 characters. Present only on a `model` brief with text, written by the same model call as `text`; absent on authored and declined rows (one wording at every length) and on model briefs written before 2026-12-17. The web app shows whichever length the user picks. |
 | `origin` | `model \| user \| agent \| skipped` | Who produced it. `model` / `skipped` come from the server's generation sweep; `user` is typed in the app; `agent` is written through this API. |
 | `state` | `fresh \| declined \| pinnedStale \| none` | Derived against the item's **current** title + notes — you never recompute a hash. `fresh`: the brief matches the current content. `declined`: `text` is `null` on a row recorded against exactly this content — the server deliberately wrote no brief (read `origin` for which reason). `pinnedStale`: a `user`/`agent` brief whose notes changed since (still shown, with a marker). `none`: no usable brief (no row, or a `model`/`skipped` row whose content moved on — the decision lapses with the text it was made about). |
 | `generatedTs` | string | ISO datetime the text was produced. |
@@ -313,7 +314,7 @@ The stored brief is hashed against the item's **current** title + notes, so it r
 
 ### `POST /v1/items/:id/brief/generate` — generate the item's brief with the server's model
 
-Asks the server's model (`claude-haiku-5-5`) to write a `model`-origin brief from the item's **current** title + notes. This is the endpoint behind the in-app "Generate brief" button, so it accepts **either** a bearer token carrying `items.write` **or** the first-party session cookie (browser callers get the credentialed CORS profile pinned to the web app's origin). The brief is written at the account's brief length preset (Settings → Briefs: short, standard or detailed); the preset itself is not readable or writable through `/v1`.
+Asks the server's model (`claude-haiku-5-5`) to write a `model`-origin brief from the item's **current** title + notes. This is the endpoint behind the in-app "Generate brief" button, so it accepts **either** a bearer token carrying `items.write` **or** the first-party session cookie (browser callers get the credentialed CORS profile pinned to the web app's origin). One call writes the brief at every length: `text` (standard) plus `variants: { short, detailed }`. Which length the web app shows is a display setting, not readable or writable through `/v1`.
 
 **Request body** (optional)
 
@@ -334,8 +335,8 @@ Asks the server's model (`claude-haiku-5-5`) to write a `model`-origin brief fro
 ```json
 {
     "outcome": "written",
-    "item": { "_id": "…", "title": "Renew passport", "brief": { "text": "…", "origin": "model", "state": "fresh", "generatedTs": "…" }, "…": "…" },
-    "brief": { "_id": "…", "user": "…", "itemId": "…", "text": "…", "origin": "model", "model": "claude-haiku-5-5", "sourceHash": "…", "generatedTs": "…", "createdTs": "…", "updatedTs": "…" }
+    "item": { "_id": "…", "title": "Renew passport", "brief": { "text": "…", "variants": { "short": "…", "detailed": "…" }, "origin": "model", "state": "fresh", "generatedTs": "…" }, "…": "…" },
+    "brief": { "_id": "…", "user": "…", "itemId": "…", "text": "…", "variants": { "short": "…", "detailed": "…" }, "origin": "model", "model": "claude-haiku-5-5", "sourceHash": "…", "generatedTs": "…", "createdTs": "…", "updatedTs": "…" }
 }
 ```
 
@@ -621,7 +622,7 @@ Snapshot restrictions:
 
 > **Item hard-delete is not permitted here.** An op of `{ entityType: 'item', opType: 'delete' }` is rejected with `400 invalid_op_shape` because a hard delete physically removes the row and is unrecoverable. To dispose of an item use [`POST /v1/items/:id/trash`](#post-v1itemsidtrash--soft-delete-recoverable) — a recoverable soft-delete. `opType: 'delete'` remains valid for `routine`, `person`, and `workContext` ops (their deletes hydrate a pre-delete snapshot into the op log for cascade replay).
 
-**`itemBrief` ops.** The brief sidecar (see [Item briefs](#item-briefs)) is writable here under `items.write`, with `entityId` = the item id and a snapshot of `{ _id, user, itemId, text, origin, sourceHash, generatedTs, createdTs, updatedTs }` where `_id === itemId === entityId`. Extra rules, all checked before any write: `origin` must be `user` or `agent` — `model` and `skipped` are server-only and return `400 forbidden_origin`; `model` is a server-managed field (`400 forbidden_field`); the referenced item must exist under the caller, or be created by an `item` op earlier in the same batch (`404 not_found` otherwise, with `entityId`). `sourceHash` is the caller's responsibility on this raw surface — prefer [`PUT /v1/items/:id/brief`](#put-v1itemsidbrief--write-or-clear-the-items-brief), which stamps it from the item's current content. `opType: 'delete'` removes the brief and needs no item.
+**`itemBrief` ops.** The brief sidecar (see [Item briefs](#item-briefs)) is writable here under `items.write`, with `entityId` = the item id and a snapshot of `{ _id, user, itemId, text, origin, sourceHash, generatedTs, createdTs, updatedTs }` where `_id === itemId === entityId`. Extra rules, all checked before any write: `origin` must be `user` or `agent` — `model` and `skipped` are server-only and return `400 forbidden_origin`; `model`, `variants` and `length` are server-managed fields (`400 forbidden_field`); the referenced item must exist under the caller, or be created by an `item` op earlier in the same batch (`404 not_found` otherwise, with `entityId`). `sourceHash` is the caller's responsibility on this raw surface — prefer [`PUT /v1/items/:id/brief`](#put-v1itemsidbrief--write-or-clear-the-items-brief), which stamps it from the item's current content. `opType: 'delete'` removes the brief and needs no item.
 
 **Atomicity guarantees**
 

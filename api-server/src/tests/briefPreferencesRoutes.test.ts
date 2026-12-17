@@ -75,7 +75,7 @@ describe('GET /account/brief-preferences', () => {
 });
 
 describe('PUT /account/brief-preferences', () => {
-    it('stores the preset, echoes it and re-queues the caller’s open items', async () => {
+    it('stores the default, echoes it and leaves the caller’s items settled — it is a display choice', async () => {
         const session = await login();
         const itemId = await seedSettledItem(session.userId);
 
@@ -84,7 +84,7 @@ describe('PUT /account/brief-preferences', () => {
         expect(res.status).toBe(200);
         expect(await res.json()).toEqual({ briefLength: 'short' });
         expect(await (await request(session, 'GET')).json()).toEqual({ briefLength: 'short' });
-        expect(await markerOf(itemId)).toBe(true);
+        expect(await markerOf(itemId)).toBe(false);
     });
 
     it('keeps each account’s preset separate', async () => {

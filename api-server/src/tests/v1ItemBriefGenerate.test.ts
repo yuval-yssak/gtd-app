@@ -135,7 +135,9 @@ async function generate(itemId: string, who: Auth, body?: unknown, origin?: stri
     return app.fetch(new Request(`http://localhost:4000/v1/items/${itemId}/brief/generate`, { method: 'POST', headers, body: JSON.stringify(body ?? {}) }));
 }
 
-function modelSays(brief: string | null) {
+/** The model answers with `standard` at every length it is asked for (or declines with null). */
+function modelSays(standard: string | null) {
+    const brief = standard === null ? null : { short: `Short: ${standard}`, standard, detailed: `Detailed: ${standard}` };
     messagesCreate.mockResolvedValue({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ brief }) }] });
 }
 
@@ -163,6 +165,7 @@ describe('POST /v1/items/:id/brief/generate — auth', () => {
         expect(body.outcome).toBe('written');
         expect(body.item.brief).toEqual({
             text: 'Passport renewal still blocked on photos.',
+            variants: { short: 'Short: Passport renewal still blocked on photos.', detailed: 'Detailed: Passport renewal still blocked on photos.' },
             origin: 'model',
             state: 'fresh',
             generatedTs: expect.any(String),
@@ -324,7 +327,10 @@ describe('POST /v1/items/:id/brief/generate — outcomes', () => {
         const itemId = await seedItem(session.userId);
         messagesCreate.mockImplementation(async () => {
             await itemsDAO.updateOne({ _id: itemId }, { $set: { notes: `${LONG_NOTES} (edited mid-flight)` } });
-            return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ brief: 'late' }) }] };
+            return {
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: JSON.stringify({ brief: { short: 'late', standard: 'late', detailed: 'late' } }) }],
+            };
         });
         const res = await generate(itemId, session);
         expect(res.status).toBe(200);
@@ -372,8 +378,8 @@ describe('POST /v1/items/:id/brief/generate — outcomes', () => {
     });
 });
 
-describe('POST /v1/items/:id/brief/generate — length preset', () => {
-    it('asks the model for the caller’s preset and stamps the brief with it', async () => {
+describe('POST /v1/items/:id/brief/generate — every length', () => {
+    it('asks for every length whatever the caller’s default, and stores them on the brief', async () => {
         const session = await login();
         const itemId = await seedItem(session.userId);
         await saveBriefLength(session.userId, 'short');
@@ -383,19 +389,23 @@ describe('POST /v1/items/:id/brief/generate — length preset', () => {
 
         expect(res.status).toBe(200);
         const body = (await res.json()) as GenerateResponse;
-        expect(body.brief).toMatchObject({ origin: 'model', length: 'short', text: 'Renew the passport.' });
+        expect(body.brief).toMatchObject({
+            origin: 'model',
+            text: 'Renew the passport.',
+            variants: { short: 'Short: Renew the passport.', detailed: 'Detailed: Renew the passport.' },
+        });
         const [call] = messagesCreate.mock.calls;
         if (!call) throw new Error('expected one model call');
         const [request] = call as [{ messages: { content: string }[] }];
-        expect(request.messages[0]?.content).toContain('<length>at most 80 characters');
+        expect(request.messages[0]?.content).not.toContain('<length>');
     });
 
-    it('keeps the length stamp out of the public item projection', async () => {
+    it('exposes the variants on the public item projection and never a legacy length stamp', async () => {
         const session = await login();
         const itemId = await seedItem(session.userId);
-        await saveBriefLength(session.userId, 'detailed');
-        modelSays('A longer brief. With a second sentence.');
+        modelSays('A brief.');
         const body = (await (await generate(itemId, session)).json()) as GenerateResponse;
+        expect(body.item.brief).toMatchObject({ text: 'A brief.', variants: { short: 'Short: A brief.', detailed: 'Detailed: A brief.' } });
         expect(body.item.brief).not.toHaveProperty('length');
     });
 });

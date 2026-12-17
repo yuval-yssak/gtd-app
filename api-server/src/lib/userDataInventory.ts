@@ -118,7 +118,7 @@ export const USER_DATA_COLLECTIONS: readonly UserCollectionSpec[] = [
     // The Claude routine bearer token starts sessions on the user's Claude subscription.
     { collection: 'claudeRoutineConnections', ownedBy: 'user', filter: byUser, export: { kind: 'redacted', redact: omitFields('tokenEncrypted') } },
     // ── Preferences ───────────────────────────────────────────────────────────
-    // Account-wide settings the server acts on (the brief length preset) — the user's own choices.
+    // Account-wide settings that follow the user across devices (the default brief length) — the user's own choices.
     { collection: 'userPreferences', ownedBy: 'user', filter: byUser, export: { kind: 'full' } },
     // ── Public API, webhooks, MCP OAuth ───────────────────────────────────────
     { collection: 'apiTokens', ownedBy: 'user', filter: byUser, export: { kind: 'redacted', redact: omitFields('tokenHash') } },

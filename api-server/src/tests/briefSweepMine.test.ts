@@ -5,7 +5,6 @@ import dayjs from 'dayjs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import itemBriefsDAO from '../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
-import { saveBriefLength } from '../lib/brief/briefLengthPreference.js';
 import {
     __resetReviewSweepCooldownForTests,
     __settleReviewSweepsForTests,
@@ -15,9 +14,14 @@ import {
 } from '../lib/brief/briefSweepMine.js';
 import { briefSourceHash } from '../lib/briefSource.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
-import type { BriefLength, BriefOrigin, ItemBriefInterface, ItemInterface, ItemStatus, OperationInterface } from '../types/entities.js';
+import type { BriefOrigin, ItemBriefInterface, ItemInterface, ItemStatus, OperationInterface } from '../types/entities.js';
 
 const generateBriefText = vi.fn();
+
+/** The model stand-in: every length, each named after the item so a test can tell them apart. */
+function generatedFor(item: { title: string }) {
+    return { text: `brief for ${item.title}`, variants: { short: `short for ${item.title}`, detailed: `detailed for ${item.title}` }, model: 'mock' };
+}
 vi.mock('../lib/brief/briefModel.js', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../lib/brief/briefModel.js')>()),
     generateBriefText: (...args: unknown[]) => generateBriefText(...args),
@@ -37,9 +41,7 @@ afterAll(async () => {
 beforeEach(async () => {
     await Promise.all(['items', 'itemBriefs', 'operations', 'userPreferences'].map((name) => db.collection(name).deleteMany({})));
     __resetReviewSweepCooldownForTests();
-    generateBriefText
-        .mockReset()
-        .mockImplementation(async (item: { title: string }, length: BriefLength) => ({ text: `brief for ${item.title}`, model: 'mock', length }));
+    generateBriefText.mockReset().mockImplementation(async (item: { title: string }) => generatedFor(item));
     chargeBriefGeneration.mockReset();
 });
 
@@ -60,7 +62,7 @@ interface Seed {
     user?: string;
     status?: ItemStatus;
     notes?: string;
-    brief?: { origin: BriefOrigin; stale: boolean };
+    brief?: { origin: BriefOrigin; stale: boolean; legacy?: true };
 }
 
 async function seed(rows: Seed[]): Promise<void> {
@@ -80,7 +82,22 @@ async function seed(rows: Seed[]): Promise<void> {
         if (!row.brief || !item) return [];
         const sourceHash = row.brief.stale ? 'stale-hash' : briefSourceHash(item.title, item.notes);
         const text = row.brief.origin === 'skipped' ? null : 'old';
-        return [{ _id: row.id, user: item.user, itemId: row.id, text, origin: row.brief.origin, sourceHash, generatedTs: now, createdTs: now, updatedTs: now }];
+        // A model row in today's shape carries every length; `legacy` seeds one from before that.
+        const lengths = row.brief.origin === 'model' && !row.brief.legacy ? { variants: { short: 'old s', detailed: 'old d' } } : {};
+        return [
+            {
+                _id: row.id,
+                user: item.user,
+                itemId: row.id,
+                text,
+                ...lengths,
+                origin: row.brief.origin,
+                sourceHash,
+                generatedTs: now,
+                createdTs: now,
+                updatedTs: now,
+            },
+        ];
     });
     if (briefs.length > 0) {
         await itemBriefsDAO.insertMany(briefs);
@@ -178,21 +195,19 @@ describe('startReviewBriefSweep — selection', () => {
     });
 });
 
-describe('startReviewBriefSweep — length preset', () => {
-    it('generates at the caller’s preset and rewrites fresh briefs written at another length', async () => {
+describe('startReviewBriefSweep — legacy single-length briefs', () => {
+    it('rewrites a fresh model brief that lacks its other lengths, and leaves current and pinned rows alone', async () => {
         await seed([
-            { id: 'no-row' },
-            { id: 'standard-brief', brief: { origin: 'model', stale: false } },
+            { id: 'legacy', brief: { origin: 'model', stale: false, legacy: true } },
+            { id: 'current', brief: { origin: 'model', stale: false } },
             { id: 'pinned', brief: { origin: 'user', stale: false } },
         ]);
-        await saveBriefLength(USER, 'short');
 
         await startReviewBriefSweep(USER);
         await __settleReviewSweepsForTests();
 
-        expect(generatedTitles()).toEqual(['Item no-row', 'Item standard-brief']);
-        expect(generateBriefText.mock.calls.map(([, length]) => length)).toEqual(['short', 'short']);
-        expect(await itemBriefsDAO.findByOwnerAndId('standard-brief', USER)).toMatchObject({ origin: 'model', length: 'short' });
+        expect(generatedTitles()).toEqual(['Item legacy']);
+        expect(await itemBriefsDAO.findByOwnerAndId('legacy', USER)).toMatchObject({ origin: 'model', variants: { short: 'short for Item legacy' } });
         expect(await itemBriefsDAO.findByOwnerAndId('pinned', USER)).toMatchObject({ origin: 'user' });
     });
 });
@@ -218,12 +233,12 @@ describe('startReviewBriefSweep — bounds and execution', () => {
         const overlap: number[] = [];
         // A counter is the only way to observe concurrency from inside the mock; scoped to this test.
         let inFlight = 0;
-        generateBriefText.mockImplementation(async (item: { title: string }, length: BriefLength) => {
+        generateBriefText.mockImplementation(async (item: { title: string }) => {
             inFlight += 1;
             overlap.push(inFlight);
             await new Promise((resolve) => setImmediate(resolve));
             inFlight -= 1;
-            return { text: `brief for ${item.title}`, model: 'mock', length };
+            return generatedFor(item);
         });
         await seed(Array.from({ length: 6 }, (_, i) => ({ id: `long-${i}` })));
 
@@ -239,9 +254,9 @@ describe('startReviewBriefSweep — bounds and execution', () => {
 
     it('logs a failed generation and carries on with the rest', async () => {
         const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-        generateBriefText.mockImplementation(async (item: { title: string }, length: BriefLength) => {
+        generateBriefText.mockImplementation(async (item: { title: string }) => {
             if (item.title === 'Item long-1') throw new Error('overloaded');
-            return { text: `brief for ${item.title}`, model: 'mock', length };
+            return generatedFor(item);
         });
         await seed([{ id: 'long-0' }, { id: 'long-1' }, { id: 'long-2' }]);
 

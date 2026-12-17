@@ -266,6 +266,18 @@ describe('PUT /v1/items/:id/brief', () => {
         const item = await seedItem(actor.userId);
         expect((await putBrief(actor, item._id!, 'x')).status).toBe(403);
     });
+
+    it('replaces a model brief whole: the authored row carries none of the model’s other lengths', async () => {
+        const actor = await alice();
+        const item = await seedItem(actor.userId);
+        await seedBrief(item, 'model', { variants: { short: 'Model headline', detailed: 'The model’s longer version.' } });
+
+        const body = (await (await putBrief(actor, item._id!, 'Mine')).json()) as PublicItem;
+
+        expect(body.brief).toMatchObject({ text: 'Mine', origin: 'agent' });
+        expect(body.brief).not.toHaveProperty('variants');
+        expect(await itemBriefsDAO.findByOwnerAndId(item._id!, actor.userId)).not.toHaveProperty('variants');
+    });
 });
 
 describe('brief projection on item reads', () => {
@@ -463,14 +475,18 @@ describe('POST /v1/operations/batch — itemBrief ops', () => {
         expect(await db.collection('itemBriefs').countDocuments({})).toBe(0);
     });
 
-    it('rejects the server-managed model field with 400 forbidden_field', async () => {
+    it.each([
+        ['model', { model: 'x' }],
+        // An authored brief is one wording shown at every length; the renderings are the model's.
+        ['variants', { variants: { short: 'a', detailed: 'b' } }],
+        ['length', { length: 'short' as const }],
+    ])('rejects the server-managed %s field with 400 forbidden_field', async (_field, extra) => {
         const actor = await alice();
         const item = await seedItem(actor.userId);
-        const res = await batch(actor, [
-            { entityType: 'itemBrief', opType: 'create', entityId: item._id, snapshot: briefSnapshot(item, 'agent', { model: 'x' }) },
-        ]);
+        const res = await batch(actor, [{ entityType: 'itemBrief', opType: 'create', entityId: item._id, snapshot: briefSnapshot(item, 'agent', extra) }]);
         expect(res.status).toBe(400);
         expect(((await res.json()) as { code: string }).code).toBe('forbidden_field');
+        expect(await db.collection('itemBriefs').countDocuments({})).toBe(0);
     });
 
     it('rejects an itemId that disagrees with entityId with 400', async () => {

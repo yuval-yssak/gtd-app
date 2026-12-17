@@ -125,8 +125,9 @@ const BATCH_FORBIDDEN_SNAPSHOT_FIELDS: Partial<Record<EntityType, readonly strin
         'lastKnownCalendarSyncConfigId',
         'lastKnownCalendarAccountEmail',
     ],
-    // `model` records which model generated a brief — meaningless on an authored row.
-    itemBrief: ['model'],
+    // `model` records which model generated a brief, and `variants` (with the legacy `length`) are
+    // its other renderings — all meaningless on an authored row, which reads the same at every length.
+    itemBrief: ['model', 'variants', 'length'],
 };
 
 function findForbiddenSnapshotField(entityType: EntityType, snapshot: object): string | undefined {

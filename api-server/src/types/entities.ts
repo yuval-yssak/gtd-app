@@ -488,11 +488,17 @@ export interface ReviewInboxInterface {
 export type BriefOrigin = 'model' | 'user' | 'agent' | 'skipped';
 
 /**
- * How long the user wants their generated briefs — a preset rather than a number, because the
- * model treats length as a target and overshoots (`lib/brief/briefLength.ts` maps each to one).
+ * The lengths every model brief is written at (`lib/brief/briefPrompt.ts` defines each). Which one
+ * is SHOWN is a display choice: the account default in `userPreferences`, overridable per page.
  */
 export const BRIEF_LENGTHS = ['short', 'standard', 'detailed'] as const;
 export type BriefLength = (typeof BRIEF_LENGTHS)[number];
+
+/** The non-standard renderings of a model brief; the standard one is the row's `text`. */
+export interface BriefVariants {
+    short: string;
+    detailed: string;
+}
 
 /**
  * One-line review-oriented condensation of an item's title + notes ("what the commitment is and
@@ -514,9 +520,16 @@ export interface ItemBriefInterface {
     /** Model id when `origin === 'model'`. */
     model?: string;
     /**
-     * Length preset a `model` brief was written under. ABSENT means `standard` — every row that
-     * predates the preset, and every standard row since, so the default never rewrites a corpus.
-     * The sweep regenerates a model brief whose length differs from the owner's current preset.
+     * The short and detailed renderings of a `model` brief (`text` is the standard one), written by
+     * the same model call. Absent on authored, skipped and declined rows, which read the same at
+     * every length, and on model rows written before all three lengths were generated — the sweep
+     * regenerates those (`lacksBriefVariants`).
+     */
+    variants?: BriefVariants;
+    /**
+     * LEGACY, read-only: the single length a `model` brief was written under while the account
+     * preset chose one (absent = `standard`). Nothing writes it any more; kept so the op snapshot
+     * schema still accepts rows that carry it.
      */
     length?: BriefLength;
     /** ISO datetime the text was produced. */
@@ -576,15 +589,15 @@ export interface ClaudeRoutineConnectionInterface {
 }
 
 /**
- * Account-wide preferences the SERVER acts on (device-only choices such as the colour scheme stay
- * in the browser). Server-only, one row per user, created on the first change — an absent row or
- * field means the default.
+ * Account-wide preferences that follow the user across devices (device-only choices such as the
+ * colour scheme stay in the browser). Server-only, one row per user, created on the first change —
+ * an absent row or field means the default.
  */
 export interface UserPreferencesInterface {
     /** The owning user's id — one row per user. */
     _id: string;
     user: string;
-    /** Absent = `standard`. */
+    /** The brief length the app shows by default; absent = `standard`. Display only — briefs are written at every length. */
     briefLength?: BriefLength;
     createdTs: string;
     updatedTs: string;
@@ -640,8 +653,6 @@ export interface BriefBatchRequestInterface {
     itemId: string;
     /** Hash of the title + notes the request was built from — the compare-and-set anchor at harvest. */
     sourceHash: string;
-    /** Length preset the request asked for (absent = `standard`), stamped onto the harvested brief. */
-    length?: BriefLength;
     createdTs: string;
     /** BSON Date TTL anchor (see the DAO): rows stranded by a crash between paired writes are reaped, not kept forever. */
     expiresAt: Date;

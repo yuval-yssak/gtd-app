@@ -406,7 +406,7 @@ DAOs are initialized as singletons in `loadDataAccess()` before the server start
 | CalendarIntegrationsDAO | `calendarIntegrations` | `user`, `user+provider` (unique) |
 | CalendarSyncConfigsDAO | `calendarSyncConfigs` | `user`, `integrationId+calendarId` (unique), `webhookChannelId` |
 | ItemBriefsDAO | `itemBriefs` | `user`, `user+sourceHash` |
-| UserPreferencesDAO | `userPreferences` | `user` (unique) — one row per user: the brief length preset |
+| UserPreferencesDAO | `userPreferences` | `user` (unique) — one row per user: the default brief display length |
 | BriefBatchesDAO | `briefBatches` | `status`, `expiresAt` TTL (BSON Date, +90 d) — one Anthropic Message Batch per row; server-only, not user-scoped |
 | BriefBatchRequestsDAO | `briefBatchRequests` | `batchId`, `user`, `expiresAt` TTL (BSON Date, +48 h backstop) — custom_id → user/item/sourceHash, deleted on harvest |
 | DeletedUsersDAO | `deletedUsers` | `_id` = deleted user id — permanent tombstone read by `GET /auth/user-status`; never purged |
