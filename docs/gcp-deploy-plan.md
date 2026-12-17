@@ -343,13 +343,16 @@ curl -sS -w "\n%{http_code}\n" -X POST https://api-staging.getting-things-done.a
 # → {"harvest":{"harvested":0,"pending":0,...},"submit":{"submitted":N,"skipped":M,"inFlight":false,"batchId":"msgbatch_…"}}
 
 # Force a tick:
-gcloud scheduler jobs run gtd-staging-brief-sweep --project gtd-app-project-491308 --location us-central1
+gcloud scheduler jobs run gtd-staging-brief-sweep --project gtd-app-project-491308 --location us-central1 \
+  --account <the GCP project owner's account>
 
 # Watch the batch land (status flips processing → harvested within ~1 h typically, ≤ 24 h):
 mongosh "$STAGING_URI" --quiet --eval 'db.getSiblingDB("gtdStagingDB").briefBatches.find().sort({createdTs:-1}).limit(3)'
 
-# How much backlog is left (0 ⇒ converged; this is the sweep's own progress signal):
-mongosh "$STAGING_URI" --quiet --eval 'db.getSiblingDB("gtdStagingDB").items.countDocuments({briefStale:true})'
+# How much backlog is left (0 ⇒ converged; this is the sweep's own progress signal).
+# Count open items only: a done or trashed item keeps `briefStale: true` forever because the
+# sweep never briefs it, so an unfiltered count never reaches 0.
+mongosh "$STAGING_URI" --quiet --eval 'db.getSiblingDB("gtdStagingDB").items.countDocuments({briefStale:true, status:{$nin:["done","trash"]}})'
 ```
 
 The curl must return in **well under 10 s**, with or without work to do. If it does not, selection
