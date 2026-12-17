@@ -6,6 +6,7 @@ import {
     itemToFormSeeds,
     mergeFormGroup,
     mergeItemForms,
+    reseedBriefForLength,
 } from '../components/itemEditor/itemEditorLiveMerge';
 import type { StoredItem, StoredItemBrief } from '../types/MyDB';
 
@@ -37,6 +38,43 @@ function makeBrief(overrides: Partial<StoredItemBrief> = {}): StoredItemBrief {
         ...overrides,
     };
 }
+
+describe('briefTextOf at a display length', () => {
+    const generated = makeBrief({ origin: 'model', text: 'Standard line', variants: { short: 'Short line', detailed: 'Detailed line' } });
+
+    it('reads the variant the page shows, so the field starts from the text on screen', () => {
+        expect(briefTextOf(generated, 'short')).toBe('Short line');
+        expect(briefTextOf(generated, 'detailed')).toBe('Detailed line');
+        expect(briefTextOf(generated, 'standard')).toBe('Standard line');
+    });
+
+    it('seeds the brief field at the given length', () => {
+        expect(itemToFormSeeds(makeItem(), generated, 'short').brief).toBe('Short line');
+    });
+
+    it('defaults to standard when no length is given', () => {
+        expect(briefTextOf(generated)).toBe('Standard line');
+        expect(itemToFormSeeds(makeItem(), generated).brief).toBe('Standard line');
+    });
+});
+
+describe('reseedBriefForLength', () => {
+    const generated = makeBrief({ origin: 'model', text: 'Standard line', variants: { short: 'Short line', detailed: 'Detailed line' } });
+
+    it('moves an untouched field and its seed to the new length together', () => {
+        expect(reseedBriefForLength({ field: 'Standard line', seed: 'Standard line', brief: generated, length: 'short' })).toEqual({
+            seed: 'Short line',
+            field: 'Short line',
+        });
+    });
+
+    it('keeps the words of a field being edited, but still moves the seed so a later remote merge sees no false conflict', () => {
+        expect(reseedBriefForLength({ field: 'Standard line, my edit', seed: 'Standard line', brief: generated, length: 'detailed' })).toEqual({
+            seed: 'Detailed line',
+            field: 'Standard line, my edit',
+        });
+    });
+});
 
 describe('briefTextOf', () => {
     it("reads '' for no row and for a skipped row, the text otherwise", () => {

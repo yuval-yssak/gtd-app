@@ -114,6 +114,15 @@
     gap: var(--space-2);
 }
 
+/* "Brief" label with the page's length switch beside it; wraps under the label on a narrow card. */
+.briefHeader {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+}
+
 /* Markdown content styling lives in MarkdownPreview.module.css — .pagePreview is just the shell. */
 
 .inlineActions {

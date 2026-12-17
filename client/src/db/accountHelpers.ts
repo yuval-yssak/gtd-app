@@ -1,5 +1,6 @@
 import dayjs from 'dayjs';
 import type { IDBPDatabase, IDBPTransaction } from 'idb';
+import { clearCachedBriefLength } from '../lib/briefDisplayLength';
 import type { MyDB, OAuthProvider, StoredAccount } from '../types/MyDB';
 import { intendedActiveUserId } from './activeAccountChoice';
 import { SYNC_APPLY_LOCK, withCrossContextLock } from './crossContextLock';
@@ -203,6 +204,8 @@ export async function wipeUserData(userId: string, db: IDBPDatabase<MyDB>): Prom
         deleteDraftsForUserInTx(tx, userId),
     ]);
     await tx.done;
+    // The cached default brief length (Settings → Briefs) is the account's too; it lives in localStorage, not IDB.
+    clearCachedBriefLength(userId);
 }
 
 type UserScopedStore = 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks';

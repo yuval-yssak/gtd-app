@@ -1,4 +1,5 @@
 import dayjs from 'dayjs';
+import { type BriefLength, briefTextAt, DEFAULT_BRIEF_LENGTH } from '../../lib/briefLength';
 import type { StoredItem, StoredItemBrief } from '../../types/MyDB';
 import { type CalendarFormState, emptyCalendar, type NextActionFormState, type SomedayMaybeFormState, type WaitingForFormState } from '../clarify/types';
 import type { ClarifyDestination, EditableStatus } from './itemEditorLogic';
@@ -92,16 +93,41 @@ export function itemToSomedayMaybeForm(item: StoredItem): SomedayMaybeFormState 
     };
 }
 
-/** The editable text of a brief row: a skipped row (`text: null`) reads as no brief. */
-export function briefTextOf(brief: Pick<StoredItemBrief, 'text'> | undefined | null): string {
-    return brief?.text ?? '';
+type BriefFieldSource = Pick<StoredItemBrief, 'origin' | 'text' | 'variants'>;
+
+/**
+ * The editable text of a brief row at the length the page shows — the field starts from the text
+ * on screen, so editing a Short brief edits the short words. A skipped row (`text: null`) reads as no brief.
+ */
+export function briefTextOf(brief: BriefFieldSource | undefined | null, length: BriefLength = DEFAULT_BRIEF_LENGTH): string {
+    return briefTextAt(brief, length) ?? '';
 }
 
-export function itemToFormSeeds(item: StoredItem, brief?: Pick<StoredItemBrief, 'text'> | null): ItemFormSeeds {
+interface BriefLengthReseed {
+    /** What the brief field holds now. */
+    field: string;
+    /** The value the field was last seeded with — equal to `field` when the user has not touched it. */
+    seed: string;
+    brief: BriefFieldSource | undefined | null;
+    length: BriefLength;
+}
+
+/**
+ * The page's brief length changed. The seed always moves to the brief at the new length, so a
+ * later remote merge compares against the text now on screen and never reports a false "Brief"
+ * conflict. The field follows only when untouched: the switch is a view choice and must never drop
+ * what the user is typing.
+ */
+export function reseedBriefForLength({ field, seed, brief, length }: BriefLengthReseed): { seed: string; field: string } {
+    const atLength = briefTextOf(brief, length);
+    return { seed: atLength, field: field === seed ? atLength : field };
+}
+
+export function itemToFormSeeds(item: StoredItem, brief?: BriefFieldSource | null, briefLength: BriefLength = DEFAULT_BRIEF_LENGTH): ItemFormSeeds {
     return {
         title: item.title,
         notes: item.notes ?? '',
-        brief: briefTextOf(brief),
+        brief: briefTextOf(brief, briefLength),
         status: item.status,
         na: itemToNextActionForm(item),
         cal: itemToCalendarForm(item),

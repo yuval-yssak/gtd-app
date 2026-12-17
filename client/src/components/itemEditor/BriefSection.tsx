@@ -1,5 +1,5 @@
 import { Check, Pencil, Sparkles, X } from 'lucide-react';
-import { type KeyboardEvent, type Ref, useEffect, useId, useRef, useState } from 'react';
+import { type KeyboardEvent, type ReactNode, type Ref, useEffect, useId, useRef, useState } from 'react';
 import { Button, Callout, Chip, IconButton, Spinner, Text, TextField, Toast, Tooltip } from '../../designSystem';
 import type { BriefState } from '../../lib/briefSource';
 import { collapseToSingleLine } from '../../lib/singleLineText';
@@ -52,6 +52,12 @@ export interface BriefSectionProps {
      * empty brief must not promise "one is written automatically" — no sweep will ever write it.
      */
     isBriefable?: boolean | undefined;
+    /**
+     * The page's brief length switch, beside the "Brief" label (`field` variant only — the review's
+     * `line` variant has its own switch in the page header). The host passes it only when flipping
+     * would change the text, i.e. for a generated brief written at every length.
+     */
+    lengthControl?: ReactNode;
 }
 
 /**
@@ -60,7 +66,18 @@ export interface BriefSectionProps {
  * that should be a deliberate act, never a stray click. While editing, a visible notice says so.
  * Saves on blur/Enter/Escape/Done/Clear through the host's `onCommit`, then returns to the read view.
  */
-export function BriefSection({ value, state, origin, labels = [], onChange, onCommit, generation, variant = 'field', isBriefable = true }: BriefSectionProps) {
+export function BriefSection({
+    value,
+    state,
+    origin,
+    labels = [],
+    onChange,
+    onCommit,
+    generation,
+    variant = 'field',
+    isBriefable = true,
+    lengthControl,
+}: BriefSectionProps) {
     const [isEditing, setIsEditing] = useState(false);
     const pencilFocus = useFocusOnViewReturn(isEditing);
     const noticeId = useId();
@@ -80,9 +97,12 @@ export function BriefSection({ value, state, origin, labels = [], onChange, onCo
     return (
         <div data-testid="briefSection">
             {variant === 'field' && (
-                <Text as="span" variant="caption" tone="secondary" weight="semibold" className={styles.notesLabel}>
-                    {BRIEF_LABEL}
-                </Text>
+                <div className={styles.briefHeader}>
+                    <Text as="span" variant="caption" tone="secondary" weight="semibold" className={styles.notesLabel}>
+                        {BRIEF_LABEL}
+                    </Text>
+                    {lengthControl}
+                </div>
             )}
             {/* Fixed child order — content, pencil, generate — so the generate button stays the SAME
                 mounted element across the edit→view flip its own click's blur triggers. */}

@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom';
 import { type RsvpPushStatus, rsvpOnline } from '../../api/calendarApi';
 import type { ReassignItemEditPatch } from '../../api/syncApi';
 import { useAppData } from '../../contexts/AppDataProvider';
+import { useBriefDisplayLength } from '../../contexts/BriefLengthProvider';
 import { usePendingReassign } from '../../contexts/PendingReassignProvider';
 import { dispatchOpFlush } from '../../db/dispatchOpFlush';
 import { clearBrief, setUserBrief } from '../../db/itemBriefMutations';
@@ -33,6 +34,7 @@ import { EDITOR_KEY_SCOPE_ATTR, useEditorShortcuts } from '../../hooks/useEditor
 import { useEntityUsage } from '../../hooks/useEntityUsage';
 import { usePageEscapeToClose } from '../../hooks/usePageEscapeToClose';
 import { useUnsavedChangesGuard } from '../../hooks/useUnsavedChangesGuard';
+import { hasLengthVariants } from '../../lib/briefLength';
 import { useShowBriefs } from '../../lib/briefPreference';
 import { briefState } from '../../lib/briefSource';
 import { statusKeyOf } from '../../lib/editorShortcuts';
@@ -48,6 +50,7 @@ import { collapseToSingleLine } from '../../lib/singleLineText';
 import { offerUndo } from '../../lib/undoStore';
 import type { GCalAttendee, MyDB, StoredItem, StoredPerson, StoredRoutine, StoredWorkContext } from '../../types/MyDB';
 import { AccountPicker } from '../AccountPicker';
+import { BriefLengthSwitch } from '../briefs/BriefLengthSwitch';
 import { CalendarFields } from '../clarify/CalendarFields';
 import { NextActionFields } from '../clarify/NextActionFields';
 import { buildRoutineFieldsFromClarify, canClarifyToRoutine, isClarifyToRoutineSaveDisabled, itemToRoutineForm } from '../clarify/routineClarify';
@@ -101,6 +104,7 @@ import {
     itemToSomedayMaybeForm,
     itemToWaitingForForm,
     mergeItemForms,
+    reseedBriefForLength,
 } from './itemEditorLiveMerge';
 import {
     applyCalendarPatch,
@@ -340,7 +344,12 @@ export function ItemEditorBody({
 
     const [title, setTitle] = useState(item.title);
     const [notes, setNotes] = useState(item.notes ?? '');
-    const [brief, setBrief] = useState(() => briefTextOf(liveBrief));
+    // The length briefs show at on this page (account default, or the page's own switch). The
+    // field always holds the text on screen, so editing a Short brief edits the short words.
+    const { length: briefLength } = useBriefDisplayLength();
+    const briefLengthRef = useRef(briefLength);
+    briefLengthRef.current = briefLength;
+    const [brief, setBrief] = useState(() => briefTextOf(liveBrief, briefLength));
     const isShowBriefsOn = useShowBriefs();
     const [status, setStatus] = useState<ClarifyDestination>(initialStatus ?? item.status);
     const [ownerUserId, setOwnerUserId] = useState(item.userId);
@@ -453,7 +462,7 @@ export function ItemEditorBody({
     // fields silently adopt remote changes and which keep local edits. State (not a ref) so the
     // render-time isDirty below is honestly derived; the ref mirror serves the stable callbacks
     // (navigation guard) exactly like formRefs does.
-    const [seedForms, setSeedForms] = useState(() => itemToFormSeeds(item, liveBrief));
+    const [seedForms, setSeedForms] = useState(() => itemToFormSeeds(item, liveBrief, briefLength));
     const seedFormsRef = useRef(seedForms);
     seedFormsRef.current = seedForms;
 
@@ -596,7 +605,7 @@ export function ItemEditorBody({
     // ── Brief (sidecar entity, its own op) ───────────────────────────────────
     // Saves on blur/Enter/clear and on unmount (like the text autosave's unmount flush). The last
     // value THIS editor wrote is remembered so its echo through sync never reads as a conflict.
-    const lastCommittedBriefRef = useRef(briefTextOf(liveBrief));
+    const lastCommittedBriefRef = useRef(briefTextOf(liveBrief, briefLength));
     // `fieldValue` is passed in rather than read from formRefs: the clear button changes and
     // commits in one tick, before the state (and so the ref mirror) has re-rendered.
     async function commitBrief(fieldValue: string) {
@@ -670,7 +679,7 @@ export function ItemEditorBody({
         }
         lastMergedKeyRef.current = mergeKey;
         const seed = seedFormsRef.current;
-        const incoming = itemToFormSeeds(liveItem, liveBrief);
+        const incoming = itemToFormSeeds(liveItem, liveBrief, briefLengthRef.current);
         const form = { ...formRefs.current };
         const { merged, conflicts } = mergeItemForms(
             { title: form.title, notes: form.notes, brief: form.brief, status: form.status, na: form.na, cal: form.cal, wf: form.wf, sm: form.sm },
@@ -718,10 +727,31 @@ export function ItemEditorBody({
         // live row (or its brief row) changes.
     }, [liveItem, liveBrief, textAutosave]);
 
+    // The page's brief length changed — see reseedBriefForLength for the rule.
+    const shownBriefLengthRef = useRef(briefLength);
+    useEffect(() => {
+        if (shownBriefLengthRef.current === briefLength) {
+            return;
+        }
+        shownBriefLengthRef.current = briefLength;
+        const next = reseedBriefForLength({
+            field: formRefs.current.brief,
+            seed: seedFormsRef.current.brief,
+            brief: liveBriefRef.current,
+            length: briefLength,
+        });
+        // Write-through like writeFormField: the merge effect may run before the next render.
+        formRefs.current = { ...formRefs.current, brief: next.field };
+        seedFormsRef.current = { ...seedFormsRef.current, brief: next.seed };
+        setSeedForms((prev) => ({ ...prev, brief: next.seed }));
+        setBrief(next.field);
+        // formRefs/seedFormsRef/liveBriefRef are refs; only a length change re-seeds the field.
+    }, [briefLength]);
+
     /** "Use their version" and the hosts' Discard: re-seed the whole form from the live item, dropping local edits. */
     function adoptTheirVersion() {
         const live = liveItemRef.current;
-        const seeds = itemToFormSeeds(live, liveBriefRef.current);
+        const seeds = itemToFormSeeds(live, liveBriefRef.current, briefLengthRef.current);
         setSeedForms(seeds);
         setTitle(seeds.title);
         setNotes(seeds.notes);
@@ -1234,6 +1264,8 @@ export function ItemEditorBody({
                 onChange={(next) => writeFormField('brief', next, setBrief)}
                 onCommit={(value) => void flushBrief(value)}
                 generation={briefGeneration}
+                // The review page carries its own switch in the header; one per page.
+                lengthControl={presentation !== 'review' && hasLengthVariants(liveBrief) ? <BriefLengthSwitch /> : undefined}
                 variant={isBriefLeading ? 'line' : 'field'}
                 isBriefable={isBriefableItemStatus(liveItem.status)}
             />

@@ -2,15 +2,17 @@ import { expect, type Page, test } from '@playwright/test';
 import { withOneLoggedInDevice } from './helpers/context';
 import { API_URL } from './helpers/env';
 import { gtd } from './helpers/gtd';
+import { briefTextOf, openBriefEditor } from './helpers/itemEditorLocators';
 import { uniqueStamp } from './helpers/uniqueStamp';
 
 /**
- * Settings → Briefs → "Brief length": an account-wide preset (short / standard / detailed)
- * stored on the server. Changing it hands the account's open items back to the brief sweep, which
- * rewrites every model brief at the new length; the old brief stays in place until then.
+ * Brief lengths. Every generated brief is written at all three lengths (short / standard /
+ * detailed); the app only chooses which to show. Settings → Briefs → "Default brief length" is the
+ * account-wide default, stored on the server; each page that shows briefs has its own switch,
+ * which overrides the default for that page until the user navigates away.
  *
- * Under `BRIEF_FAKE_MODEL=1` the stand-in generator names a non-standard preset in its tag
- * (`[fake short] …`), which is how these specs see WHICH preset wrote a brief.
+ * Under `BRIEF_FAKE_MODEL=1` the stand-in generator tags each length (`[fake]`, `[fake short]`,
+ * `[fake detailed]`), which is how these specs see WHICH length is on screen.
  */
 
 // Long enough to reach the (fake) model rather than the short-notes skip rule.
@@ -20,13 +22,17 @@ const NOTES =
 
 const PREFERENCES_GLOB = '**/account/brief-preferences';
 
+const STANDARD = /^\[fake\] /;
+const SHORT = /^\[fake short\] /;
+const DETAILED = /^\[fake detailed\] /;
+
 function lengthRadio(page: Page, length: 'short' | 'standard' | 'detailed') {
     return page.getByTestId(`briefLength-${length}`).getByRole('radio');
 }
 
 async function openBriefLengthSetting(page: Page): Promise<void> {
     await page.goto('/settings');
-    // The preset is read from the server; the radios only render once it has arrived.
+    // The default is read from the server; the radios only render once it has arrived.
     await expect(lengthRadio(page, 'standard')).toBeVisible();
 }
 
@@ -46,81 +52,209 @@ async function generateBrief(page: Page, itemId: string): Promise<number> {
     );
 }
 
+/** An open item with a generated brief already synced to this device. */
+async function itemWithGeneratedBrief(page: Page, title: string) {
+    const captured = await gtd.collect(page, title);
+    const item = await gtd.clarifyToNextAction(page, { ...captured, notes: NOTES }, {});
+    await gtd.flush(page); // never navigate mid-flush — see clarify-to-routine.spec.ts
+    expect(await generateBrief(page, item._id)).toBe(200);
+    await expect.poll(async () => (await gtd.getItemBrief(page, item._id))?.variants?.short, { timeout: 20_000 }).toMatch(SHORT);
+    return item;
+}
+
 async function startReview(page: Page): Promise<void> {
     await page.goto('/weekly-review?stage=nextActions');
     await page.getByTestId('startReviewButton').click();
     await expect(page.getByTestId('reviewStageTitle')).toHaveText('Next Actions');
 }
 
-async function briefTextOf(page: Page, itemId: string): Promise<string | null | undefined> {
-    return (await gtd.getItemBrief(page, itemId))?.text;
+/** Back to a review this test already started (the page offers Resume instead of Start). */
+async function resumeReview(page: Page): Promise<void> {
+    await page.goto('/weekly-review?stage=nextActions');
+    await page.getByTestId('resumeReviewButton').click();
+    await expect(page.getByTestId('reviewStageTitle')).toHaveText('Next Actions');
 }
 
-test.describe('brief length setting', () => {
-    test('starts on Standard, and a chosen preset survives a reload', async ({ browser }) => {
+/** Back to the review lands on either its Resume prompt or straight on the card, depending on how far the flow had restored. */
+async function resumeIfOffered(page: Page): Promise<void> {
+    const resume = page.getByTestId('resumeReviewButton');
+    await expect(resume.or(reviewBriefLine(page))).toBeVisible();
+    if (await resume.isVisible()) {
+        await resume.click();
+    }
+}
+
+function reviewBriefLine(page: Page) {
+    return page.getByTestId('focusStage').getByTestId('briefLine');
+}
+
+/** Leaves the current page through the app's own nav and returns with Back — no page load in between. */
+async function leaveInAppAndComeBack(page: Page): Promise<void> {
+    const here = page.url();
+    await page.getByRole('link', { name: 'Next Actions' }).first().click();
+    await expect(page).toHaveURL(/\/next-actions/);
+    await page.goBack();
+    await expect(page).toHaveURL(here);
+}
+
+/** The review header collapses to a strip in item stages; its switch is one tap away. */
+async function pickReviewLength(page: Page, length: 'short' | 'standard' | 'detailed'): Promise<void> {
+    const strip = page.getByTestId('reviewHeaderStrip');
+    if (await strip.isVisible()) {
+        await strip.click();
+    }
+    await page.getByTestId(`briefLengthSwitch-${length}`).click();
+}
+
+test.describe('brief length', () => {
+    test('the default starts on Standard, and a chosen default survives a reload', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `brief-length-persist-${uniqueStamp()}@example.com`, async (page) => {
             await openBriefLengthSetting(page);
             await expect(lengthRadio(page, 'standard')).toBeChecked();
-            await expect(page.getByTestId('briefLengthRewriteNotice')).toHaveCount(0);
+            await expect(page.getByTestId('briefLengthSavedNotice')).toHaveCount(0);
 
             await lengthRadio(page, 'detailed').click();
             await expect(lengthRadio(page, 'detailed')).toBeChecked();
-            await expect(page.getByTestId('briefLengthRewriteNotice')).toBeVisible();
+            await expect(page.getByTestId('briefLengthSavedNotice')).toBeVisible();
 
-            // The preset lives on the server, not in this browser: a reload reads it back.
+            // The default lives on the server, not in this browser: a reload reads it back.
             await page.reload();
             await expect(lengthRadio(page, 'detailed')).toBeChecked();
             await expect(lengthRadio(page, 'standard')).not.toBeChecked();
         });
     });
 
-    test('changing the preset rewrites an open item’s existing brief at the new length', async ({ browser }) => {
-        await withOneLoggedInDevice(browser, `brief-length-rewrite-${uniqueStamp()}@example.com`, async (page) => {
-            const captured = await gtd.collect(page, 'Renew passport');
-            const item = await gtd.clarifyToNextAction(page, { ...captured, notes: NOTES }, {});
-            await gtd.flush(page); // never navigate mid-flush — see clarify-to-routine.spec.ts
+    test('changing the default shows every brief at the new length at once, without regenerating', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-default-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await itemWithGeneratedBrief(page, 'Renew passport');
+            const generatedTs = (await gtd.getItemBrief(page, item._id))?.generatedTs;
 
-            // A brief written under the default preset…
-            expect(await generateBrief(page, item._id)).toBe(200);
-            await expect.poll(() => briefTextOf(page, item._id), { timeout: 20_000 }).toMatch(/^\[fake\] /);
+            await startReview(page);
+            await expect(reviewBriefLine(page)).toHaveText(STANDARD);
 
-            // …stays in place when the preset changes: nothing is hidden while the rewrite is pending.
             await openBriefLengthSetting(page);
             await lengthRadio(page, 'short').click();
-            await expect(page.getByTestId('briefLengthRewriteNotice')).toBeVisible();
-            // Pull first, so this reads what the server holds now rather than a copy from before the change.
-            await gtd.pull(page);
-            expect(await briefTextOf(page, item._id)).toMatch(/^\[fake\] /);
+            await expect(page.getByTestId('briefLengthSavedNotice')).toBeVisible();
 
-            // The next sweep (here the review-start one) rewrites it at the new length.
-            await startReview(page);
-            await expect.poll(() => briefTextOf(page, item._id), { timeout: 20_000 }).toMatch(/^\[fake short\] /);
-            expect((await gtd.getItemBrief(page, item._id))?.length).toBe('short');
+            await resumeReview(page);
+            await expect(reviewBriefLine(page)).toHaveText(SHORT);
+            // A view choice only: the stored brief is the same row, untouched.
+            await gtd.pull(page);
+            expect((await gtd.getItemBrief(page, item._id))?.generatedTs).toBe(generatedTs);
         });
     });
 
-    test('leaves a brief the user wrote themselves alone', async ({ browser }) => {
+    test('the review page’s switch flips the brief on that page only, and the default returns after leaving', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-page-${uniqueStamp()}@example.com`, async (page) => {
+            await itemWithGeneratedBrief(page, 'Renew passport');
+
+            await startReview(page);
+            await expect(reviewBriefLine(page)).toHaveText(STANDARD);
+
+            await pickReviewLength(page, 'detailed');
+            await expect(reviewBriefLine(page)).toHaveText(DETAILED);
+            await pickReviewLength(page, 'short');
+            await expect(reviewBriefLine(page)).toHaveText(SHORT);
+
+            // Leave and come back IN-APP (no reload — the override lives in React state, so only an
+            // in-app round trip proves it lapsed rather than being wiped by a page load).
+            await leaveInAppAndComeBack(page);
+            await resumeIfOffered(page);
+            await expect(reviewBriefLine(page)).toHaveText(STANDARD);
+
+            // The page's pick never touched the account default.
+            await openBriefLengthSetting(page);
+            await expect(lengthRadio(page, 'standard')).toBeChecked();
+        });
+    });
+
+    test('the item page’s switch sits beside the Brief label and flips the brief', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-item-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await itemWithGeneratedBrief(page, 'Renew passport');
+            await page.goto(`/item/${item._id}`);
+            await expect(briefTextOf(page)).toHaveText(STANDARD);
+
+            await page.getByTestId('briefLengthSwitch-short').click();
+            await expect(briefTextOf(page)).toHaveText(SHORT);
+
+            await leaveInAppAndComeBack(page);
+            await expect(briefTextOf(page)).toHaveText(STANDARD);
+        });
+    });
+
+    test('editing a brief shown at Short starts from the short words and pins what the user saves', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-edit-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await itemWithGeneratedBrief(page, 'Renew passport');
+            await page.goto(`/item/${item._id}`);
+            await page.getByTestId('briefLengthSwitch-short').click();
+            await expect(briefTextOf(page)).toHaveText(SHORT);
+            const shortText = (await gtd.getItemBrief(page, item._id))?.variants?.short ?? '';
+
+            const input = await openBriefEditor(page);
+            await expect(input).toHaveValue(shortText);
+            await input.fill(`${shortText} soon`);
+            await input.press('Enter');
+
+            await expect.poll(async () => (await gtd.getItemBrief(page, item._id))?.origin).toBe('user');
+            expect((await gtd.getItemBrief(page, item._id))?.text).toBe(`${shortText} soon`);
+            // A pinned brief reads the same at every length, so the switch has nothing to flip.
+            await expect(page.getByTestId('briefLengthSwitch')).toHaveCount(0);
+        });
+    });
+
+    test('the cached default keeps briefs at the chosen length when the server cannot be asked', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-cached-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await itemWithGeneratedBrief(page, 'Renew passport');
+            await openBriefLengthSetting(page);
+            await lengthRadio(page, 'short').click();
+            await expect(page.getByTestId('briefLengthSavedNotice')).toBeVisible();
+
+            await page.route(PREFERENCES_GLOB, (route) => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"boom"}' }));
+            await page.goto(`/item/${item._id}`);
+            await expect(briefTextOf(page)).toHaveText(SHORT);
+        });
+    });
+
+    test('the review header keeps its brief controls inside a 375px phone screen', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `brief-length-phone-${uniqueStamp()}@example.com`, async (page) => {
+            await itemWithGeneratedBrief(page, 'Renew passport');
+            await page.setViewportSize({ width: 375, height: 800 });
+            await startReview(page);
+            const strip = page.getByTestId('reviewHeaderStrip');
+            if (await strip.isVisible()) {
+                await strip.click();
+            }
+            const switchBox = await page.getByTestId('briefLengthSwitch').boundingBox();
+            const foldBox = await page.getByTestId('showBriefsToggle').boundingBox();
+            if (!switchBox || !foldBox) {
+                throw new Error('expected the review header controls to be laid out');
+            }
+            expect(switchBox.x).toBeGreaterThanOrEqual(0);
+            expect(switchBox.x + switchBox.width).toBeLessThanOrEqual(375);
+            expect(foldBox.x + foldBox.width).toBeLessThanOrEqual(375);
+            const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            expect(overflow).toBeLessThanOrEqual(0);
+        });
+    });
+
+    test('a brief the user wrote reads the same at every length, with no switch beside it', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `brief-length-pinned-${uniqueStamp()}@example.com`, async (page) => {
             const captured = await gtd.collect(page, 'Renew passport');
             const item = await gtd.clarifyToNextAction(page, { ...captured, notes: NOTES }, {});
             await gtd.setUserBrief(page, item, 'My own wording for this one.');
-            const other = await gtd.collect(page, 'Book the dentist');
-            const swept = await gtd.clarifyToNextAction(page, { ...other, notes: NOTES }, {});
             await gtd.flush(page);
 
             await openBriefLengthSetting(page);
             await lengthRadio(page, 'short').click();
-            await expect(page.getByTestId('briefLengthRewriteNotice')).toBeVisible();
+            await expect(page.getByTestId('briefLengthSavedNotice')).toBeVisible();
 
-            await startReview(page);
-            // The un-briefed neighbour proves the sweep ran at the new preset…
-            await expect.poll(() => briefTextOf(page, swept._id), { timeout: 20_000 }).toMatch(/^\[fake short\] /);
-            // …and it passed over the authored brief.
-            expect(await gtd.getItemBrief(page, item._id)).toMatchObject({ origin: 'user', text: 'My own wording for this one.' });
+            await page.goto(`/item/${item._id}`);
+            await expect(briefTextOf(page)).toHaveText('My own wording for this one.');
+            await expect(page.getByTestId('briefLengthSwitch')).toHaveCount(0);
         });
     });
 
-    test('a failed save puts the previous preset back and says so', async ({ browser }) => {
+    test('a failed save puts the previous default back and says so', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `brief-length-fail-${uniqueStamp()}@example.com`, async (page) => {
             await openBriefLengthSetting(page);
             await page.route(PREFERENCES_GLOB, async (route) => {
@@ -135,7 +269,7 @@ test.describe('brief length setting', () => {
 
             await expect(page.getByTestId('briefLengthError')).toBeVisible();
             await expect(lengthRadio(page, 'standard')).toBeChecked();
-            await expect(page.getByTestId('briefLengthRewriteNotice')).toHaveCount(0);
+            await expect(page.getByTestId('briefLengthSavedNotice')).toHaveCount(0);
 
             // Nothing was stored: a reload still reads Standard from the server.
             await page.unroute(PREFERENCES_GLOB);
@@ -144,7 +278,7 @@ test.describe('brief length setting', () => {
         });
     });
 
-    test('a failed first read offers Retry, which loads the preset', async ({ browser }) => {
+    test('a failed first read offers Retry, which loads the default', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `brief-length-retry-${uniqueStamp()}@example.com`, async (page) => {
             let isFailing = true;
             await page.route(PREFERENCES_GLOB, async (route) => {

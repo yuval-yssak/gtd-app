@@ -7,6 +7,7 @@ import {
     choiceToSave,
     describeBriefLengthLoadError,
     describeBriefLengthSaveError,
+    displayedBriefLength,
     isBriefLengthLocked,
     shouldAdoptLoad,
 } from '../components/settings/briefLengthSectionLogic';
@@ -71,5 +72,19 @@ describe('shouldAdoptLoad', () => {
     it('drops a read for an account that is no longer showing, or after the section unmounted', () => {
         expect(shouldAdoptLoad({ ...SAME_ACCOUNT, currentAccountId: 'b', savesAtStart: 0, savesNow: 0 })).toBe(false);
         expect(shouldAdoptLoad({ ...SAME_ACCOUNT, isMounted: false, savesAtStart: 0, savesNow: 0 })).toBe(false);
+    });
+});
+
+describe('displayedBriefLength', () => {
+    it('shows what the server answered', () => {
+        expect(displayedBriefLength({ loaded: 'detailed', cached: 'short', isOnline: true })).toBe('detailed');
+    });
+
+    it('waits for the server while online, rather than flashing a cached value it may correct', () => {
+        expect(displayedBriefLength({ loaded: null, cached: 'short', isOnline: true })).toBeNull();
+    });
+
+    it('offline, shows this device’s cached default instead of nothing', () => {
+        expect(displayedBriefLength({ loaded: null, cached: 'short', isOnline: false })).toBe('short');
     });
 });

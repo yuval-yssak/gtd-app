@@ -272,7 +272,10 @@ export interface StoredItemBrief {
     origin: BriefOrigin;
     sourceHash: string; // briefSourceHash(item.title, item.notes) at generation/authoring time
     model?: string; // model id for origin 'model'
-    length?: BriefLength; // preset a model brief was written under; absent = 'standard'. Server-owned: the sweep rewrites briefs at another length.
+    length?: BriefLength; // legacy: the single length an older model brief was written at. Read-only; display uses `variants`.
+    // The other two lengths of a model brief (`text` is standard). Absent on pinned rows and on
+    // model rows written before briefs came at every length; those read the same at all lengths.
+    variants?: { short: string; detailed: string };
     generatedTs: string; // ISO datetime the text was produced
     createdTs: string;
     updatedTs: string; // LWW anchor for THIS entity only

@@ -17,7 +17,9 @@ import {
 } from '../db/accountHelpers';
 import { resetAccountChoicesForTests, whilePivoting } from '../db/activeAccountChoice';
 import { SYNC_APPLY_LOCK } from '../db/crossContextLock';
+import { briefLengthCacheKey, getCachedBriefLength, setCachedBriefLength } from '../lib/briefDisplayLength';
 import type { MyDB, StoredAccount, StoredItem, StoredPerson, StoredRoutine, StoredWorkContext, SyncOperation } from '../types/MyDB';
+import { installBrowserGlobals, store } from './browserStorageStubs';
 import { deferred } from './deferred';
 import { installQueueingLocks, uninstallLocks } from './fakeWebLocks';
 import { openTestDB } from './openTestDB';
@@ -314,6 +316,19 @@ describe('wipeUserData', () => {
         expect((await db.getAllFromIndex('routines', 'userId', 'userB')).map((r) => r._id)).toEqual(['rB1']);
         expect((await db.getAllFromIndex('people', 'userId', 'userB')).map((p) => p._id)).toEqual(['pB1']);
         expect((await db.getAllFromIndex('workContexts', 'userId', 'userB')).map((c) => c._id)).toEqual(['cB1']);
+    });
+
+    it('forgets the user’s cached default brief length and keeps the other account’s', async () => {
+        installBrowserGlobals();
+        try {
+            setCachedBriefLength('userA', 'short');
+            setCachedBriefLength('userB', 'detailed');
+            await wipeUserData('userA', db);
+            expect(store.has(briefLengthCacheKey('userA'))).toBe(false);
+            expect(getCachedBriefLength('userB')).toBe('detailed');
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 
     it('deletes only the target user row from syncCursors', async () => {

@@ -1,4 +1,5 @@
 import { BriefApiError, type GenerateBriefOutcome } from '../../api/briefApi';
+import { isOneOfBriefTexts } from '../../lib/briefLength';
 import { type BriefState, briefSourceHash, isPinnedOrigin } from '../../lib/briefSource';
 import type { BriefOrigin, StoredItem, StoredItemBrief } from '../../types/MyDB';
 
@@ -177,7 +178,7 @@ export const REPLACE_BRIEF_PROMPT = 'Replace your brief?';
 
 export type BriefGenerationPhase = 'idle' | 'loading' | 'confirm';
 
-type BriefRowForGeneration = Pick<StoredItemBrief, 'origin' | 'text'> | undefined;
+type BriefRowForGeneration = Pick<StoredItemBrief, 'origin' | 'text' | 'variants'> | undefined;
 
 /**
  * Whether generating would overwrite something the user (or an agent) authored, so the button
@@ -193,7 +194,9 @@ export function isReplaceConfirmNeeded(fieldValue: string, brief: BriefRowForGen
     if (brief && isPinnedOrigin(brief.origin) && brief.text !== null) {
         return true;
     }
-    return fieldText !== (brief?.text ?? '');
+    // The page may show the Short or Detailed text of a generated brief; any of them is still the
+    // stored brief, not an edit.
+    return !isOneOfBriefTexts(fieldText, brief);
 }
 
 export interface GenerateButtonView {

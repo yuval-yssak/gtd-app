@@ -142,6 +142,13 @@ describe('isReplaceConfirmNeeded', () => {
         // A pinned row with no text is not a pinned brief — it falls through to the field-differs branch.
         expect(isReplaceConfirmNeeded('Typed', { origin: 'user', text: null })).toBe(true);
     });
+
+    it('treats any length of a generated brief in the field as untouched (the page may show Short or Detailed)', () => {
+        const generated = { origin: 'model' as const, text: 'Standard line', variants: { short: 'Short line', detailed: 'Detailed line' } };
+        expect(isReplaceConfirmNeeded('Short line', generated)).toBe(false);
+        expect(isReplaceConfirmNeeded('Detailed line', generated)).toBe(false);
+        expect(isReplaceConfirmNeeded('Short line, edited', generated)).toBe(true);
+    });
 });
 
 describe('describeGenerateButton', () => {

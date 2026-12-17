@@ -15,6 +15,7 @@ import { RouteFallback } from '../components/RouteFallback';
 import { SyncRecoveryDialog } from '../components/SyncRecoveryDialog';
 import { UndoToast } from '../components/UndoToast';
 import { AppDataProvider } from '../contexts/AppDataProvider';
+import { BriefLengthProvider } from '../contexts/BriefLengthProvider';
 import { PendingReassignProvider } from '../contexts/PendingReassignProvider';
 import { IconButton, Text } from '../designSystem';
 import { APP_NAME } from '../lib/appName';
@@ -65,7 +66,10 @@ export function AuthenticatedLayout() {
                             authenticated route until the per-user resource resolves. */}
                         <AppErrorBoundary mode="page">
                             <Suspense fallback={<RouteFallback />}>
-                                <Outlet />
+                                {/* Inside the route Suspense: it reads useAppData(), which suspends during the initial IDB read. */}
+                                <BriefLengthProvider>
+                                    <Outlet />
+                                </BriefLengthProvider>
                                 <NotificationNudge db={db} />
                                 {/* Global "Saved — UNDO" surface for autosaving editors; fed by lib/undoStore. */}
                                 <UndoToast />

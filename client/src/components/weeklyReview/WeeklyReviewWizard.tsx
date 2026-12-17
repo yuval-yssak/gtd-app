@@ -8,6 +8,7 @@ import { useOnline } from '../../hooks/useOnline';
 import { useTodayIso } from '../../hooks/useTodayIso';
 import { setShowBriefs, useShowBriefs } from '../../lib/briefPreference';
 import type { MyDB } from '../../types/MyDB';
+import { BriefLengthSwitch } from '../briefs/BriefLengthSwitch';
 import { ClarifyStage } from './ClarifyStage';
 import { FocusStage } from './FocusStage';
 import { InboxChecklistStage } from './InboxChecklistStage';
@@ -376,6 +377,8 @@ function WizardHeader({ flow, stage, itemProgress, onSkipStage, hasStageActivity
                     )}
                 </div>
                 <div className={styles.headerControls}>
+                    {/* This page's brief length: overrides the Settings default until the review is left. */}
+                    <BriefLengthSwitch />
                     {/* Device-local: whether item cards lead with their brief (notes folded) or
                         show the notes preview. Mirrors the Settings → Briefs switch. */}
                     <Switch label="Fold notes" checked={isShowBriefsOn} onCheckedChange={setShowBriefs} data-testid="showBriefsToggle" />

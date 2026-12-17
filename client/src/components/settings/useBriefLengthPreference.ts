@@ -3,8 +3,9 @@ import { fetchBriefLength, saveBriefLength } from '../../api/briefPreferencesApi
 import { useAppData } from '../../contexts/AppDataProvider';
 import { useIsMounted } from '../../hooks/useIsMounted';
 import { useOnline } from '../../hooks/useOnline';
+import { setCachedBriefLength, useCachedBriefLength } from '../../lib/briefDisplayLength';
 import type { BriefLength } from '../../lib/briefLength';
-import { choiceToSave, describeBriefLengthLoadError, describeBriefLengthSaveError, shouldAdoptLoad } from './briefLengthSectionLogic';
+import { choiceToSave, describeBriefLengthLoadError, describeBriefLengthSaveError, displayedBriefLength, shouldAdoptLoad } from './briefLengthSectionLogic';
 
 /** The Settings section's view of the active account's brief length preset. */
 export interface BriefLengthPreferenceState {
@@ -14,26 +15,28 @@ export interface BriefLengthPreferenceState {
     saveError: string | null;
     isPending: boolean;
     isOnline: boolean;
-    /** The preset changed during this visit, so the server is rewriting the open items' briefs. */
-    isRewriting: boolean;
+    /** The default was saved during this visit. */
+    isSaved: boolean;
     retryLoad: () => void;
     choose: (briefLength: BriefLength) => void;
 }
 
 /**
- * Reads and writes the ACTIVE account's brief length. Every call is pinned with
- * `withActiveAccountSession`: the cookie can drift to another signed-in account, and the preset
- * would then land on — and rewrite the briefs of — the wrong one.
+ * Reads and writes the ACTIVE account's default brief length. Every call is pinned with
+ * `withActiveAccountSession`: the cookie can drift to another signed-in account, and the default
+ * would then land on the wrong one. Each answer also refreshes this device's cached copy, which
+ * is what the briefs on every page read (`BriefLengthProvider`).
  */
 export function useBriefLengthPreference(): BriefLengthPreferenceState {
     const { account, withActiveAccountSession } = useAppData();
     const accountId = account?.id;
     const isOnline = useOnline();
     const isMounted = useIsMounted();
+    const cachedBriefLength = useCachedBriefLength(accountId);
     const [briefLength, setBriefLength] = useState<BriefLength | null>(null);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [saveError, setSaveError] = useState<string | null>(null);
-    const [isRewriting, setIsRewriting] = useState(false);
+    const [isSaved, setIsSaved] = useState(false);
     const [isPending, startTransition] = useTransition();
     // A response that lands after an account switch belongs to the previous account — drop it.
     const currentAccountIdRef = useRef(accountId);
@@ -49,7 +52,7 @@ export function useBriefLengthPreference(): BriefLengthPreferenceState {
         setBriefLength(null);
         setLoadError(null);
         setSaveError(null);
-        setIsRewriting(false);
+        setIsSaved(false);
     }
 
     // Counts saves started, so a read that began before one can tell its answer is out of date.
@@ -71,8 +74,9 @@ export function useBriefLengthPreference(): BriefLengthPreferenceState {
         setLoadError(null);
         try {
             const stored = await withActiveAccountSession(() => fetchBriefLength());
-            if (isCurrent()) {
+            if (isCurrent() && forAccountId) {
                 setBriefLength(stored);
+                setCachedBriefLength(forAccountId, stored);
             }
         } catch (err) {
             if (isStillShowing(forAccountId)) {
@@ -94,9 +98,13 @@ export function useBriefLengthPreference(): BriefLengthPreferenceState {
         const forAccountId = currentAccountIdRef.current;
         try {
             const stored = await withActiveAccountSession(() => saveBriefLength(next));
+            if (forAccountId) {
+                // Cached even if the user navigated away meanwhile: the server holds the new default.
+                setCachedBriefLength(forAccountId, stored);
+            }
             if (isStillShowing(forAccountId)) {
                 setBriefLength(stored);
-                setIsRewriting(true);
+                setIsSaved(true);
             }
         } catch (err) {
             if (isStillShowing(forAccountId)) {
@@ -118,5 +126,14 @@ export function useBriefLengthPreference(): BriefLengthPreferenceState {
         startTransition(() => save(next, previous));
     }
 
-    return { briefLength, loadError, saveError, isPending, isOnline, isRewriting, retryLoad: () => void load(), choose };
+    return {
+        briefLength: displayedBriefLength({ loaded: briefLength, cached: cachedBriefLength, isOnline }),
+        loadError,
+        saveError,
+        isPending,
+        isOnline,
+        isSaved,
+        retryLoad: () => void load(),
+        choose,
+    };
 }

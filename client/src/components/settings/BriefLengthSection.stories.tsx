@@ -12,7 +12,7 @@ function makeState(overrides: Partial<BriefLengthPreferenceState> = {}): BriefLe
         saveError: null,
         isPending: false,
         isOnline: true,
-        isRewriting: false,
+        isSaved: false,
         retryLoad: fn(),
         choose: fn(),
         ...overrides,
@@ -48,11 +48,11 @@ export const Short: Story = { args: { state: makeState({ briefLength: 'short' })
 
 export const Detailed: Story = { args: { state: makeState({ briefLength: 'detailed' }) } };
 
-/** The preset lives on the server, so the choice is locked without a connection. */
+/** The default lives on the server, so the choice is locked without a connection. */
 export const Offline: Story = { args: { state: makeState({ isOnline: false }) } };
 
 export const Saving: Story = { args: { state: makeState({ briefLength: 'short', isPending: true }) } };
 
-export const Rewriting: Story = { args: { state: makeState({ briefLength: 'short', isRewriting: true }) } };
+export const Saved: Story = { args: { state: makeState({ briefLength: 'short', isSaved: true }) } };
 
 export const SaveFailed: Story = { args: { state: makeState({ saveError: BRIEF_LENGTH_SAVE_ERROR }) } };

@@ -4,7 +4,7 @@ import { asLooseObject } from '../lib/wireBody';
 
 /**
  * HTTP wrapper for the session-authed brief preferences (`/account/brief-preferences`): Settings
- * reads and changes the account's brief length preset. First-party `credentials: 'include'`
+ * reads and changes the account's default brief display length. First-party `credentials: 'include'`
  * fetches — the caller pins the session with `withActiveAccountSession`, so the preset lands on
  * the account the page is showing.
  */
@@ -57,7 +57,7 @@ export async function fetchBriefLength(): Promise<BriefLength> {
     return parseBriefLength(await request('GET'));
 }
 
-/** Stores the preset; the server then rewrites the account's open-item briefs on its next sweep. */
+/** Stores the account's default brief display length; briefs are already written at every length, so nothing is regenerated. */
 export async function saveBriefLength(briefLength: BriefLength): Promise<BriefLength> {
     return parseBriefLength(await request('PUT', { briefLength }));
 }

@@ -5,7 +5,7 @@ import styles from './BriefLengthSection.module.css';
 import { BRIEF_LENGTH_OPTIONS, isBriefLengthLocked } from './briefLengthSectionLogic';
 import { type BriefLengthPreferenceState, useBriefLengthPreference } from './useBriefLengthPreference';
 
-/** Settings → Briefs → "Brief length": how long the account's generated briefs are. */
+/** Settings → Briefs → "Default brief length": the length briefs show at unless a page's own switch says otherwise. */
 export function BriefLengthSection() {
     return <BriefLengthSectionView state={useBriefLengthPreference()} />;
 }
@@ -16,11 +16,11 @@ export function BriefLengthSectionView({ state }: { state: BriefLengthPreference
     return (
         <div className={styles.root} data-testid="briefLengthSection">
             <Text variant="bodySm" weight="semibold" id={headingId}>
-                Brief length
+                Default brief length
             </Text>
             <Text variant="caption" tone="secondary">
-                Applies to this account on every device. Changing it rewrites the briefs of your open items, usually within half an hour. Pinned briefs stay as
-                they are.
+                Applies to this account on every device. Every brief is written at all three lengths, so changing this takes effect at once; the switch on a
+                page that shows briefs flips them for that page only. Briefs you wrote yourself read the same at every length.
             </Text>
             {/* A failed re-read (after a reconnect, say) must not take a working control away. */}
             {state.briefLength === null ? (
@@ -47,7 +47,7 @@ function LoadStatus({ state }: { state: BriefLengthPreferenceState }) {
     }
     return (
         <Text variant="bodySm" tone="secondary" data-testid="briefLengthStatus">
-            {state.isOnline ? 'Loading…' : 'Connect to the internet to see your brief length.'}
+            {state.isOnline ? 'Loading…' : 'Connect to the internet to see your default brief length.'}
         </Text>
     );
 }
@@ -71,14 +71,14 @@ function BriefLengthChoice({ state, briefLength, headingId }: BriefLengthChoiceP
             />
             {!state.isOnline && (
                 <Text variant="caption" tone="secondary" data-testid="briefLengthOfflineNote">
-                    Changing the brief length needs a connection.
+                    Changing the default brief length needs a connection.
                 </Text>
             )}
             {/* Always mounted: a live region inserted together with its text is not announced reliably. */}
             <div role="status">
-                {state.isRewriting && !state.saveError && (
-                    <Text variant="bodySm" tone="secondary" data-testid="briefLengthRewriteNotice">
-                        Saved. Your open items' briefs are being rewritten and will update on their own.
+                {state.isSaved && !state.saveError && (
+                    <Text variant="bodySm" tone="secondary" data-testid="briefLengthSavedNotice">
+                        Saved.
                     </Text>
                 )}
             </div>

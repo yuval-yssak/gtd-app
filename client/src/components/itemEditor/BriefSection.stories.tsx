@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { fn, userEvent, within } from 'storybook/test';
 import { type BriefState, briefSourceHash } from '../../lib/briefSource';
 import type { BriefOrigin } from '../../types/MyDB';
+import { BriefLengthSwitchView } from '../briefs/BriefLengthSwitch';
 import { BriefSection } from './BriefSection';
 import { type BriefLabelView, describeBriefLabels } from './briefSectionLogic';
 import type { BriefGeneration } from './useBriefGeneration';
@@ -67,6 +68,27 @@ function ControlledBriefSection({ initial, state, origin, variant, generation = 
 }
 
 const PINNED_TEXT = 'Renew the passport before the June trip — form is half filled.';
+
+/** A generated brief written at every length: the page's length switch sits beside the "Brief" label. */
+export const WithLengthSwitch: Story = {
+    render: () => {
+        const texts = { short: 'Renew the passport', standard: PINNED_TEXT, detailed: `${PINNED_TEXT} Photos are the only blocker left.` };
+        function Demo() {
+            const [length, setLength] = useState<keyof typeof texts>('short');
+            return (
+                <BriefSection
+                    value={texts[length]}
+                    state="fresh"
+                    onChange={fn()}
+                    onCommit={fn()}
+                    generation={makeGeneration()}
+                    lengthControl={<BriefLengthSwitchView value={length} onValueChange={setLength} />}
+                />
+            );
+        }
+        return <Demo />;
+    },
+};
 
 /** No brief yet — the read view's "written automatically" hint, the pencil, and the sparkle "Generate brief" button. */
 export const Empty: Story = {
