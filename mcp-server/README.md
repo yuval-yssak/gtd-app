@@ -221,6 +221,7 @@ Every tool carries a `title` and all four MCP safety annotations, which a client
 | `done_create_routine` / `done_update_routine` / `done_delete_routine` | routines CRUD | `routines.write` | `account?` |
 | `done_pause_routine` / `done_resume_routine` / `done_split_routine` | composite gestures | `routines.write` | `account?` |
 | `done_list_people` / `done_get_person` / `done_create_person` / `done_update_person` / `done_delete_person` | people CRUD | `people.{read,write}` | `account?` |
+| `done_merge_people` | fold a duplicate person into another: repoints items and routine templates, then deletes the duplicate (no title breadcrumbs) | `people.write` | `keepId`, `mergeId`, `account?` |
 | `done_list_work_contexts` / `done_get_work_context` / `done_create_work_context` / `done_update_work_context` / `done_delete_work_context` | work-contexts CRUD | `contexts.{read,write}` | `account?` |
 | `done_reassign` | `POST /v1/reassign` | caller: `reassign`, recipient: `reassign.accept` | `fromAccount?` (default `"default"`), `toAccount` (required) |
 | `done_batch` | `POST /v1/operations/batch` | union of needed scopes | `account?` |

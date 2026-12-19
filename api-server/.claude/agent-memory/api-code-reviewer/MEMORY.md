@@ -147,3 +147,4 @@
 - [Series master writes: patch, not update](project_gcal_series_master_write_ownership.md) — full replace wiped user reminders/Free-Busy (prod 2026-12-05); recurrence overwrite still drops EXDATE unlike cap
 - [Inactive routine is not proof of pause](project_inactive_routine_not_proof_of_pause.md) — same-integration inactive twins + non-push updatedTs bumps make routine series repairs cap/patch LIVE series
 - [Pause-trash instance-id release](project_pause_trash_instance_id_release.md) — seriesCapped frees ids on NEW pauses only; legacy-paused routines still resume with gaps; trash id is the only user-skip veto
+- [Suppressed-pushback bump = missed push](project_suppressed_pushback_bump_reads_as_missed_push.md) — server updatedTs bumps w/ suppressGCalPushback on linked items get re-pushed by the missed-push sweep next sync

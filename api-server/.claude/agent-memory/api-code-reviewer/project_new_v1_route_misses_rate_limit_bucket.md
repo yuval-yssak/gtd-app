@@ -9,7 +9,8 @@ Every new `/v1/*` route so far has shipped without its arm in `classifyRequest`
 (`auth/rateLimitMiddleware.ts`). `classifyRequest` returns `null` for unmatched
 method+path and the middleware then calls `next()` — i.e. **no limiter at all**,
 not a fallback bucket. Confirmed unrate-limited so far: `POST /v1/items/:id/trash`,
-`POST /v1/items/:id/move`, and (2026-11-21 ask-claude review) `PUT /v1/claude-asks/:id/result`.
+`POST /v1/items/:id/move`, and (2026-11-21 ask-claude review) `PUT /v1/claude-asks/:id/result`, and (2026-12-19 people-merge review)
+`POST /v1/people/:id/merge` — a fan-out write (one op per referencing item/routine).
 (`PUT /v1/items/:id/brief` was since added.) Still happening even after a comment
 was added in the classifier saying "every new write route must be added here".
 

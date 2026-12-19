@@ -45,6 +45,8 @@ const SHAPE_BY_TOOL: Record<string, ToolShape> = {
     done_create_person: { entity: 'person', shape: 'one' },
     done_get_person: { entity: 'person', shape: 'one' },
     done_update_person: { entity: 'person', shape: 'one' },
+    // Merge returns the kept person, plus a `mergedFrom` summary of what moved.
+    done_merge_people: { entity: 'person', shape: 'one' },
     done_list_people: { entity: 'person', shape: 'list' },
     done_create_work_context: { entity: 'workContext', shape: 'one' },
     done_get_work_context: { entity: 'workContext', shape: 'one' },

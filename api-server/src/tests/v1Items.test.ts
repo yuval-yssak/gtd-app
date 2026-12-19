@@ -310,6 +310,8 @@ interface SeedItemOptions {
     updatedTs?: string;
     createdTs?: string;
     workContextIds?: string[];
+    peopleIds?: string[];
+    waitingForPersonId?: string;
     energy?: ItemInterface['energy'];
     time?: number;
 }
@@ -323,6 +325,8 @@ async function seedItem({
     updatedTs,
     createdTs,
     workContextIds,
+    peopleIds,
+    waitingForPersonId,
     energy,
     time,
 }: SeedItemOptions): Promise<ItemInterface> {
@@ -337,6 +341,8 @@ async function seedItem({
         updatedTs: updatedTs ?? now,
         ...(notes !== undefined ? { notes } : {}),
         ...(workContextIds ? { workContextIds } : {}),
+        ...(peopleIds ? { peopleIds } : {}),
+        ...(waitingForPersonId ? { waitingForPersonId } : {}),
         ...(energy ? { energy } : {}),
         ...(time !== undefined ? { time } : {}),
     };
@@ -449,6 +455,40 @@ describe('GET /v1/items — paging that survives a truncated reader', () => {
 
         expect(titlesOf(body).sort()).toEqual(['anywhere', 'home']);
         expect(body.total).toBe(2);
+    });
+
+    it('personId keeps items that name ANY of the people in peopleIds or waitingForPersonId', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: 'with dana', peopleIds: ['dana', 'eli'] });
+        await seedItem({ userId, title: 'waiting on gil', status: 'waitingFor', waitingForPersonId: 'gil' });
+        await seedItem({ userId, title: 'archived with dana', status: 'done', peopleIds: ['dana'] });
+        await seedItem({ userId, title: 'with eli only', peopleIds: ['eli'] });
+        await seedItem({ userId, title: 'nobody' });
+
+        const res = await callApi({ method: 'GET', path: '/v1/items?personId=dana,gil', token: plaintext });
+        const body = (await res.json()) as { items: PublicItem[]; total: number };
+
+        expect(titlesOf(body).sort()).toEqual(['archived with dana', 'waiting on gil', 'with dana']);
+        expect(body.total).toBe(3);
+    });
+
+    it('personId reaches trashed items when the status filter asks for them', async () => {
+        const { plaintext, userId } = await newUserWithToken();
+        await seedItem({ userId, title: 'trashed with dana', status: 'trash', peopleIds: ['dana'] });
+        await seedItem({ userId, title: 'open with dana', status: 'nextAction', peopleIds: ['dana'] });
+
+        const res = await callApi({ method: 'GET', path: '/v1/items?personId=dana&status=trash', token: plaintext });
+
+        expect(titlesOf((await res.json()) as { items: PublicItem[] })).toEqual(['trashed with dana']);
+    });
+
+    it('personId naming no id is refused with invalid_person_id', async () => {
+        const { plaintext } = await newUserWithToken();
+
+        const res = await callApi({ method: 'GET', path: '/v1/items?personId=,', token: plaintext });
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { code: string }).code).toBe('invalid_person_id');
     });
 
     it('workContextId pages with a cursor like any other filter', async () => {

@@ -127,6 +127,14 @@ const listItems = defineTool({
             .min(1)
             .optional()
             .describe('Comma-separated work-context ids (from done_list_work_contexts). Keeps items in ANY of them, e.g. home or anywhere.'),
+        personId: z
+            .string()
+            .min(1)
+            .optional()
+            .describe(
+                'Comma-separated person ids (from done_list_people). Keeps items naming ANY of them in `peopleIds` or as ' +
+                    '`waitingForPersonId` — every item about a person, in one query (pair with a status filter to include trash).',
+            ),
         energy: z
             .array(z.enum(['low', 'medium', 'high']))
             .min(1)
@@ -154,6 +162,7 @@ const listItems = defineTool({
                 calendarEventId: args.calendarEventId,
                 view: args.view,
                 workContextId: args.workContextId,
+                personId: args.personId,
                 energy: args.energy?.join(','),
                 maxTime: args.maxTime,
                 // The /v1 default stays `updated` for existing integrations; the MCP defaults to the order the user sees.

@@ -15,6 +15,7 @@ import { pauseRoutine, resumeRoutine, type SplitParams, splitRoutine } from '../
 import { propagateRoutineEditToItems } from '../../lib/routineEditPropagation.js';
 import { withoutExceptionsPastSeriesEnd } from '../../lib/routineExceptionPrune.js';
 import { ensureFirstRoutineItem } from '../../lib/routineItemGeneration.js';
+import { applyRoutineTemplatePatch, isRoutineTemplatePatch, type RoutineTemplatePatch } from '../../lib/routineTemplatePatch.js';
 import { GCAL_OWNED_ROUTINE_KEYS, type RoutineInterface } from '../../types/entities.js';
 import { presentRoutine } from './projections/routine.js';
 
@@ -258,12 +259,16 @@ export const v1RoutinesRoutes = new Hono<{ Variables: BearerVariables }>()
         if (!writable.ok) {
             return c.json({ error: `field "${writable.offending}" cannot be set via the public API`, code: 'forbidden_field' }, 400);
         }
+        const templatePatch = parseTemplatePatch(raw);
+        if (templatePatch === 'invalid') {
+            return c.json({ error: 'template must be an object of the fields to change', code: 'invalid_template' }, 400);
+        }
         const existing = await routinesDAO.findByOwnerAndId(id, userId);
         if (!existing) {
             return c.json({ error: 'routine not found', code: 'not_found' }, 404);
         }
         const now = dayjs().toISOString();
-        const merged = { ...existing, ...raw, updatedTs: now } as RoutineInterface;
+        const merged = { ...existing, ...raw, template: applyRoutineTemplatePatch(existing.template, templatePatch), updatedTs: now } as RoutineInterface;
         const wantsTypeSwitch = merged.routineType !== existing.routineType;
         // A GCal-linked routine cannot switch type in place: the master series would stay live on
         // Google while the routine stops being a calendar routine, and the inbound sync (matching by
@@ -390,6 +395,20 @@ export const v1RoutinesRoutes = new Hono<{ Variables: BearerVariables }>()
         }
     });
 
+/** The body's `template` as a field-level patch: absent → no change (`{}`); anything but an object → `'invalid'`. */
+function parseTemplatePatch(raw: Record<string, unknown>): RoutineTemplatePatch | 'invalid' {
+    const { template } = raw;
+    if (template === undefined) {
+        return {};
+    }
+    return isRoutineTemplatePatch(template) ? template : 'invalid';
+}
+
+/** An absent tail template keeps the head's; otherwise it must be a field-level patch object, as on PATCH. */
+function isTailTemplateValid(tailEdits: object): boolean {
+    return !('template' in tailEdits) || isRoutineTemplatePatch(tailEdits.template);
+}
+
 interface SplitBody {
     splitDate?: unknown;
     tailEdits?: unknown;
@@ -411,6 +430,9 @@ function parseSplitBody(raw: SplitBody | null): { ok: true; value: SplitParams }
     if (raw.tailEdits !== undefined) {
         if (raw.tailEdits === null || typeof raw.tailEdits !== 'object' || Array.isArray(raw.tailEdits)) {
             return { ok: false, error: { code: 'invalid_tail_edits', message: 'tailEdits must be an object when provided' } };
+        }
+        if (!isTailTemplateValid(raw.tailEdits)) {
+            return { ok: false, error: { code: 'invalid_tail_edits', message: 'tailEdits.template must be an object of the fields to change' } };
         }
         // The structural fields ride through to `splitRoutine` and ultimately `applyAndPublishOperation`,
         // where `RoutineSnapshotSchema` validates the merged shape. We accept the raw bag here.

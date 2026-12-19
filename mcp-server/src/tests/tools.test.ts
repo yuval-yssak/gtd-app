@@ -144,6 +144,14 @@ describe('item tools', () => {
         expect(call.query).toMatchObject({ view: 'compact', workContextId: 'home-id,anywhere-id' });
     });
 
+    it('done_list_items forwards personId so "everything about Dana" is one query', async () => {
+        const { api, calls } = makeFakeApi({ items: [] });
+        await t.listItems.handler({ personId: 'dana-id,gil-id' }, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.query).toMatchObject({ personId: 'dana-id,gil-id' });
+    });
+
     it('done_list_items sends energy levels as one comma-separated filter and maxTime as minutes, to find quick tasks', async () => {
         const { api, calls } = makeFakeApi({ items: [] });
         await t.listItems.handler({ energy: ['low', 'medium'], maxTime: 5 }, api);
@@ -409,6 +417,25 @@ describe('routine tools', () => {
         });
     });
 
+    it('done_update_routine forwards a partial template with null clears, which the server merges into the stored one', async () => {
+        const { api, calls } = makeFakeApi();
+        await _routineToolsForTesting.updateRoutine.handler({ id: 'r1', template: { peopleIds: ['p2'], time: null } }, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.body).toEqual({ template: { peopleIds: ['p2'], time: null } });
+    });
+
+    it('done_update_routine and done_split_routine accept null for every template field; done_create_routine does not', () => {
+        const nulls = { workContextIds: null, peopleIds: null, energy: null, time: null, urgent: null, notes: null };
+        expect(_routineToolsForTesting.updateRoutine.inputSchema.template.safeParse(nulls).success).toBe(true);
+        expect(_routineToolsForTesting.splitRoutine.inputSchema.tailEdits.safeParse({ template: nulls }).success).toBe(true);
+        expect(_routineToolsForTesting.createRoutine.inputSchema.template.safeParse({ time: null }).success).toBe(false);
+    });
+
+    it('done_update_routine tells the model the template is merged, not replaced', () => {
+        expect(_routineToolsForTesting.updateRoutine.description).toMatch(/merged/);
+    });
+
     it('done_pause_routine and done_resume_routine POST to the right paths with empty body', async () => {
         const { api, calls } = makeFakeApi();
         await t.pauseRoutine.handler({ id: 'r1' }, api);
@@ -427,6 +454,20 @@ describe('people + workContexts tools', () => {
         const [call] = calls;
         if (!call) throw new Error('expected one call');
         expect(call.path).toBe('/v1/people');
+    });
+
+    it('done_merge_people POSTs /v1/people/:mergeId/merge with the kept id', async () => {
+        const { api, calls } = makeFakeApi();
+        await _peopleToolsForTesting.mergePeople.handler({ keepId: 'p-keep', mergeId: 'p/dup' }, api);
+        const [call] = calls;
+        if (!call) throw new Error('expected one call');
+        expect(call.method).toBe('POST');
+        expect(call.path).toBe('/v1/people/p%2Fdup/merge');
+        expect(call.body).toEqual({ intoId: 'p-keep' });
+    });
+
+    it('done_delete_person points the model at done_merge_people for duplicates', () => {
+        expect(_peopleToolsForTesting.deletePerson.description).toContain('done_merge_people');
     });
 
     it('done_delete_work_context DELETEs /v1/work-contexts/:id', async () => {

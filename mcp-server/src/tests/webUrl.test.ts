@@ -42,6 +42,11 @@ describe('decorateWithUrls', () => {
         expect(result).toEqual({ _id: 'r1', name: 'water plants', url: `${STAGING}/routine/r1` });
     });
 
+    it('stamps a person deep link on the done_merge_people response (the kept person plus what moved)', () => {
+        const merged = { _id: 'p-keep', name: 'Gilad', mergedFrom: { _id: 'p-dup', name: 'Gilad K', itemsUpdated: 2, routinesUpdated: 1 } };
+        expect(decorateWithUrls('done_merge_people', merged, STAGING)).toEqual({ ...merged, url: `${STAGING}/person/p-keep` });
+    });
+
     it('stamps a url onto every entity in a list envelope, preserving other keys', () => {
         const result = decorateWithUrls('done_list_items', { items: [{ _id: 'a' }, { _id: 'b' }], nextCursor: 'c' }, STAGING);
         expect(result).toEqual({

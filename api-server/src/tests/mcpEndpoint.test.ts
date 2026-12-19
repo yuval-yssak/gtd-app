@@ -346,8 +346,14 @@ describe('/mcp protocol', () => {
         await call('done_get_person', { id: personId });
         await call('done_list_people', {});
         await call('done_update_person', { id: personId, email: 'dana@example.com' });
+        const duplicateId = idOf(await call('done_create_person', { name: 'Dana K' }));
+        await call('done_merge_people', { keepId: personId, mergeId: duplicateId });
+        await call('done_list_items', { personId });
         await call('done_delete_person', { id: personId });
 
+        // The walk's POSTs (each MCP call plus its /v1 write) outgrow one 60-write bucket; it tests that
+        // every tool succeeds, not throttling, so refill halfway.
+        __resetDefaultStoreForTests();
         const contextId = idOf(await call('done_create_work_context', { name: 'Office' }));
         await call('done_get_work_context', { id: contextId });
         await call('done_list_work_contexts', {});
@@ -359,7 +365,7 @@ describe('/mcp protocol', () => {
         );
         await call('done_get_routine', { id: routineId });
         await call('done_list_routines', {});
-        await call('done_update_routine', { id: routineId, title: 'Water the garden' });
+        await call('done_update_routine', { id: routineId, title: 'Water the garden', template: { time: null } });
         await call('done_pause_routine', { id: routineId });
         await call('done_resume_routine', { id: routineId });
         await call('done_split_routine', { id: routineId, splitDate: '2099-01-01', tailEdits: { title: 'Water the lawn' } });

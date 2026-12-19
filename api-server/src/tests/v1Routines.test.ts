@@ -51,6 +51,31 @@ async function tokenWith(userId: string, scopes: ApiTokenScope[]): Promise<strin
     return plaintext;
 }
 
+function storedRoutine(userId: string, overrides: Partial<RoutineInterface>): RoutineInterface {
+    return {
+        _id: 'r-1',
+        user: userId,
+        title: 't',
+        routineType: 'nextAction',
+        rrule: 'FREQ=DAILY',
+        template: {},
+        active: true,
+        createdTs: '2026-01-01T00:00:00.000Z',
+        updatedTs: '2026-01-01T00:00:00.000Z',
+        ...overrides,
+    };
+}
+
+async function patchRoutine(token: string, id: string, body: Record<string, unknown>): Promise<Response> {
+    return app.fetch(
+        new Request(`http://localhost:4000/v1/routines/${id}`, {
+            method: 'PATCH',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        }),
+    );
+}
+
 interface PublicRoutine {
     _id: string;
     title: string;
@@ -223,6 +248,57 @@ describe('PATCH /v1/routines/:id', () => {
         const stored = await routinesDAO.findByOwnerAndId('r-1', userId);
         expect(stored?.title).toBe('new');
         expect(stored?.active).toBe(false);
+    });
+
+    it('merges a template patch into the stored template instead of replacing it', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(
+            storedRoutine(userId, {
+                template: { notes: 'Kick off the yearly test', energy: 'medium', time: 30, workContextIds: ['phone'], peopleIds: ['old'] },
+            }),
+        );
+
+        const res = await patchRoutine(token, 'r-1', { template: { peopleIds: ['new'] } });
+
+        expect(res.status).toBe(200);
+        const stored = await routinesDAO.findByOwnerAndId('r-1', userId);
+        expect(stored?.template).toEqual({ notes: 'Kick off the yearly test', energy: 'medium', time: 30, workContextIds: ['phone'], peopleIds: ['new'] });
+    });
+
+    it('clears a template field sent as null and keeps the others', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(storedRoutine(userId, { template: { notes: 'n', energy: 'low', time: 5 } }));
+
+        const res = await patchRoutine(token, 'r-1', { template: { time: null } });
+
+        expect(res.status).toBe(200);
+        const stored = await routinesDAO.findByOwnerAndId('r-1', userId);
+        expect(stored?.template).toEqual({ notes: 'n', energy: 'low' });
+    });
+
+    it('refuses a template field the schema does not know, as a 400 pointing at the template', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(storedRoutine(userId, { template: { notes: 'n' } }));
+
+        const res = await patchRoutine(token, 'r-1', { template: { bogus: 1 } });
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { path?: unknown[] }).path).toEqual(['snapshot', 'template']);
+    });
+
+    it('rejects a template that is not an object with invalid_template', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(storedRoutine(userId, { template: { notes: 'n' } }));
+
+        const res = await patchRoutine(token, 'r-1', { template: null });
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { code: string }).code).toBe('invalid_template');
+        expect((await routinesDAO.findByOwnerAndId('r-1', userId))?.template).toEqual({ notes: 'n' });
     });
 
     it('Zod validation: rejects PATCH that produces an invalid rrule', async () => {

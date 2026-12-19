@@ -6,6 +6,7 @@ import { authenticatedRateLimit } from '../../auth/rateLimitMiddleware.js';
 import { requireScope } from '../../auth/scopeMiddleware.js';
 import peopleDAO from '../../dataAccess/peopleDAO.js';
 import { applyAndPublishOperation, OperationValidationError } from '../../lib/applyOperation.js';
+import { mergePerson } from '../../lib/personMerge.js';
 import type { PersonInterface } from '../../types/entities.js';
 import { presentPerson } from './projections/person.js';
 
@@ -309,6 +310,22 @@ export const v1PeopleRoutes = new Hono<{ Variables: BearerVariables }>()
         return c.json(presentPerson(snapshot));
     })
 
+    // ── POST /v1/people/:id/merge ───────────────────────────────────────────
+    // Folds a duplicate person (:id) into `intoId`: references on items and routine templates move
+    // over, then the duplicate is deleted without the delete's title breadcrumbs (lib/personMerge.ts).
+    .post('/people/:id/merge', requireScope('people.write'), async (c) => {
+        const { userId, tokenId } = c.var.apiAuth;
+        const intoId = await readIntoId(c.req.raw);
+        if (!intoId) {
+            return c.json({ error: 'body must be { "intoId": "<id of the person to keep>" }', code: 'invalid_into_id' }, 400);
+        }
+        const result = await mergePerson({ userId, deviceId: `api:${tokenId}` }, { fromId: c.req.param('id'), intoId });
+        if (!result.ok) {
+            return c.json({ error: result.message, code: result.code }, result.status);
+        }
+        return c.json({ ...presentPerson(result.kept), mergedFrom: result.mergedFrom });
+    })
+
     // ── DELETE /v1/people/:id ───────────────────────────────────────────────
     // Idempotent: deleting a missing row returns 200 with `alreadyDeleted: true` (a delete-after-
     // delete is normally a benign retry, not an error). Referencing items have their `peopleIds`
@@ -329,3 +346,12 @@ export const v1PeopleRoutes = new Hono<{ Variables: BearerVariables }>()
         );
         return c.json({ ok: true });
     });
+
+/** The non-empty `intoId` string of a merge body, or null when the body has none. */
+async function readIntoId(request: Request): Promise<string | null> {
+    const body: unknown = await request.json().catch(() => null);
+    if (typeof body !== 'object' || body === null || !('intoId' in body)) {
+        return null;
+    }
+    return typeof body.intoId === 'string' && body.intoId.trim() !== '' ? body.intoId : null;
+}

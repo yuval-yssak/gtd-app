@@ -53,6 +53,7 @@ export function classifyRequest(method: string, path: string): 'write' | 'read' 
                 path === '/v1/items/bulk' ||
                 /^\/v1\/items\/[^/]+\/(complete|trash)$/.test(path) ||
                 path === '/v1/people' ||
+                /^\/v1\/people\/[^/]+\/merge$/.test(path) ||
                 path === '/v1/work-contexts' ||
                 path === '/v1/routines' ||
                 /^\/v1\/routines\/[^/]+\/(pause|resume|split)$/.test(path) ||

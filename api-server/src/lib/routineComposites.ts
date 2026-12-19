@@ -7,6 +7,7 @@ import { applyAndPublishOperation, applyAndPublishOperations, type RawOperation 
 import { withoutExceptionsFrom, withoutExceptionsPastSeriesEnd } from './routineExceptionPrune.js';
 import { ensureFirstRoutineItem } from './routineItemGeneration.js';
 import { addUntilToRrule } from './routineSplitUtils.js';
+import { applyRoutineTemplatePatch, type RoutineTemplatePatch } from './routineTemplatePatch.js';
 import { userLocalDate } from './userTimezone.js';
 
 /**
@@ -83,7 +84,8 @@ export interface SplitParams {
         rrule?: string;
         recurrenceAnchor?: 'floating' | 'fixed';
         routineType?: 'nextAction' | 'calendar';
-        template?: RoutineInterface['template'];
+        /** Merged into the head's template — a named field changes, `null` clears it. */
+        template?: RoutineTemplatePatch;
         calendarItemTemplate?: RoutineInterface['calendarItemTemplate'];
         startDate?: string;
         active?: boolean;
@@ -238,7 +240,7 @@ function buildTail(head: RoutineInterface, params: SplitParams, now: string): Ro
         title: edits.title ?? head.title,
         routineType: edits.routineType ?? head.routineType,
         rrule: edits.rrule ?? head.rrule,
-        template: edits.template ?? head.template,
+        template: applyRoutineTemplatePatch(head.template, edits.template ?? {}),
         active: edits.active ?? true,
         splitFromRoutineId: head._id,
         createdTs: dayjs.utc(params.splitDate).startOf('day').toISOString(),

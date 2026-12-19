@@ -62,6 +62,7 @@ describe('classifyRequest', () => {
     // Phase 2 step 3 CRUD paths land in the right buckets.
     it('routes the Phase 2 entity CRUD endpoints into the correct buckets', () => {
         expect(classifyRequest('POST', '/v1/people')).toBe('write');
+        expect(classifyRequest('POST', '/v1/people/p1/merge')).toBe('write');
         expect(classifyRequest('PATCH', '/v1/people/p-1')).toBe('write');
         expect(classifyRequest('DELETE', '/v1/people/p-1')).toBe('write');
         expect(classifyRequest('GET', '/v1/people')).toBe('read');

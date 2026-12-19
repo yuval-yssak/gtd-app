@@ -9,9 +9,11 @@ import { __resetDefaultStoreForTests } from '../auth/rateLimitMiddleware.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import peopleDAO from '../dataAccess/peopleDAO.js';
+import routinesDAO from '../dataAccess/routinesDAO.js';
+import { isMissedPush } from '../lib/calendarPushback.js';
 import { auth, closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import { v1PeopleRoutes } from '../routes/v1/people.js';
-import type { ApiTokenScope } from '../types/entities.js';
+import type { ApiTokenScope, ItemInterface, PersonInterface } from '../types/entities.js';
 import { oauthLogin, SESSION_COOKIE } from './helpers.js';
 
 const app = new Hono().on(['GET', 'POST'], '/auth/*', (c) => auth.handler(c.req.raw)).route('/v1', v1PeopleRoutes);
@@ -33,6 +35,7 @@ beforeEach(async () => {
         db.collection('apiTokens').deleteMany({}),
         db.collection('people').deleteMany({}),
         db.collection('items').deleteMany({}),
+        db.collection('routines').deleteMany({}),
         db.collection('operations').deleteMany({}),
     ]);
     __resetDefaultStoreForTests();
@@ -372,5 +375,197 @@ describe('archived flag on /v1/people', () => {
         const patched = await patchPerson(token, created._id, { notes: 'left the org' });
         expect(patched.status).toBe(200);
         expect((await patched.json()) as object).toMatchObject({ name: 'Parked', notes: 'left the org', archived: true });
+    });
+});
+
+describe('POST /v1/people/:id/merge', () => {
+    const ts = '2026-01-01T00:00:00.000Z';
+
+    function person(userId: string, fields: Partial<PersonInterface> & Pick<PersonInterface, '_id' | 'name'>): PersonInterface {
+        return { user: userId, createdTs: ts, updatedTs: ts, ...fields };
+    }
+
+    function item(userId: string, fields: Partial<ItemInterface> & Pick<ItemInterface, '_id' | 'title' | 'status'>): ItemInterface {
+        return { user: userId, createdTs: ts, updatedTs: ts, ...fields };
+    }
+
+    async function merge(token: string, mergeId: string, body: unknown): Promise<Response> {
+        return app.fetch(
+            new Request(`http://localhost:4000/v1/people/${mergeId}/merge`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            }),
+        );
+    }
+
+    async function seedTwoGilads(userId: string): Promise<void> {
+        await peopleDAO.insertOne(person(userId, { _id: 'p-keep', name: 'Gilad', email: 'gilad@example.com' }));
+        await peopleDAO.insertOne(person(userId, { _id: 'p-dup', name: 'Gilad K', phone: '+972-50-000-0000' }));
+    }
+
+    it('repoints every item that names the merged person, in any status, without touching titles', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await seedTwoGilads(userId);
+        await itemsDAO.insertOne(item(userId, { _id: 'i-na', title: 'Plan pen test', status: 'nextAction', peopleIds: ['p-dup', 'p-other'] }));
+        await itemsDAO.insertOne(item(userId, { _id: 'i-both', title: 'Sync', status: 'done', peopleIds: ['p-keep', 'p-dup'] }));
+        await itemsDAO.insertOne(item(userId, { _id: 'i-wf', title: 'Quote', status: 'waitingFor', waitingForPersonId: 'p-dup', expectedBy: '2026-02-01' }));
+        await itemsDAO.insertOne(item(userId, { _id: 'i-trash', title: 'Old', status: 'trash', peopleIds: ['p-dup'] }));
+        await itemsDAO.insertOne(item(userId, { _id: 'i-untouched', title: 'Other', status: 'nextAction', peopleIds: ['p-other'] }));
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        expect(res.status).toBe(200);
+        const byId = async (id: string) => itemsDAO.findByOwnerAndId(id, userId);
+        expect(await byId('i-na')).toMatchObject({ title: 'Plan pen test', peopleIds: ['p-keep', 'p-other'] });
+        expect(await byId('i-both')).toMatchObject({ title: 'Sync', peopleIds: ['p-keep'] });
+        expect(await byId('i-wf')).toMatchObject({ title: 'Quote', waitingForPersonId: 'p-keep' });
+        expect(await byId('i-trash')).toMatchObject({ title: 'Old', peopleIds: ['p-keep'] });
+        expect(await byId('i-untouched')).toMatchObject({ updatedTs: ts });
+        expect(await operationsDAO.findArray({ entityType: 'item', entityId: 'i-untouched' })).toHaveLength(0);
+        expect(await operationsDAO.findArray({ entityType: 'item', entityId: 'i-wf', opType: 'update' })).toHaveLength(1);
+    });
+
+    it('repoints routine templates that name the merged person and keeps the rest of the template', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await seedTwoGilads(userId);
+        await routinesDAO.insertOne({
+            _id: 'r-pentest',
+            user: userId,
+            title: 'Kick off yearly penetration test',
+            routineType: 'nextAction',
+            rrule: 'FREQ=YEARLY',
+            template: { notes: 'Email Comsec', energy: 'medium', time: 30, peopleIds: ['p-dup'] },
+            active: true,
+            createdTs: ts,
+            updatedTs: ts,
+        });
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        expect(res.status).toBe(200);
+        const routine = await routinesDAO.findByOwnerAndId('r-pentest', userId);
+        expect(routine?.template).toEqual({ notes: 'Email Comsec', energy: 'medium', time: 30, peopleIds: ['p-keep'] });
+        expect(await operationsDAO.findArray({ entityType: 'routine', entityId: 'r-pentest', opType: 'update' })).toHaveLength(1);
+    });
+
+    it('deletes the merged person, fills the kept one’s missing details, and reports what moved', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await seedTwoGilads(userId);
+        await itemsDAO.insertOne(item(userId, { _id: 'i-na', title: 'Plan', status: 'nextAction', peopleIds: ['p-dup'] }));
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        expect(await res.json()).toMatchObject({
+            _id: 'p-keep',
+            name: 'Gilad',
+            email: 'gilad@example.com',
+            phone: '+972-50-000-0000',
+            mergedFrom: { _id: 'p-dup', name: 'Gilad K', itemsUpdated: 1, routinesUpdated: 0 },
+        });
+        expect(await peopleDAO.findByOwnerAndId('p-dup', userId)).toBeNull();
+        expect(await peopleDAO.findByOwnerAndId('p-keep', userId)).toMatchObject({ phone: '+972-50-000-0000' });
+        expect(await operationsDAO.findArray({ entityType: 'person', entityId: 'p-dup', opType: 'delete' })).toHaveLength(1);
+    });
+
+    it('finishes a merge that stopped before deleting the duplicate, without repeating the notes', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        // The state a first run leaves when it dies after absorbing the details: notes already folded in.
+        await peopleDAO.insertOne(person(userId, { _id: 'p-keep', name: 'Gilad', notes: 'CISO\n\nFrom Gilad K: Prefers WhatsApp' }));
+        await peopleDAO.insertOne(person(userId, { _id: 'p-dup', name: 'Gilad K', notes: 'Prefers WhatsApp' }));
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        expect(res.status).toBe(200);
+        expect(await peopleDAO.findByOwnerAndId('p-keep', userId)).toMatchObject({ notes: 'CISO\n\nFrom Gilad K: Prefers WhatsApp' });
+        expect(await peopleDAO.findByOwnerAndId('p-dup', userId)).toBeNull();
+    });
+
+    it('leaves an in-sync Google-linked item in sync, so the missed-push sweep does not re-send it', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await seedTwoGilads(userId);
+        await itemsDAO.insertOne(
+            item(userId, {
+                _id: 'i-cal',
+                title: 'Pen test kickoff',
+                status: 'done',
+                peopleIds: ['p-dup'],
+                calendarEventId: 'ev1',
+                calendarIntegrationId: 'int1',
+                lastPushedToGCalTs: ts,
+            }),
+        );
+        await itemsDAO.insertOne(
+            item(userId, {
+                _id: 'i-pending',
+                title: 'Unpushed edit',
+                status: 'calendar',
+                peopleIds: ['p-dup'],
+                calendarEventId: 'ev2',
+                calendarIntegrationId: 'int1',
+                updatedTs: '2026-01-02T00:00:00.000Z',
+                lastPushedToGCalTs: ts,
+            }),
+        );
+
+        await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        const inSync = await itemsDAO.findByOwnerAndId('i-cal', userId);
+        const pending = await itemsDAO.findByOwnerAndId('i-pending', userId);
+        if (!inSync || !pending) throw new Error('expected both linked items');
+        expect(isMissedPush(inSync)).toBe(false);
+        // An edit Google never received stays pending — the merge must not mark it pushed.
+        expect(isMissedPush(pending)).toBe(true);
+    });
+
+    it('refuses to merge a person into itself', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await seedTwoGilads(userId);
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-dup' });
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { code: string }).code).toBe('same_person');
+    });
+
+    it('refuses a body without intoId', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+
+        const res = await merge(token, 'p-dup', {});
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { code: string }).code).toBe('invalid_into_id');
+    });
+
+    it("returns 404 when either person is missing or another user's, and changes nothing", async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.write']);
+        await peopleDAO.insertOne(person(userId, { _id: 'p-dup', name: 'Gilad K' }));
+        await peopleDAO.insertOne(person('bob-user-id', { _id: 'p-bob', name: 'Bob' }));
+        await itemsDAO.insertOne(item(userId, { _id: 'i-na', title: 'Plan', status: 'nextAction', peopleIds: ['p-dup'] }));
+
+        const intoForeign = await merge(token, 'p-dup', { intoId: 'p-bob' });
+        const fromMissing = await merge(token, 'p-nobody', { intoId: 'p-dup' });
+
+        expect(intoForeign.status).toBe(404);
+        expect(fromMissing.status).toBe(404);
+        expect(await peopleDAO.findByOwnerAndId('p-dup', userId)).not.toBeNull();
+        expect(await itemsDAO.findByOwnerAndId('i-na', userId)).toMatchObject({ peopleIds: ['p-dup'] });
+    });
+
+    it('returns 403 for a people.read-only token', async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['people.read']);
+
+        const res = await merge(token, 'p-dup', { intoId: 'p-keep' });
+
+        expect(res.status).toBe(403);
     });
 });

@@ -346,6 +346,8 @@ interface ListQuery {
     briefState?: BriefState;
     /** Any-of match on `workContextIds` — "home or anywhere" in one read. */
     workContextIds?: string[];
+    /** Any-of match on the people an item names, in `peopleIds` or as `waitingForPersonId` — "everything about Dana" in one read. */
+    personIds?: string[];
     /** Any-of match on `energy`; items with no energy never match. */
     energies?: EnergyLevel[];
     /** `time` (minutes) at most this; items with no estimate never match. */
@@ -367,6 +369,7 @@ type ListQueryError = {
         | 'invalid_cursor'
         | 'invalid_brief_state'
         | 'invalid_calendar_event_id'
+        | 'invalid_person_id'
         | 'invalid_sort'
         | 'invalid_view'
         | 'invalid_work_context_id'
@@ -386,6 +389,7 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
 type ListParamResult<T> = { ok: true; value: T } | { ok: false; error: ListQueryError };
+type ListParamRefusal = Extract<ListParamResult<never>, { ok: false }>;
 
 /** `status=a,b` → validated status list; `undefined` when absent. */
 function parseStatusesParam(raw: string | null): ListParamResult<ItemInterface['status'][] | undefined> {
@@ -439,8 +443,8 @@ function parseViewParam(raw: string | null): ListParamResult<ListView> {
     return view ? { ok: true, value: view } : { ok: false, error: { code: 'invalid_view', message: 'view must be one of: full, compact' } };
 }
 
-/** `workContextId=a,b` → the ids (any-of); absent → no filter. Present but naming no id is refused, never read as "all". */
-function parseWorkContextIdsParam(raw: string | null): ListParamResult<string[] | undefined> {
+/** `param=a,b` → the ids (any-of); absent → no filter. Present but naming no id is refused with `refusal`, never read as "all". */
+function parseIdListParam(raw: string | null, refusal: ListParamRefusal): ListParamResult<string[] | undefined> {
     if (raw === null) {
         return { ok: true, value: undefined };
     }
@@ -448,11 +452,18 @@ function parseWorkContextIdsParam(raw: string | null): ListParamResult<string[] 
         .split(',')
         .map((id) => id.trim())
         .filter((id) => id !== '');
-    if (!hasAtLeastOne(ids)) {
-        return { ok: false, error: { code: 'invalid_work_context_id', message: 'workContextId must name at least one work context id' } };
-    }
-    return { ok: true, value: ids };
+    return hasAtLeastOne(ids) ? { ok: true, value: ids } : refusal;
 }
+
+const NO_WORK_CONTEXT_ID = {
+    ok: false,
+    error: { code: 'invalid_work_context_id', message: 'workContextId must name at least one work context id' },
+} as const satisfies ListParamRefusal;
+
+const NO_PERSON_ID = {
+    ok: false,
+    error: { code: 'invalid_person_id', message: 'personId must name at least one person id' },
+} as const satisfies ListParamRefusal;
 
 /** `energy=low,medium` → the levels (any-of); absent → no filter. Naming no level, or an unknown one, is refused. */
 function parseEnergiesParam(raw: string | null): ListParamResult<EnergyLevel[] | undefined> {
@@ -540,9 +551,13 @@ function parseListQuery(url: URL): ListParamResult<ListQuery> {
     if (!view.ok) {
         return view;
     }
-    const workContextIds = parseWorkContextIdsParam(url.searchParams.get('workContextId'));
+    const workContextIds = parseIdListParam(url.searchParams.get('workContextId'), NO_WORK_CONTEXT_ID);
     if (!workContextIds.ok) {
         return workContextIds;
+    }
+    const personIds = parseIdListParam(url.searchParams.get('personId'), NO_PERSON_ID);
+    if (!personIds.ok) {
+        return personIds;
     }
     const effort = parseEffortParams(url);
     if (!effort.ok) {
@@ -563,6 +578,7 @@ function parseListQuery(url: URL): ListParamResult<ListQuery> {
             ...(briefState.value ? { briefState: briefState.value } : {}),
             ...(calendarEventId.value ? { calendarEventId: calendarEventId.value } : {}),
             ...(workContextIds.value ? { workContextIds: workContextIds.value } : {}),
+            ...(personIds.value ? { personIds: personIds.value } : {}),
             ...effort.value,
         },
     };
@@ -611,6 +627,11 @@ function parseCursor(raw: string | null): ListCursor | null | 'invalid' {
  */
 function calendarEventClause(eventId: string): Filter<ItemInterface> {
     return { $or: [{ calendarEventId: eventId }, { calendarInstanceEventId: eventId }] };
+}
+
+/** An item names a person either as an association (`peopleIds`) or as the one it waits on (`waitingForPersonId`). */
+function personClause(personIds: string[]): Filter<ItemInterface> {
+    return { $or: [{ peopleIds: { $in: personIds } }, { waitingForPersonId: { $in: personIds } }] };
 }
 
 /** Case-insensitive literal substring match on title and notes. Acceptable for the GTD scale — a full-text index would be the next step. */
@@ -736,6 +757,7 @@ function buildListFilter(userId: string, query: ListQuery): Filter<ItemInterface
     const clauses = [
         ...(query.calendarEventId ? [calendarEventClause(query.calendarEventId)] : []),
         ...(query.workContextIds ? [{ workContextIds: { $in: query.workContextIds } }] : []),
+        ...(query.personIds ? [personClause(query.personIds)] : []),
         ...(query.energies ? [{ energy: { $in: query.energies } }] : []),
         ...(query.maxTime !== undefined ? [{ time: { $lte: query.maxTime } }] : []),
         ...(query.q ? [searchClause(query.q)] : []),

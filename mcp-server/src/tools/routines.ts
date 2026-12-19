@@ -1,7 +1,19 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ApiClient } from '../apiClient.js';
-import { ADDS, accountSchema, CHANGES, CHANGES_IDEMPOTENTLY, defineTool, idSchema, notesSchema, READS, registerOne, requestOptsFromArgs } from './types.js';
+import {
+    ADDS,
+    accountSchema,
+    CHANGES,
+    CHANGES_IDEMPOTENTLY,
+    defineTool,
+    idSchema,
+    NOTES_DESCRIPTION,
+    notesSchema,
+    READS,
+    registerOne,
+    requestOptsFromArgs,
+} from './types.js';
 
 /**
  * Routine CRUD + composite gestures (pause/resume/split). Routines are recurring task templates
@@ -22,6 +34,21 @@ const routineTemplateSchema = z
         notes: notesSchema,
     })
     .strict();
+
+// done_update_routine / done_split_routine send a partial template that the server merges into the
+// stored one (lib/routineTemplatePatch.ts); `null` clears a field.
+const routineTemplatePatchSchema = z
+    .object({
+        workContextIds: z.array(z.string()).nullable().optional(),
+        peopleIds: z.array(z.string()).nullable().optional(),
+        energy: z.enum(['low', 'medium', 'high']).nullable().optional(),
+        time: z.number().nonnegative().nullable().optional(),
+        focus: z.boolean().nullable().optional().describe('Deprecated — accepted and ignored.'),
+        urgent: z.boolean().nullable().optional(),
+        notes: z.string().nullable().optional().describe(NOTES_DESCRIPTION),
+    })
+    .strict()
+    .describe('Only the template fields to change — the rest of the stored template is kept. `null` clears a field.');
 
 // Two shapes, like the server's RoutineSnapshotSchema: a timed series, or an all-day one. An all-day
 // series must not be faked as 00:00 + 1440 minutes — Google then shows a timed block, not an all-day event.
@@ -116,14 +143,16 @@ const updateRoutine = defineTool({
     safety: CHANGES_IDEMPOTENTLY,
     description:
         'Update fields on an existing routine; at least one writable field must be present. A change applies to the whole ' +
-        'series — to change only the occurrences from a date onward, use done_split_routine.',
+        'series — to change only the occurrences from a date onward, use done_split_routine. `template` is merged into the ' +
+        'stored template: send only the fields to change (e.g. `{ peopleIds: [...] }` keeps its notes, energy, time and ' +
+        'contexts); `null` clears a field.',
     inputSchema: {
         id: idSchema,
         title: z.string().min(1).optional(),
         routineType: z.enum(['nextAction', 'calendar']).optional(),
         rrule: z.string().regex(/FREQ=/).optional().describe('RFC 5545 RRULE string. Must contain FREQ=.'),
         recurrenceAnchor: recurrenceAnchorSchema,
-        template: routineTemplateSchema.optional(),
+        template: routineTemplatePatchSchema.optional(),
         active: z.boolean().optional(),
         startDate: z
             .string()
@@ -179,7 +208,7 @@ const splitRoutine = defineTool({
         'Composite gesture: cap the head routine with UNTIL=splitDate, delete its future calendar items, and ' +
         'create a new tail routine carrying optional edits. Useful for "this and following occurrences" changes. ' +
         'tailEdits accepts: title, rrule, recurrenceAnchor, routineType (switch nextAction↔calendar going forward), ' +
-        'template, calendarItemTemplate, startDate, active.',
+        "template (merged into the head's template, like done_update_routine), calendarItemTemplate, startDate, active.",
     inputSchema: {
         id: idSchema,
         splitDate: z
@@ -194,7 +223,7 @@ const splitRoutine = defineTool({
                 rrule: z.string().optional(),
                 recurrenceAnchor: recurrenceAnchorSchema,
                 routineType: z.enum(['nextAction', 'calendar']).optional(),
-                template: routineTemplateSchema.optional(),
+                template: routineTemplatePatchSchema.optional(),
                 calendarItemTemplate: calendarItemTemplateSchema.optional(),
                 startDate: z
                     .string()

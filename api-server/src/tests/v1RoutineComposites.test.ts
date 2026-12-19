@@ -69,6 +69,16 @@ function makeRoutine(userId: string, overrides: Partial<RoutineInterface> = {}):
     };
 }
 
+async function postSplit(token: string, routineId: string, body: Record<string, unknown>): Promise<Response> {
+    return app.fetch(
+        new Request(`http://localhost:4000/v1/routines/${routineId}/split`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        }),
+    );
+}
+
 function makeItem(userId: string, routineId: string, overrides: Partial<ItemInterface> = {}): ItemInterface {
     return {
         _id: overrides._id ?? `i-${Math.random()}`,
@@ -303,6 +313,39 @@ describe('POST /v1/routines/:id/split', () => {
         expect(bobs?.active).toBe(true);
         const ops = await operationsDAO.findArray({ entityId: 'r-bob' });
         expect(ops).toHaveLength(0);
+    });
+});
+
+describe('POST /v1/routines/:id/split — tail template', () => {
+    it("merges tailEdits.template into the head's template instead of replacing it", async () => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(
+            makeRoutine(userId, { _id: 'r-head', template: { notes: 'Water the ficus', energy: 'low', time: 10, workContextIds: ['home'] } }),
+        );
+
+        const res = await postSplit(token, 'r-head', { splitDate: '2099-03-15', tailEdits: { template: { time: 20, energy: null } } });
+
+        expect(res.status).toBe(201);
+        const { tail } = (await res.json()) as { tail: { _id: string } };
+        const stored = await routinesDAO.findByOwnerAndId(tail._id, userId);
+        expect(stored?.template).toEqual({ notes: 'Water the ficus', time: 20, workContextIds: ['home'] });
+    });
+});
+
+describe('POST /v1/routines/:id/split — invalid tail template', () => {
+    it.each([
+        ['a string', 'notes'],
+        ['null, which PATCH refuses too', null],
+    ])('rejects a tailEdits.template that is %s with invalid_tail_edits', async (_label, template) => {
+        const userId = await login();
+        const token = await tokenWith(userId, ['routines.write']);
+        await routinesDAO.insertOne(makeRoutine(userId, { _id: 'r-head' }));
+
+        const res = await postSplit(token, 'r-head', { splitDate: '2099-03-15', tailEdits: { template } });
+
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { code: string }).code).toBe('invalid_tail_edits');
     });
 });
 
