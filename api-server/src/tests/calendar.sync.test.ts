@@ -10,7 +10,7 @@ import operationsDAO from '../dataAccess/operationsDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import * as sseConnections from '../lib/sseConnections.js';
 import * as webPush from '../lib/webPush.js';
-import { db } from '../loaders/mainLoader.js';
+import { auth, db } from '../loaders/mainLoader.js';
 import type { GCalAttendee, ItemInterface } from '../types/entities.js';
 import {
     app,
@@ -65,6 +65,147 @@ describe('POST /calendar/integrations/:id/sync', () => {
         const res = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
         expect(res.status).toBe(200);
         expect(await res.json()).toMatchObject({ ok: true, syncedRoutines: 0 });
+    });
+
+    describe('shared runs', () => {
+        /** A sync request for an integration of its own, so no other test's recent run is in play. */
+        async function setUpIntegration(integrationId: string) {
+            const sessionCookie = await loginAsAlice();
+            const userId = await getUserId(sessionCookie);
+            await insertIntegrationWithConfig(userId, { _id: integrationId });
+            vi.spyOn(GoogleCalendarProvider.prototype, 'getExceptions').mockResolvedValue([]);
+            const sync = (query = '') =>
+                authenticatedRequest(app, { method: 'POST', path: `/calendar/integrations/${integrationId}/sync${query}`, sessionCookie });
+            return { sync, userId };
+        }
+
+        it('serves a burst of requests with two runs, not one each', async () => {
+            const { sync } = await setUpIntegration('int-burst');
+            const listSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockImplementation(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+                return { events: [], nextSyncToken: '' };
+            });
+
+            const responses = await Promise.all(Array.from({ length: 6 }, () => sync()));
+
+            expect(responses.map((res) => res.status)).toEqual([200, 200, 200, 200, 200, 200]);
+            expect(listSpy.mock.calls.length).toBeLessThanOrEqual(2);
+        });
+
+        it('skips a background request right after a run, but never a requested one', async () => {
+            const { sync } = await setUpIntegration('int-recent');
+            // The second run is incremental: the first one stored a sync token.
+            vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsIncremental').mockResolvedValue({ events: [], nextSyncToken: 'tok-2' });
+            await sync();
+
+            expect(await (await sync('?trigger=background')).json()).toEqual({ ok: true, skipped: 'recently_synced' });
+            expect(await (await sync()).json()).toMatchObject({ ok: true, syncedCalendars: 1 });
+        });
+
+        /** Holds the first run open and records the refresh token each run talks to Google with. */
+        function holdFirstRun() {
+            const refreshTokens: unknown[] = [];
+            const gate: { release?: () => void } = {};
+            const firstRunMayEnd = new Promise<void>((resolve) => {
+                gate.release = resolve;
+            });
+            vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockImplementation(async function (this: GoogleCalendarProvider) {
+                const { auth: oauth } = this as unknown as { auth: { credentials: { refresh_token: string } } };
+                refreshTokens.push(oauth.credentials.refresh_token);
+                if (refreshTokens.length === 1) {
+                    await firstRunMayEnd;
+                }
+                return { events: [], nextSyncToken: '' };
+            });
+            return { refreshTokens, release: () => gate.release?.() };
+        }
+
+        /** Long enough for a request to pass its lookups and wait behind the running sync. */
+        const requestQueued = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+        it('runs a queued sync with the tokens of a reconnect made while it waited', async () => {
+            const { sync, userId } = await setUpIntegration('int-reconnected');
+            const { refreshTokens, release } = holdFirstRun();
+            const running = sync();
+            await vi.waitFor(() => expect(refreshTokens).toEqual(['rt']));
+            const queuedBeforeReconnect = sync();
+            await requestQueued();
+            await calendarIntegrationsDAO.upsertEncrypted(makeIntegration(userId, { _id: 'int-reconnected', refreshToken: 'rt-new' }));
+            const afterReconnect = sync();
+            await requestQueued();
+
+            release();
+            await Promise.all([running, queuedBeforeReconnect, afterReconnect]);
+
+            expect(refreshTokens).toEqual(['rt', 'rt-new']);
+        });
+
+        it('answers a queued request that the integration is gone when it was removed meanwhile', async () => {
+            const { sync } = await setUpIntegration('int-removed');
+            const { refreshTokens, release } = holdFirstRun();
+            const running = sync();
+            await vi.waitFor(() => expect(refreshTokens).toHaveLength(1));
+            const queued = sync();
+            await requestQueued();
+            await calendarIntegrationsDAO.deleteByOwner('int-removed', await getUserId(await loginAsAlice()));
+
+            release();
+            await running;
+
+            expect((await queued).status).toBe(404);
+        });
+
+        it("never lets another user in on a run of someone else's integration", async () => {
+            const aliceCookie = await loginAsAlice();
+            await insertIntegrationWithConfig('bob-id', { _id: 'int-not-alices' });
+            const requestAsAlice = (query: string) =>
+                authenticatedRequest(app, { method: 'POST', path: `/calendar/integrations/int-not-alices/sync${query}`, sessionCookie: aliceCookie });
+            vi.spyOn(GoogleCalendarProvider.prototype, 'getExceptions').mockResolvedValue([]);
+            const { refreshTokens, release } = holdFirstRun();
+            const deviceSessions = vi.spyOn(auth.api, 'listDeviceSessions').mockResolvedValue([{ user: { id: 'bob-id' } }] as never);
+            const running = requestAsAlice('?expectUserId=bob-id');
+            await vi.waitFor(() => expect(refreshTokens).toHaveLength(1));
+            deviceSessions.mockResolvedValue([] as never);
+
+            const duringRun = await requestAsAlice('');
+            release();
+            await running;
+            const afterRun = await requestAsAlice('?trigger=background');
+
+            expect([duringRun.status, afterRun.status]).toEqual([404, 404]);
+        });
+    });
+
+    it("lists and syncs another signed-in account's calendar when the request names it", async () => {
+        const aliceCookie = await loginAsAlice();
+        await insertIntegrationWithConfig('bob-id', { _id: 'int-bob' });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getExceptions').mockResolvedValue([]);
+        vi.spyOn(auth.api, 'listDeviceSessions').mockResolvedValue([{ user: { id: 'bob-id' } }] as never);
+
+        const list = await authenticatedRequest(app, { method: 'GET', path: '/calendar/integrations?expectUserId=bob-id', sessionCookie: aliceCookie });
+        const sync = await authenticatedRequest(app, {
+            method: 'POST',
+            path: '/calendar/integrations/int-bob/sync?expectUserId=bob-id',
+            sessionCookie: aliceCookie,
+        });
+
+        expect(((await list.json()) as { _id: string }[]).map(({ _id }) => _id)).toEqual(['int-bob']);
+        expect(sync.status).toBe(200);
+    });
+
+    it('refuses to list or sync for an account that is not signed in on this device', async () => {
+        const aliceCookie = await loginAsAlice();
+        await insertIntegrationWithConfig('bob-id', { _id: 'int-bob' });
+        vi.spyOn(auth.api, 'listDeviceSessions').mockResolvedValue([] as never);
+
+        const list = await authenticatedRequest(app, { method: 'GET', path: '/calendar/integrations?expectUserId=bob-id', sessionCookie: aliceCookie });
+        const sync = await authenticatedRequest(app, {
+            method: 'POST',
+            path: '/calendar/integrations/int-bob/sync?expectUserId=bob-id',
+            sessionCookie: aliceCookie,
+        });
+
+        expect([list.status, sync.status]).toEqual([412, 412]);
     });
 
     // A pause whose cap Google rate-limited: "Sync now" must finish the job without a manual Retry.

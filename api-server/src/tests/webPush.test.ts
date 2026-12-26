@@ -77,10 +77,8 @@ describe('Reactive push subscription cleanup', () => {
         mockSendNotification.mockRejectedValueOnce(Object.assign(new Error('Gone'), { statusCode: 410 }));
 
         await notifyViaWebPush(TEST_USER, null, [makeOp()], dayjs().toISOString());
-        // Give fire-and-forget cleanup a moment
-        await new Promise<void>((r) => setTimeout(r, 5));
-
-        expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-gone' })).toBe(0);
+        // The cleanup is fire-and-forget.
+        await vi.waitFor(async () => expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-gone' })).toBe(0));
     });
 
     it('deletes subscription when sendNotification returns 404 Not Found', async () => {
@@ -88,9 +86,8 @@ describe('Reactive push subscription cleanup', () => {
         mockSendNotification.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { statusCode: 404 }));
 
         await notifyViaWebPush(TEST_USER, null, [makeOp()], dayjs().toISOString());
-        await new Promise<void>((r) => setTimeout(r, 5));
-
-        expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-404' })).toBe(0);
+        // The cleanup is fire-and-forget.
+        await vi.waitFor(async () => expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-404' })).toBe(0));
     });
 
     it('does NOT delete subscription for other errors (e.g. 500)', async () => {
@@ -112,9 +109,8 @@ describe('Reactive push subscription cleanup', () => {
         mockSendNotification.mockRejectedValueOnce(Object.assign(new Error('Gone'), { statusCode: 410 }));
 
         await notifyViaWebPush(TEST_USER, null, [makeOp()], dayjs().toISOString());
-        await new Promise<void>((r) => setTimeout(r, 5));
-
-        expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-shared' })).toBe(0);
+        // The cleanup is fire-and-forget.
+        await vi.waitFor(async () => expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-shared' })).toBe(0));
         expect(await db.collection<DeviceUserInterface>('deviceUsers').countDocuments({ deviceId: 'dev-shared' })).toBe(0);
     });
 
@@ -126,9 +122,8 @@ describe('Reactive push subscription cleanup', () => {
         mockSendNotification.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { statusCode: 404 }));
 
         await notifyViaWebPush(TEST_USER, null, [makeOp()], dayjs().toISOString());
-        await new Promise<void>((r) => setTimeout(r, 5));
-
-        expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-404-multi' })).toBe(0);
+        // The cleanup is fire-and-forget.
+        await vi.waitFor(async () => expect(await db.collection<PushSubscriptionRecord>('pushSubscriptions').countDocuments({ _id: 'dev-404-multi' })).toBe(0));
         expect(await db.collection<DeviceUserInterface>('deviceUsers').countDocuments({ deviceId: 'dev-404-multi' })).toBe(0);
     });
 
@@ -246,5 +241,25 @@ describe('Push fan-out via deviceUsers join', () => {
             throw new Error('expected one sendNotification call');
         }
         expect(call[0].endpoint).toBe('https://push.example.com/dev-target');
+    });
+
+    // Push services refuse a payload over 4 KB (413) for every device, so a big batch announced nothing.
+    it('announces a large batch as a few previews and a total, inside the 4 KB push limit', async () => {
+        await seedSubscribedDevice('dev-big-batch');
+        mockSendNotification.mockResolvedValue(undefined as unknown as never);
+        const longTitle = 'שלום '.repeat(400);
+        const batch = Array.from({ length: 81 }, () =>
+            makeOp({ snapshot: { _id: 'x', user: TEST_USER, status: 'inbox', title: longTitle, createdTs: '', updatedTs: '' } }),
+        );
+
+        await notifyViaWebPush(TEST_USER, null, batch, dayjs().toISOString());
+
+        const [call] = mockSendNotification.mock.calls;
+        if (!call) {
+            throw new Error('expected one sendNotification call');
+        }
+        const payload = String(call[1]);
+        expect(Buffer.byteLength(payload)).toBeLessThan(3000);
+        expect(JSON.parse(payload)).toMatchObject({ type: 'update', opCount: 81 });
     });
 });

@@ -36,6 +36,7 @@ import {
     surfacePushFailure,
 } from '../lib/calendarPushback.js';
 import { withSyncLock } from '../lib/calendarSyncLock.js';
+import { resolveDeviceAccount } from '../lib/deviceAccount.js';
 import { DONE_PREFIX, stripDoneMarker } from '../lib/doneMarker.js';
 import { revokeGoogleGrant } from '../lib/googleTokenRevoke.js';
 import { toInstant } from '../lib/isoInstant.js';
@@ -53,6 +54,7 @@ import {
 import { addUntilToRrule } from '../lib/routineSplitUtils.js';
 import { extractUntilFromRrule } from '../lib/rruleHelpers.js';
 import { applyRsvpToAttendees, resolveSyncConfigForItem } from '../lib/rsvpHelpers.js';
+import { SharedRuns } from '../lib/sharedRuns.js';
 import { type ChainProvider, type ChainTerminal, type RoutineChainResolver, resolveSplitChainTerminal } from '../lib/splitChainResolution.js';
 import { notifyUserViaSse } from '../lib/sseConnections.js';
 import { stableStringify } from '../lib/stableStringify.js';
@@ -693,7 +695,10 @@ async function resolveDefaultCalendarId(integrationId: string, integration: Cale
 // ── Integration management ────────────────────────────────────────────────────
 
 calendarRoutes.get('/integrations', authenticateRequest, async (c) => {
-    const userId = c.get('session').user.id;
+    const userId = await resolveRequestedAccount(c);
+    if (!userId) {
+        return c.json({ error: 'session_user_mismatch' }, 412);
+    }
     const integrations = await calendarIntegrationsDAO.findByUserDecrypted(userId);
     // Lazy migration: ensure each integration has at least one CalendarSyncConfig.
     // Existing integrations created before multi-calendar support have only a calendarId field
@@ -1365,126 +1370,179 @@ calendarRoutes.post('/integrations/:id/link-routine/:routineId', authenticateReq
 
 // ── Sync (pull GCal exceptions → app) ────────────────────────────────────────
 
+/** What `POST /integrations/:id/sync` reports about one run. */
+type IntegrationSyncOutcome = Awaited<ReturnType<typeof syncStoredIntegration>>;
+
+/**
+ * Every open tab and device asks for a sync on its own cadence, and a run costs seconds of Google and
+ * database reads. Run one after another they piled up behind each other until requests hit the 300 s
+ * limit, so concurrent requests for an integration share runs.
+ */
+const integrationSyncRuns = new SharedRuns<IntegrationSyncOutcome>();
+
+/**
+ * How often background requests (`trigger=background`: an app opening, resuming, reconnecting) may start
+ * a run. Webhooks already deliver Google's changes as they happen; the periodic run only repairs.
+ */
+const BACKGROUND_SYNC_MIN_GAP_MS = 5 * 60_000;
+
+/** The account the request names with `expectUserId` (any signed in on this device), or the active one. */
+function resolveRequestedAccount(c: Context<{ Variables: AuthVariables }>) {
+    return resolveDeviceAccount(c.req.raw.headers, c.get('session').user.id, c.req.query('expectUserId'));
+}
+
 // Returns HTTP 410 Gone when the integration is `'revoked'` so the client can clear local sync
 // state and prompt for reconnect. `'suspended'` integrations still attempt the sync — the call-site
 // `withAuthFailureHandling` re-escalates on persistent failure and revokes after the 24h grace.
 calendarRoutes.post('/integrations/:id/sync', authenticateRequest, async (c) => {
-    const userId = c.get('session').user.id;
+    const userId = await resolveRequestedAccount(c);
+    if (!userId) {
+        return c.json({ error: 'session_user_mismatch' }, 412);
+    }
     const integrationId = c.req.param('id');
 
-    const integration = await calendarIntegrationsDAO.findByOwnerAndIdDecrypted(integrationId, userId);
-    if (!integration) {
-        return c.json({ error: 'Integration not found' }, 404);
-    }
-    const revokedBody = revokedIntegrationBody(integration);
-    if (revokedBody) {
-        return c.json(revokedBody, 410);
+    // Before joining any run: a run in progress must not answer for someone else's integration.
+    const { refusal } = await loadSyncableIntegration(integrationId, userId);
+    if (refusal) {
+        return c.json(refusal.body, refusal.status);
     }
 
+    const run = () => syncStoredIntegration(integrationId, userId);
     try {
-        const provider = buildProvider(integration, userId);
-        const configs = await calendarSyncConfigsDAO.findEnabledByIntegration(integrationId);
-        // Aggregate ops across configs so a single SSE notify covers the whole manual sync —
-        // mirrors the webhook path's behavior so the calling client always learns to pull.
-        const ops: OperationInterface[] = [];
-
-        // Sync each enabled calendar independently — each has its own lastSyncedTs cursor.
-        // Sequential to avoid overwhelming Google's API with parallel requests per-account.
-        const { synced: syncResults, inboundStartedAt } = await configs.reduce(
-            async (prevPromise, config) => {
-                const prev = await prevPromise;
-                // Acquire-and-await the per-calendar lock so this manual sync serializes behind any in-flight
-                // webhook sync (and vice-versa) instead of racing it — the caller still gets a fresh result.
-                // `startedAt` is stamped by withSyncLock on acquisition — see its doc for why not earlier.
-                const run = await withSyncLock(config, async (startedAt) => {
-                    const count = await withAuthFailureHandling(integration._id, () =>
-                        syncSingleCalendar(config, integration, provider, { userId, now: startedAt, ops }),
-                    );
-                    return { count, startedAt };
-                });
-                // Keep webhook channel alive — renew if expired or expiring soon.
-                await renewWebhookIfExpired(config, provider, integration._id).catch((err) => {
-                    console.error(`[calendar] renewWebhookIfExpired failed for config ${config._id}:`, err);
-                });
-                return { synced: prev.synced + run.count, inboundStartedAt: prev.inboundStartedAt ?? run.startedAt };
-            },
-            Promise.resolve<{ synced: number; inboundStartedAt?: string }>({ synced: 0 }),
-        );
-        // Fence for the missed-push sweep below (`before: now`): the earliest inbound stamp, so rows the
-        // inbound pass wrote (updatedTs >= their run's stamp) fail the sweep's `updatedTs < before` test.
-        // The outbound backfill after this stamps its own, later clock, so its rows fail it too. No
-        // enabled config → nothing inbound ran, and a fresh stamp is a correct fence.
-        const now = inboundStartedAt ?? dayjs().toISOString();
-
-        // Outbound backfill: push app-created calendar items / routines that have never been
-        // linked to a GCal event. Without this, "Sync now" is one-way (Google → app); a user who
-        // creates calendar entities before connecting Google never sees them on their calendar.
-        // Scoped to the default config because that's where new entities normally land — see
-        // resolveDefaultPushContext semantics in calendarPushback.ts. The default config's
-        // timeZone is refreshed in-place by syncSingleCalendar above, so the `?? 'UTC'` fallback
-        // is unreachable in practice — kept for defensive narrowing.
-        const defaultConfig = configs.find((cfg) => cfg.isDefault);
-        const backfill = defaultConfig
-            ? await runOutboundBackfill(
-                  {
-                      integration,
-                      config: defaultConfig,
-                      provider,
-                      timeZone: defaultConfig.timeZone ?? 'UTC',
-                  },
-                  userId,
-              )
-            : { pushedItems: 0, pushedRoutines: 0, relinkedRoutines: 0, recordedOps: [] };
-
-        // Both the inbound import path and the backfill path produce ops via recordOperation; we
-        // need both fed into the SSE + web push fan-out so live tabs refresh AND closed-tab
-        // devices learn to pull. Mirrors the documented "single notification fan-out covers both"
-        // contract in api-server/CLAUDE.md (Public API conventions).
-        const allOps = [...ops, ...backfill.recordedOps];
-        if (allOps.length > 0) {
-            console.log(
-                `[calendar] manual sync produced ops — notifying SSE + push | userId=${userId} inboundOps=${ops.length} pushedItems=${backfill.pushedItems} pushedRoutines=${backfill.pushedRoutines} relinkedRoutines=${backfill.relinkedRoutines}`,
-            );
-            notifyUserViaSse(userId, { type: 'update', ts: now });
-            await notifyViaWebPush(userId, null, allOps, now).catch((err) => {
-                console.error(`[calendar] web push failed for user ${userId}:`, err);
-            });
+        const outcome =
+            c.req.query('trigger') === 'background'
+                ? await integrationSyncRuns.runIfDue(integrationId, run, BACKGROUND_SYNC_MIN_GAP_MS)
+                : await integrationSyncRuns.runFresh(integrationId, run);
+        if (outcome?.refusal) {
+            return c.json(outcome.refusal.body, outcome.refusal.status);
         }
-
-        // Missed-push sweep: re-push linked entities whose local edits never reached Google —
-        // pushback drops ops while the integration is suspended/revoked, and until this sweep
-        // nothing ever retried them, leaving GCal permanently stale (the moved-while-revoked
-        // routine-instance bug). Runs after the inbound pass so the sync anchors are fresh, and
-        // after the notify fan-out so a repair-path failure can never suppress notifications for
-        // an inbound sync that already succeeded. `before: now` (stamped before the inbound pass)
-        // fences the sweep off from rows the sync itself just wrote — inbound applies, relinks,
-        // and heals all carry updatedTs >= now. Best-effort: a sweep failure must not 502 the sync.
-        const missedPushes = await runMissedPushSweep({ userId, integrationId, before: now }, buildProvider).catch((err) => {
-            console.error(`[calendar] missed-push sweep failed for integration ${integrationId}:`, err);
-            return { repushedItems: 0 };
-        });
-        // Same repair for routine series: a pause cap, resume or rename that never reached Google
-        // (rate limit, outage) is re-sent here, so the two sides converge without a manual Retry.
-        const missedSeries = await runRoutineSeriesSweep({ userId, integrationId, before: now }, buildProvider).catch((err) => {
-            console.error('[calendar] routine series sweep failed', { integrationId, err });
-            return { repushedRoutines: 0 };
-        });
-
-        return c.json({
-            ok: true,
-            syncedRoutines: syncResults,
-            syncedCalendars: configs.length,
-            pushedItems: backfill.pushedItems,
-            pushedRoutines: backfill.pushedRoutines,
-            relinkedRoutines: backfill.relinkedRoutines,
-            repushedItems: missedPushes.repushedItems,
-            repushedRoutines: missedSeries.repushedRoutines,
-        });
+        return c.json(outcome?.report ?? { ok: true, skipped: 'recently_synced' });
     } catch (err) {
         console.error(`[calendar] sync failed for integration ${integrationId}:`, err);
         return c.json({ error: 'Calendar sync failed', code: CALENDAR_SYNC_FAILED }, 503);
     }
 });
+
+/** The caller's integration, or why it cannot be synced. */
+async function loadSyncableIntegration(integrationId: string, userId: string) {
+    const integration = await calendarIntegrationsDAO.findByOwnerAndIdDecrypted(integrationId, userId);
+    if (!integration) {
+        return { refusal: { body: { error: 'Integration not found' }, status: 404 as const } };
+    }
+    const revokedBody = revokedIntegrationBody(integration);
+    return revokedBody ? { refusal: { body: revokedBody, status: 410 as const } } : { integration };
+}
+
+/**
+ * Reads the integration when the run starts, not when it was requested: a queued run also serves
+ * requests made after a reconnect replaced the tokens, and the old ones would suspend it again.
+ */
+async function syncStoredIntegration(integrationId: string, userId: string) {
+    const { integration, refusal } = await loadSyncableIntegration(integrationId, userId);
+    return refusal ? { refusal } : { report: await runIntegrationSync(integration, userId) };
+}
+
+async function runIntegrationSync(integration: CalendarIntegrationInterface, userId: string) {
+    const integrationId = integration._id;
+    const provider = buildProvider(integration, userId);
+    const configs = await calendarSyncConfigsDAO.findEnabledByIntegration(integrationId);
+    // Aggregate ops across configs so a single SSE notify covers the whole manual sync —
+    // mirrors the webhook path's behavior so the calling client always learns to pull.
+    const ops: OperationInterface[] = [];
+
+    // Sync each enabled calendar independently — each has its own lastSyncedTs cursor.
+    // Sequential to avoid overwhelming Google's API with parallel requests per-account.
+    const { synced: syncResults, inboundStartedAt } = await configs.reduce(
+        async (prevPromise, config) => {
+            const prev = await prevPromise;
+            // Acquire-and-await the per-calendar lock so this manual sync serializes behind any in-flight
+            // webhook sync (and vice-versa) instead of racing it — the caller still gets a fresh result.
+            // `startedAt` is stamped by withSyncLock on acquisition — see its doc for why not earlier.
+            const run = await withSyncLock(config, async (startedAt) => {
+                const count = await withAuthFailureHandling(integration._id, () =>
+                    syncSingleCalendar(config, integration, provider, { userId, now: startedAt, ops }),
+                );
+                return { count, startedAt };
+            });
+            // Keep webhook channel alive — renew if expired or expiring soon.
+            await renewWebhookIfExpired(config, provider, integration._id).catch((err) => {
+                console.error(`[calendar] renewWebhookIfExpired failed for config ${config._id}:`, err);
+            });
+            return { synced: prev.synced + run.count, inboundStartedAt: prev.inboundStartedAt ?? run.startedAt };
+        },
+        Promise.resolve<{ synced: number; inboundStartedAt?: string }>({ synced: 0 }),
+    );
+    // Fence for the missed-push sweep below (`before: now`): the earliest inbound stamp, so rows the
+    // inbound pass wrote (updatedTs >= their run's stamp) fail the sweep's `updatedTs < before` test.
+    // The outbound backfill after this stamps its own, later clock, so its rows fail it too. No
+    // enabled config → nothing inbound ran, and a fresh stamp is a correct fence.
+    const now = inboundStartedAt ?? dayjs().toISOString();
+
+    // Outbound backfill: push app-created calendar items / routines that have never been
+    // linked to a GCal event. Without this, "Sync now" is one-way (Google → app); a user who
+    // creates calendar entities before connecting Google never sees them on their calendar.
+    // Scoped to the default config because that's where new entities normally land — see
+    // resolveDefaultPushContext semantics in calendarPushback.ts. The default config's
+    // timeZone is refreshed in-place by syncSingleCalendar above, so the `?? 'UTC'` fallback
+    // is unreachable in practice — kept for defensive narrowing.
+    const defaultConfig = configs.find((cfg) => cfg.isDefault);
+    const backfill = defaultConfig
+        ? await runOutboundBackfill(
+              {
+                  integration,
+                  config: defaultConfig,
+                  provider,
+                  timeZone: defaultConfig.timeZone ?? 'UTC',
+              },
+              userId,
+          )
+        : { pushedItems: 0, pushedRoutines: 0, relinkedRoutines: 0, recordedOps: [] };
+
+    // Both the inbound import path and the backfill path produce ops via recordOperation; we
+    // need both fed into the SSE + web push fan-out so live tabs refresh AND closed-tab
+    // devices learn to pull. Mirrors the documented "single notification fan-out covers both"
+    // contract in api-server/CLAUDE.md (Public API conventions).
+    const allOps = [...ops, ...backfill.recordedOps];
+    if (allOps.length > 0) {
+        console.log(
+            `[calendar] manual sync produced ops — notifying SSE + push | userId=${userId} inboundOps=${ops.length} pushedItems=${backfill.pushedItems} pushedRoutines=${backfill.pushedRoutines} relinkedRoutines=${backfill.relinkedRoutines}`,
+        );
+        notifyUserViaSse(userId, { type: 'update', ts: now });
+        await notifyViaWebPush(userId, null, allOps, now).catch((err) => {
+            console.error(`[calendar] web push failed for user ${userId}:`, err);
+        });
+    }
+
+    // Missed-push sweep: re-push linked entities whose local edits never reached Google —
+    // pushback drops ops while the integration is suspended/revoked, and until this sweep
+    // nothing ever retried them, leaving GCal permanently stale (the moved-while-revoked
+    // routine-instance bug). Runs after the inbound pass so the sync anchors are fresh, and
+    // after the notify fan-out so a repair-path failure can never suppress notifications for
+    // an inbound sync that already succeeded. `before: now` (stamped before the inbound pass)
+    // fences the sweep off from rows the sync itself just wrote — inbound applies, relinks,
+    // and heals all carry updatedTs >= now. Best-effort: a sweep failure must not 502 the sync.
+    const missedPushes = await runMissedPushSweep({ userId, integrationId, before: now }, buildProvider).catch((err) => {
+        console.error(`[calendar] missed-push sweep failed for integration ${integrationId}:`, err);
+        return { repushedItems: 0 };
+    });
+    // Same repair for routine series: a pause cap, resume or rename that never reached Google
+    // (rate limit, outage) is re-sent here, so the two sides converge without a manual Retry.
+    const missedSeries = await runRoutineSeriesSweep({ userId, integrationId, before: now }, buildProvider).catch((err) => {
+        console.error('[calendar] routine series sweep failed', { integrationId, err });
+        return { repushedRoutines: 0 };
+    });
+
+    return {
+        ok: true,
+        syncedRoutines: syncResults,
+        syncedCalendars: configs.length,
+        pushedItems: backfill.pushedItems,
+        pushedRoutines: backfill.pushedRoutines,
+        relinkedRoutines: backfill.relinkedRoutines,
+        repushedItems: missedPushes.repushedItems,
+        repushedRoutines: missedSeries.repushedRoutines,
+    };
+}
 
 /** Inter-call pacing for backfill push loops. ~7 req/s sustained, well under GCal's 600/min/user. */
 const BACKFILL_PACE_MS = 150;

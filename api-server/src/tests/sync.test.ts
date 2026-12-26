@@ -2207,6 +2207,27 @@ describe('expectUserId guard', () => {
         expect(res.status).toBe(200);
     });
 
+    // One request per account, no cookie switching: the client can then refresh every account at once.
+    it('serves the expected account when it is another account signed in on this device', async () => {
+        const aliceCookie = await loginAsAlice();
+        const bobCookie = await loginAsBob();
+        const [aliceId, bobId] = [await getUserId(aliceCookie), await getUserId(bobCookie)];
+        await registerDevice('dev-two-accounts', aliceId, { lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+        await registerDevice('dev-two-accounts', bobId, { lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+        const bobItemId = 'item-of-bob';
+        await push(bobCookie, 'dev-elsewhere', [makeClientOp('item', bobItemId, 'create', makeItemSnapshot(bobItemId, dayjs().toISOString()))]);
+        vi.spyOn(auth.api, 'listDeviceSessions').mockResolvedValueOnce([{ user: { id: aliceId } }, { user: { id: bobId } }] as never);
+
+        const res = await pull(aliceCookie, { deviceId: 'dev-two-accounts', expectUserId: bobId, ackedTs: '2025-01-01T00:00:00.000Z', ackedId: 'x' });
+
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { ops: OperationInterface[] };
+        expect(body.ops.map((op) => op.entityId)).toEqual([bobItemId]);
+        const rowOf = (userId: string) => db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-two-accounts::${userId}` });
+        expect((await rowOf(bobId))?.lastSyncedTs).toBe('2025-01-01T00:00:00.000Z');
+        expect((await rowOf(aliceId))?.lastSyncedTs).toBe('2024-01-01T00:00:00.000Z');
+    });
+
     // An empty value would otherwise answer 412 forever, a silent retry loop for the caller.
     it('rejects an empty expectUserId as a malformed request', async () => {
         const cookie = await loginAsAlice();

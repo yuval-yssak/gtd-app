@@ -12,6 +12,7 @@ import routinesDAO from '../dataAccess/routinesDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
 import { isDuplicateKeyError } from '../lib/applyEntityOp.js';
 import { applyAndPublishOperations, OperationValidationError, type RawOperation } from '../lib/applyOperation.js';
+import { resolveDeviceAccount } from '../lib/deviceAccount.js';
 import { cutToLimit, isCursorAfter, nextPullCursor, parsePullLimit, shouldCarryRestOfWindow, withRestOfWindow } from '../lib/pullPaging.js';
 import { computePurgeFloor, STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
 import { type ReassignParams, reassignEntity } from '../lib/reassignEntity.js';
@@ -145,8 +146,9 @@ function cursorHoldbackBoundary(): { ts: string; id: string } {
 const SESSION_USER_MISMATCH = 'session_user_mismatch';
 
 /**
- * A client names the account it is syncing (`expectUserId`). On a multi-account device another pass
+ * A bootstrap names the account it is syncing (`expectUserId`). On a multi-account device another pass
  * can switch the session cookie mid-sync, and the request would be answered as that other account.
+ * `/pull` goes further and serves the named account (`resolveDeviceAccount`).
  * Old clients name none and are served as before. An empty value is malformed — answering it 412
  * would loop the caller forever. A mismatch is an expected outcome, not an error: no log.
  */
@@ -252,24 +254,6 @@ const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,40}$/;
 
 function appVersionReportFields(appVersion: string | undefined): Partial<DeviceSyncStateInterface> {
     return appVersion && COMMIT_HASH_PATTERN.test(appVersion) ? { appVersion } : {};
-}
-
-/**
- * Validates that the SSE channel request targets a user with a session on this device.
- * Returns the resolved channel userId, or `null` if the requested userId is not a member
- * of the device's session set. Falls back to `activeUserId` when no `?userId` is provided
- * so legacy single-channel callers keep working.
- */
-async function resolveSseChannelUserId(headers: Headers, activeUserId: string, requestedUserId: string | undefined): Promise<string | null> {
-    if (!requestedUserId) {
-        return activeUserId;
-    }
-    if (requestedUserId === activeUserId) {
-        return activeUserId;
-    }
-    const sessions = await auth.api.listDeviceSessions({ headers });
-    const isMember = sessions.some((s) => s.user.id === requestedUserId);
-    return isMember ? requestedUserId : null;
 }
 
 export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
@@ -471,13 +455,15 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
     // ---------------------------------------------------------------------------
     .get('/pull', authenticateRequest, async (c) => {
         const { user } = c.get('session');
-        // Before any sync read or write: a mismatched pull must neither return the other account's ops
-        // nor record its acknowledgement on the other account's device row.
-        const expectedUser = checkExpectedUser(c.req.query('expectUserId'), user.id);
-        if (expectedUser === 'malformed') {
+        const expectUserId = c.req.query('expectUserId');
+        if (expectUserId === '') {
             return c.json({ error: 'expectUserId must not be empty' }, 400);
         }
-        if (expectedUser === 'mismatch') {
+        // Served for the account the client names, whichever one the cookie points at: a device then
+        // refreshes all its accounts at once. Resolved before any sync read or write — a pull must
+        // never return another account's ops nor acknowledge on another account's device row.
+        const userId = await resolveDeviceAccount(c.req.raw.headers, user.id, expectUserId);
+        if (!userId) {
             return c.json({ error: SESSION_USER_MISMATCH }, 412);
         }
         const since = c.req.query('since') ?? dayjs(0).toISOString();
@@ -506,12 +492,12 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
         // reaped while offline; genuinely-new devices bootstrap client-side and never hit /pull.
         // Short-circuiting before the cursor write below is load-bearing: re-registering the row
         // at its stale cursor would put the device right back inside the gap (silent data loss).
-        if (deviceId && !(await isDeviceRegistered(deviceId, user.id))) {
+        if (deviceId && !(await isDeviceRegistered(deviceId, userId))) {
             return c.json({ bootstrapRequired: true }, 409);
         }
 
         const holdback = cursorHoldbackBoundary();
-        const page = await readPullPage(user.id, { cursor: { ts: since, id: sinceId }, limit }, holdback);
+        const page = await readPullPage(userId, { cursor: { ts: since, id: sinceId }, limit }, holdback);
 
         // `serverTs`/`serverId` mark the cursor the client should pull from next: the high-water mark
         // of what we just returned, on the totally-ordered `(ts,_id)` pair, so a same-`ts` batch split
@@ -538,7 +524,7 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             // boundary ms, keeping every same-ms op until they upgrade.
             const rowStillExists = await recordPullCursorOnExistingRow(
                 deviceId,
-                user.id,
+                userId,
                 {
                     lastSyncedTs: ackedTs ?? since,
                     lastSyncedId: ackedId ?? sinceId,
@@ -556,7 +542,7 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             // Async so the pull response isn't blocked by the deletion query. Once per catch-up, on
             // its last page — not once per page of a long paged pull.
             if (!hasMore) {
-                purgeOldOperations(user.id).catch(() => {});
+                purgeOldOperations(userId).catch(() => {});
             }
         }
 
@@ -590,7 +576,7 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
     .get('/events', authenticateRequest, async (c) => {
         const { user } = c.get('session');
         const requestedUserId = c.req.query('userId');
-        const channelUserId = await resolveSseChannelUserId(c.req.raw.headers, user.id, requestedUserId);
+        const channelUserId = await resolveDeviceAccount(c.req.raw.headers, user.id, requestedUserId);
         if (!channelUserId) {
             return c.json({ error: 'Forbidden: requested userId is not a session on this device' }, 403);
         }

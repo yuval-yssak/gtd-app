@@ -1,7 +1,7 @@
 import webPush from 'web-push';
 import deviceUsersDAO from '../dataAccess/deviceUsersDAO.js';
 import pushSubscriptionsDAO from '../dataAccess/pushSubscriptionsDAO.js';
-import type { EntityType, OperationInterface, PushSubscriptionRecord } from '../types/entities.js';
+import type { EntitySnapshot, EntityType, OperationInterface, PushSubscriptionRecord } from '../types/entities.js';
 import { entityDisplayName } from './entityDisplayName.js';
 
 const { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT } = process.env;
@@ -16,6 +16,26 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY && VAPID_SUBJECT) {
 export const vapidPublicKey = VAPID_PUBLIC_KEY ?? null;
 
 const SILENT_ENTITY_TYPES: ReadonlySet<EntityType> = new Set(['itemBrief', 'claudeAsk']);
+
+/** Push services refuse a payload over 4 KB (413), and then the device learns nothing at all. */
+const PREVIEWED_OPS = 2;
+const PREVIEW_NAME_LENGTH = 120;
+
+/** Cut by code point, so a long title never ends in half an emoji. */
+function previewName(snapshot: EntitySnapshot) {
+    const name = entityDisplayName(snapshot);
+    return name && Array.from(name).slice(0, PREVIEW_NAME_LENGTH).join('');
+}
+
+/** What a device needs to word the notification: a couple of previews and how many changes there are. */
+function buildPushPayload(announced: OperationInterface[], ts: string) {
+    const previews = announced.slice(0, PREVIEWED_OPS).map((op) => ({
+        entityType: op.entityType,
+        opType: op.opType,
+        name: (op.snapshot ? previewName(op.snapshot) : undefined) ?? null,
+    }));
+    return { type: 'update', ts, ops: previews, opCount: announced.length };
+}
 
 export async function sendPushToSubscription(record: PushSubscriptionRecord, payload: object): Promise<void> {
     if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
@@ -58,15 +78,11 @@ export async function notifyViaWebPush(userId: string, excludeDeviceId: string |
     if (!announced.length) {
         return;
     }
-    const opSummaries = announced.map((op) => ({
-        entityType: op.entityType,
-        opType: op.opType,
-        name: (op.snapshot ? entityDisplayName(op.snapshot) : undefined) ?? null,
-    }));
     console.log(`[push] notifying ${userId} of ${announced.length} ops${excludeDeviceId ? ` (excluding device ${excludeDeviceId})` : ''}`);
     const pushSubs = await findSubscribedDevicesForUser(userId, excludeDeviceId);
     console.log(`[push] found ${pushSubs.length} subscriptions for user ${userId}`);
-    const pushResults = await Promise.allSettled(pushSubs.map((sub) => sendPushToSubscription(sub, { type: 'update', ts: now, ops: opSummaries })));
+    const payload = buildPushPayload(announced, now);
+    const pushResults = await Promise.allSettled(pushSubs.map((sub) => sendPushToSubscription(sub, payload)));
     const cleanupPromises: Promise<void>[] = [];
     pushResults.forEach((result, i) => {
         const sub = pushSubs[i];
