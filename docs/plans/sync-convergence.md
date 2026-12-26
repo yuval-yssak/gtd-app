@@ -1,0 +1,343 @@
+# Sync convergence: devices that cannot silently drift
+
+Status: **approved** (2026-12-26), with the corrections in §9. Phases are built in order on one pull request, with no approval per commit. The owner tests on staging and deploys to production.
+Phases stay separate commits, so each can ship alone: `staging`, then `production`.
+
+## 1. The goal
+
+> When a device has no unsent edits and says "synced", every row it holds is identical to the server's.
+> If that is ever false, the device finds out and repairs itself without the user doing anything.
+
+Two halves, and both are needed:
+
+- **Prevent:** remove the mechanisms that create drift (phases 0, 2, 3, 4).
+- **Verify and heal:** compare and repair, whatever the cause (phase 1). This half covers the bugs
+  nobody has found yet, and it measures whether the prevention works.
+
+## 2. Evidence (production, 2026-12-23)
+
+One Chrome device was compared row by row with the server.
+
+| Finding | What it shows |
+|---|---|
+| Work item `3da45a02-e83f-49c9-bf16-727d58bd6c44`: server `done` at 2026-11-10T12:37:04, device still `waitingFor` from 08:30:47. The only stale item of 10,654. | A change was skipped and its op later purged. The device pulled for 43 days without recovering. |
+| Personal account: 18 stale briefs, exactly the unbroken run 2026-10-21T07:30:56.466 to 07:31:15.194. Neighbours on both sides arrived. | The cursor jumped over a time range. |
+| Personal item `c17a2526-fc2d-41d5-a068-6aecc418974e` (created 2026-10-15) missing on the device. | Same signature. |
+| Personal routine `956af2fe-0528-4433-be50-c07cbe0a2b61`: device `updatedTs` 17:46:31.600, server 17:46:26.408, queue empty. Happened 2026-12-23, on current code. | The server moved a row's timestamp backwards, so the device rejects the server's version for good. |
+| About 360 `412 session_user_mismatch` answers in 8 days. | Sync requests regularly go out under the wrong account. Before `9a3767c` (2026-11-17) those were answered with the other account's data. |
+
+**Confidence.** The routine case is proven from the Cloud Run logs. For the skipped ranges, the cursor
+jump is proven by the data. That the wrong-account pull caused it is the best explanation, not a
+proven one: the November logs have expired. The plan does not depend on it being right.
+
+## 3. Root causes
+
+**R1. Delivery is assumed, never checked.** One cursor means "I have everything before this", and the
+op log is purged on that claim. A single wrong advance is permanent, and the device still marks the
+account as verified.
+
+**R2. Every device re-decides who wins, using wall clocks.** The server has already picked the winner.
+The device then compares `updatedTs` again and may disagree. Any backwards or skewed timestamp becomes
+permanent drift.
+
+**R3. There is no single way to write a row on the server.** 72 call sites in 15 files write synced
+collections directly (37 in `routes/calendar.ts`), next to the shared pipeline. Each one
+handles its own timestamp, op and stale reads. Row and op are separate writes, so a crash between them
+leaves a change no device hears about.
+
+**R4. A refused push leaves the device wrong.** `skipped_stale`, `skipped_duplicate_key` and
+`skipped_missing` all answer `200 {ok: true}`. The device removes the op and keeps showing an edit the
+server refused. Quarantined ops are excluded from the pull, so no correction follows.
+
+**R5. Local writes are not atomic.** `putItem` and `queueSyncOp` are separate IndexedDB transactions.
+A tab killed in between keeps a change that is never sent.
+
+**R6. "Which account?" is ambient state.** The session cookie is shared by every tab and pivoted back
+and forth. R1's wrong-account pull is one symptom; the session gate, the pivots, the restore logic
+and the 412s all exist to manage it.
+
+**R7. A fast device clock poisons its own row.** The server clamps a future `updatedTs`, but the device
+keeps its own. The client's poisoned-watermark escape starts at 5 minutes, so a device 2 minutes fast can
+reject a server edit for good.
+
+## 4. Target design
+
+### 4.1 The server numbers every change
+
+- Each user has a counter, `head`. Each committed change to a synced row takes the next number and
+  stores it on the row as **`rev`**.
+- `rev` answers "which version is newer". `updatedTs` goes back to being information for people, with
+  one exception (§4.3).
+- Counter, row, tombstone and op commit in **one Mongo transaction**. The counter document serializes
+  a user's commits, so a reader that sees `head = 120` can rely on everything up to 120 being visible.
+  This replaces the 5-second holdback, which only assumes it.
+- **Owner moves** commit both accounts in one transaction, and the moved row and the source tombstone take
+  `max(headA, headB) + 1`, which becomes both accounts' `head`. An entity's `rev` therefore never goes
+  down when it changes owner.
+- Transactions work on our Atlas tier (a read-only one was tested on production).
+
+### 4.2 Pull returns rows, not history
+
+`GET /sync/changes?since=<rev>` reads `head` first, then returns the current rows and tombstones with
+`since < rev <= head`, in one `rev` order across all collections, and `head`.
+
+- **Rows are never purged, so a slow device cannot lose one.** Only tombstones expire.
+- Ten edits to one row are delivered once.
+- `since=0` is the bootstrap. There is one code path instead of two.
+- When `head === since`, the answer costs one small read.
+- The new cursor is that `head`, or the last row's `rev` while more pages remain. A row changed mid-read
+  is above `head`, so the next pull delivers it.
+- **The upper bound is required.** The collections are read at different moments. Without it a page could
+  miss item 125, include routine 126, and move the cursor past 125 for good. A page never splits the rows
+  of one `rev`.
+
+The op log stays for Google pushback, webhooks and audit. It no longer delivers anything, so purging or
+dismissing an op can no longer cost a device a change.
+
+### 4.3 Conflicts are settled once, on the server
+
+A pushed op carries `baseRev`, the version the edit was made on, `clientOpId`, a UUID, and `editedTs`, the
+device's time of the edit. The row stores the `editedTs` of the edit it holds, clamped to server time.
+`updatedTs` is the commit time and is never compared: an edit made at 10:00 and pushed at 12:00 must not
+beat one made at 11:00 and pushed at 12:05.
+
+| Case | Result |
+|---|---|
+| `baseRev` equals the row's `rev` | Applied. No clocks involved. |
+| `baseRev` is older (someone else edited meanwhile) | The later `editedTs` wins, as today. This is the only remaining use of clocks. |
+| Row was deleted | Deletion wins, as today. |
+| `clientOpId` already processed | Not applied again; the current row is returned. |
+
+**The answer to a push is the current server row, or "deleted", for every op, whether it was accepted
+or refused.** The device stores that answer in the same IndexedDB transaction that removes the op. When the
+op was accepted, that transaction also moves `baseRev` of later queued ops for the same row to the new
+`rev`, so a device never conflicts with itself. Ops for one row inside a single batch are chained the same
+way on the server.
+
+### 4.4 The device rule becomes one line
+
+> If the entity has an unsent local op, keep the local row. Otherwise store the server's row when its
+> `rev` is higher.
+
+- The skipped row is not lost: the pending push's answer brings the current one.
+- A local write saves the row and its op in one IndexedDB transaction.
+- `incomingWinsLww`, the poisoned-watermark escape, `unconfirmedDeletes`, `calendarLinkMerge` and
+  `rankMerge` become unnecessary on the device.
+
+### 4.5 One door for server writes
+
+```ts
+commitEntityChanges(userId, origin, [{ entityType, entityId, change: (current) => next | 'delete' | 'unchanged' }])
+```
+
+- `change` is a pure function of the row **as it is inside the transaction**. If someone else commits
+  first, Mongo retries it on the new row. A stale overwrite cannot be expressed.
+- The door assigns `rev`, `updatedTs` (never lower than the stored one), the tombstone and the op.
+- Owner moves use a sibling, `commitOwnerMove(fromUserId, toUserId, …)`, because one `userId` cannot
+  express them (§4.1).
+- Google calls and notifications run after the commit, never inside it.
+- `unchanged` commits nothing, which also ends no-op churn.
+- Bookkeeping fields such as `briefStale` and `lastPushedToGCalTs` move behind a separate
+  `updateServerOnlyFields`, and are stripped from what devices receive. Today they make 798 items on
+  the audited device differ from the server without anyone noticing.
+
+### 4.6 Every device can prove it is in sync
+
+- **Fingerprint:** rows are split into 256 buckets by a hash of their id. Each bucket's hash covers the
+  `(id, version)` pairs in it. The version is `updatedTs` in phase 1 and `rev` from phase 3.
+- **Check:** compare buckets, list ids only for buckets that differ, refetch only the rows that differ.
+  Row contents are never compared or logged.
+- **Heal:** the server's row replaces the local one **unconditionally**, unless it has an unsent op.
+- **Report:** each repair reaches the server as ids, versions and app version. Expected count: zero.
+  Any other number is a bug report we get before you see a wrong item.
+
+## 5. Phases
+
+Tests come first in every phase, followed by the usual checklist and both reviewers where relevant. A
+phase is committed once its checks pass and the reviewers approve.
+
+### Phase 0: stop the known causes (small)
+
+1. **No backwards timestamps.** Separate the calendar run's start time (time windows, "today") from
+   the write stamp. Every sync write that stamps `updatedTs` today stamps
+   `max(now, stored updatedTs + 1 ms)`. Where the same write also sets `lastSyncedFromGCalTs` to the run's
+   time, both get the **same** value: `isMissedPush` reads a later `updatedTs` as an unsent local edit and
+   would push Google's own change back. Anchors holding Google's `event.updated` stay as they are.
+2. **Exceptions write** (`calendar.ts` ~5775): it replaces the whole routine from an earlier read.
+   Change it to set only `routineExceptions`, then record the op from the re-read row. It keeps leaving
+   `updatedTs` alone: `resolveInboundNotes` compares it with Google's time, so a bump would reject newer
+   notes from Google.
+3. **Dismiss and Retry in Sync issues** stop deleting op rows that devices may not have pulled. Clear
+   the failure markers instead; the reliable redesign stays in Done item
+   [cba00962-a542-4a0f-bf69-66b1ab015744](https://getting-things-done.app/item/cba00962-a542-4a0f-bf69-66b1ab015744).
+   Phase 3 makes the deletion harmless.
+4. **`expectUserId` becomes required** on pull and bootstrap. First confirm from the logs that no live
+   client omits it. Until someone with production log access has confirmed that, this item waits.
+5. **Fast clocks (R7).** When the server clamps a pushed `updatedTs`, the push answer names the row and the
+   stored value. The device adopts it if the row still carries the timestamp it pushed. The field is
+   additive, so old clients and servers keep working.
+
+*Done when:* a test replays the 2026-12-23 sequence (sync starts, API edit, sync writes) and the device
+ends up equal to the server. It must fail on today's code.
+
+### Phase 1: verify and heal (medium, the biggest win)
+
+Two prerequisites, before the healer exists:
+
+- **Atomic local writes (R5).** One helper writes row and op in a single IndexedDB transaction, and all 34
+  `queueSyncOp` calls go through it, enforced by a test. Otherwise a tab that died between the two writes
+  leaves an edit with no op, and the healer would erase it. Rows already in that state cannot be told
+  apart, so the first release keeps the replaced local row for 30 days (§7).
+- **Exception writes bump `updatedTs`.** The fingerprint cannot see a change that leaves it alone. First
+  give inbound notes their own anchor instead of `updatedTs`.
+
+1. `GET /sync/digest`, `POST /sync/digest/rows` (ids and versions for given buckets) and
+   `POST /sync/rows` (current rows by id). All require `expectUserId`.
+2. Index `(user, updatedTs, _id)` on the seven synced collections so a digest never loads documents.
+   Check index size against the 512 MB tier first.
+3. Client `db/verifyReplica.ts`, run after a complete pull with an empty queue: once per app start, then
+   at most hourly, plus **Settings → Check sync now**.
+4. Races, each with a test:
+   - A row with an unsent op, or changed since the check began, is left for the next check.
+   - A local-only row is removed only if it existed, unsent-op-free, *before* the request and the
+     server confirms it is absent.
+   - Differences are re-checked after a fresh pull before being reported, so changes in flight are not
+     counted as drift.
+5. The "verified" badge means the fingerprint matched, not that a pull finished.
+6. Drift reports are logged as errors with ids only. Connected devices shows "Last verified" and rows
+   repaired.
+
+*Done when:* an e2e test corrupts IndexedDB four ways (stale, missing, extra, local timestamp ahead) and
+each heals without a reload. In production, all devices report clean after their first repair.
+
+**From here on you should not see lasting drift, even before the causes are gone.**
+
+### Phase 2: one door for server writes (large, mostly mechanical)
+
+1. **Test setup:** transactions need a replica set. Switch the local test container, CI and e2e to a
+   single-node one, and update the docs. CI service containers cannot pass `--replSet`, so CI starts
+   Mongo in a step.
+2. Build `commitEntityChanges`, `userSyncState` (`head`) and `entityTombstones`. Register both in
+   `userDataInventory.ts` with fixtures.
+3. Measure commit time on the staging Atlas tier, including a 200-row batch. **Gate:** if it is
+   unacceptable, stop and revisit before migrating anything.
+4. Move writers in this order, one commit each: apply pipeline and owner moves; cascades, person merge
+   and briefs; routine regeneration; pushback, heals and RSVP; `routes/calendar.ts`.
+5. Backfill `rev` on existing rows. The script is re-runnable and has tested pure functions.
+6. A structural test, in the style of `logRedaction.test.ts`, fails when code outside the door writes a
+   synced collection.
+
+`calendar.ts` keeps its logic; only the write calls change. The reconciler plan deletes much of that
+code later, so improving it here would be wasted work.
+
+*Done when:* the structural test passes with no exceptions, and a concurrency test runs a calendar sync
+against API edits without losing either.
+
+### Phase 3: revisions end to end (large)
+
+1. `GET /sync/changes` and a new `/sync/push` answer (§4.2, §4.3), served next to the old routes.
+2. IndexedDB upgrade: rows get `rev`, queued ops get `baseRev` and `clientOpId`, the cursor becomes a
+   number starting at 0. **Queued edits survive the upgrade**; an op without `baseRev` uses the
+   edit-time rule.
+3. The phase 1 write helper also stamps `baseRev`, `clientOpId` and `editedTs`.
+4. The device rule of §4.4 replaces the current apply logic.
+5. The fingerprint switches from `updatedTs` to `rev`.
+6. Tombstones are kept for 45 days, longer than the 30-day device expiry. A device whose cursor is older
+   than the oldest tombstone does a full sync, and the fingerprint removes leftovers.
+
+*Done when:* the convergence test (§6) passes with **healing switched off**.
+
+### Phase 4: requests name their account (medium, independent of 2 and 3)
+
+Partly done in `bcb56c2` (2026-12-26): the server serves pull, the calendar list and calendar sync for the
+named account. Push, bootstrap and all of the client's pivoting remain. That commit alone lowers the 412
+count, so 412s no longer measure this phase by themselves.
+
+1. Sync requests carry the account id. The server resolves that account's session from the device's
+   multi-session cookies, as `/sync/events` already does, and answers 401 if there is none.
+2. Sync, calendar sync and per-account settings stop pivoting the cookie. `setActive` is used only when
+   you actually switch accounts.
+3. Remove the pivot/restore code and the session gate where nothing needs them any more.
+
+*Done when:* `412` answers fall to zero, and a test syncs two accounts in parallel from two tabs.
+
+### Phase 5: remove the old machinery (medium)
+
+Once no device has used the old routes for 30 days, delete: `/sync/pull`, `/sync/bootstrap`, the cursor
+holdback, the purge floor and the 409 recovery it needs, both last-write-wins copies on the client path,
+the poisoned-watermark escape, `unconfirmedDeletes`, and the client link and rank merges. The op log is
+then trimmed by age. Update `docs/DATA_MODEL.md` and the CLAUDE.md files.
+
+**The fingerprint check stays permanently.**
+
+## 6. The test that guards all of it
+
+A seeded, randomized convergence test with real Mongo and `fake-indexeddb`:
+
+- **Actors:** three devices over two accounts, an API/MCP writer, a calendar sync, the brief sweep.
+- **Faults:** lost request, lost answer after commit, duplicate delivery, crash between any two steps,
+  clocks wrong by hours in both directions, a request under the wrong account, a device away beyond the
+  tombstone limit, deploy overlap (two server instances).
+- **Assertion:** once faults stop and queues drain, every device equals the server for every entity, and
+  no accepted edit is missing without a newer one having replaced it.
+
+It runs in two modes: healing on with arbitrary corruption (from phase 1), and healing off (from
+phase 3). A failure prints its seed, which becomes a permanent regression test. CI runs a short fixed
+set; a longer run is available on demand. The six findings in §2 and §3 are its first named cases.
+
+## 7. Rollout, risks and related plans
+
+| Risk | Handling |
+|---|---|
+| The healer overwrites a real unsent edit | Rows with a queued op are never touched, checked inside the write transaction. In phase 1's first release, a repair saves the replaced local row on the device for 30 days. |
+| Atlas M0 throttling | Digest reads only an index and is cached per `head` from phase 3. `/sync/changes` is cheaper than today's pull and bootstrap. |
+| Cloudflare daily request limit | One digest request per device per hour at most, and only when something changed. |
+| Transaction contention during a big calendar sync | Batch rows per commit; keep Google calls outside; measured at the phase 2 gate. |
+| Old tabs after a release | Old routes keep working until phase 5. |
+| Rollback | Phases 0 to 2 are server-compatible both ways. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. |
+
+- **Calendar reconciler** (`plan/gcal-sync-reconciler`): complementary. That plan fixes Done ↔ Google;
+  this one fixes server ↔ devices. Do phases 0 to 2 here before its phase 3, so its outbox and
+  reconciler write through the door from the start.
+- **Scalable bootstrap:** §4.2 replaces its paging work. If devices later hold only a recent window of
+  rows, the fingerprint must cover that same window.
+
+## 8. Decisions (recommendations accepted 2026-12-26)
+
+**D1. Do all phases, or stop after phase 1 and measure?**
+Recommended: commit to all of them, but look at the drift reports after phase 1. Healing alone hides the
+causes, and between a slip and the next check you would still see wrong data.
+
+Answer: Yes, all phases, with a review of the drift reports after phase 1.
+
+**D2. Pull current rows by revision (§4.2), or keep the op log and only add revisions to it?**
+Recommended: rows. It removes the purge, holdback and skipped-op problems instead of guarding them.
+
+Answer: Rows.
+
+**D3. Two devices edit the same item offline: keep "the later edit wins the whole item"?**
+Recommended: yes, for this plan. Merging field by field (title from one, notes from the other) is
+possible later on top of `baseRev`, but it is a separate feature.
+
+Answer: Yes, the later edit wins the whole item, judged by `editedTs` (§4.3).
+
+**D4. When a device repairs itself, should you be told?**
+Recommended: no popup. Show it in Settings → Connected devices, and log it as an error on the server.
+
+Answer: No popup. Settings and a server-side error log.
+
+**D5. Order relative to the calendar reconciler?**
+Recommended: phases 0 to 2 here first, then alternate as you like.
+
+Answer: Phases 0 to 2 here first.
+
+## 9. Corrections made on 2026-12-26
+
+Found by reading the plan against `main` at `bcb56c2`; all are folded in above.
+
+1. Pull pages are bounded by `head` (§4.2).
+2. `rev` never goes down when an entity changes account (§4.1, §4.5).
+3. Conflicts compare `editedTs`, not the commit time (§4.3).
+4. Atomic local writes come before the healer (phase 1).
+5. Write stamps respect the Google anchors and the notes comparison (phases 0 and 1).
+6. Fast device clocks are a root cause (R7, phase 0).
