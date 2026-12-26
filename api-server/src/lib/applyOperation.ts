@@ -22,6 +22,7 @@ import { allocateOpIdentity } from './opIdentity.js';
 import { maybeCascadeReferenceRemoval } from './referenceCascades.js';
 import { withoutExceptionsPastSeriesEnd } from './routineExceptionPrune.js';
 import { replayRsvpOp } from './rsvpReplay.js';
+import { withoutNotesAnchor } from './serverOnlyFields.js';
 
 export interface RawOperation {
     entityType: EntityType;
@@ -167,7 +168,8 @@ export interface OpStamp {
 function stampSnapshot(snapshot: EntitySnapshot, userId: string, stamp: OpStamp): EntitySnapshot {
     // The one place every write path funnels through — so the deprecated `focus` flag dies here
     // rather than at each of the ~40 call sites (see `lib/deprecatedFocus.ts`).
-    const owned = { ...stripDeprecatedFocus(snapshot), user: userId };
+    // So does the notes anchor a snapshot carries: no value from outside is kept (`lib/serverOnlyFields.ts`).
+    const owned = { ...withoutNotesAnchor(stripDeprecatedFocus(snapshot)), user: userId };
     if (!stamp.serverStampUpdatedTs) {
         return clampUpdatedTs(owned, stamp.now);
     }

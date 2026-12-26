@@ -17,6 +17,7 @@ import { cutToLimit, isCursorAfter, nextPullCursor, parsePullLimit, shouldCarryR
 import { computePurgeFloor, STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
 import { type ReassignParams, reassignEntity } from '../lib/reassignEntity.js';
 import { restampedRows } from '../lib/restampedRows.js';
+import { opForDevice, rowForDevice } from '../lib/serverOnlyFields.js';
 import { addSseConnection, notifyUserViaSse, removeSseConnection } from '../lib/sseConnections.js';
 import { reapStaleDevices } from '../lib/staleDevices.js';
 import { hasAtLeastOne } from '../lib/typeUtils.js';
@@ -390,7 +391,17 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             );
         }
 
-        return c.json({ items, routines, people, workContexts, reviewInboxes, itemBriefs, claudeAsks, serverTs, serverId: bootstrapCursor.id });
+        return c.json({
+            items: items.map(rowForDevice),
+            routines: routines.map(rowForDevice),
+            people,
+            workContexts,
+            reviewInboxes,
+            itemBriefs,
+            claudeAsks,
+            serverTs,
+            serverId: bootstrapCursor.id,
+        });
     })
 
     // ---------------------------------------------------------------------------
@@ -584,7 +595,7 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
         }
 
         // `hasMore` only for clients that asked for pages; an old client's response is unchanged.
-        return c.json({ ops: page.ops, serverTs, serverId, ...(limit === undefined ? {} : { hasMore }) });
+        return c.json({ ops: page.ops.map(opForDevice), serverTs, serverId, ...(limit === undefined ? {} : { hasMore }) });
     })
 
     // ---------------------------------------------------------------------------

@@ -109,6 +109,9 @@ export const RoutineSnapshotSchema = z
         // unrecognized_keys, jamming the client's push queue ("Sync failed"). See entities.ts.
         lastSyncedFromGCalTs: isoDateTime.optional(),
         lastSyncedNotes: z.string().optional(),
+        // Written by the next build (`lib/serverOnlyFields.ts`). Accepted so a rollback to this one
+        // does not refuse every snapshot built from a row that holds it; never stored from here.
+        notesEditedTs: isoDateTime.optional(),
         // GCal master-mirror fields — see entities.ts GCAL_OWNED_ROUTINE_KEYS.
         organizer: gcalPersonSchema.optional(),
         creator: gcalPersonSchema.optional(),

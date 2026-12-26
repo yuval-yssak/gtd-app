@@ -5,6 +5,7 @@ import { validateOperation } from '../schemas/operations/index.js';
 import type { EntitySnapshot, EntityType, OperationInterface } from '../types/entities.js';
 import { OperationValidationError, toServerOperation } from './applyOperation.js';
 import { notifyChange } from './notifyChange.js';
+import { rowForDevice } from './serverOnlyFields.js';
 
 export interface OwnerMoveParams<S extends EntitySnapshot> {
     entityType: EntityType;
@@ -61,7 +62,8 @@ export async function applyAndPublishOwnerMove<S extends EntitySnapshot>(dao: Ab
         toUserId,
         ts: now,
     });
-    const matched = await dao.replaceByOwner(entityId, fromUserId, newSnapshot);
+    // The snapshot spreads the stored row and may carry edited notes, so a kept notes anchor would be older than them.
+    const matched = await dao.replaceByOwner(entityId, fromUserId, rowForDevice(newSnapshot));
     if (matched === 0) {
         return 'not-owned';
     }

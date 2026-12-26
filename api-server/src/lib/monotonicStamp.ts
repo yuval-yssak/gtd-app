@@ -1,6 +1,7 @@
 import dayjs from 'dayjs';
 import type { Document, Filter, WithId } from 'mongodb';
 import type AbstractDAO from '../dataAccess/abstractDAO.js';
+import { NOTES_ANCHOR_FIELD } from './serverOnlyFields.js';
 import { stableStringify } from './stableStringify.js';
 
 /**
@@ -145,8 +146,9 @@ export function stampedUpdatePipeline<T>(write: StampedChange<T>): Document[] {
     // fields get the same value and a rename reads its source before anything else moves.
     const content = { ...literalFields(write.set ?? {}), ...literalFields(write.setPath ?? {}), ...pulledFields(write.pull ?? {}) };
     const setStage = { $set: { ...renamedFields(rename), ...content, ...stampedFields } };
-    const removed = [...Object.keys(rename), ...(write.unset ?? [])];
-    return removed.length > 0 ? [setStage, { $unset: removed }] : [setStage];
+    // The notes anchor goes with every stamped write: this build cannot say whether the write moved
+    // the notes, and a kept anchor would be stale after a roll forward (`lib/serverOnlyFields.ts`).
+    return [setStage, { $unset: [...Object.keys(rename), ...(write.unset ?? []), NOTES_ANCHOR_FIELD] }];
 }
 
 /**

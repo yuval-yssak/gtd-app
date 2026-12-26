@@ -57,6 +57,9 @@ export const ItemSnapshotSchema = z
         lastPushedToGCalTs: isoDateTime.optional(),
         lastSyncedFromGCalTs: isoDateTime.optional(),
         lastSyncedNotes: z.string().optional(),
+        // Written by the next build (`lib/serverOnlyFields.ts`). Accepted so a rollback to this one
+        // does not refuse every snapshot built from a row that holds it; never stored from here.
+        notesEditedTs: isoDateTime.optional(),
         routineId: nonEmptyString.optional(),
         energy: energySchema.optional(),
         time: z.number().nonnegative().optional(),
