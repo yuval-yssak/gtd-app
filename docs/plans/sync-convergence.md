@@ -201,13 +201,42 @@ phase is committed once its checks pass and the reviewers approve.
 7. **Google pushes for one row go out in order.** Added in review. Each applied op fired its Google
    push concurrently, so Google could end on the older edit and later write it back into Done. Pushes
    are queued per row, in apply order, across requests (`lib/notifyChange.ts`); one failing does not
-   block the next. Not covered: two requests whose applies and fan-outs interleave within the same
-   few milliseconds can still queue in the other order, and a SyncIssues Retry is not queued. Both
-   belong to the calendar reconciler's outbox.
+   block the next.
+   - *A push that never answers.* Each HTTP request of a queued push is cut off after 20 s by the HTTP
+     client itself (`GCAL_PUSH_REQUEST_TIMEOUT_MS`), which tears the request down, and fails the
+     ordinary way: a retryable Sync issue on the op. A timer around the whole push was rejected: it
+     would free the queue while the request kept running, so the old edit could land after the next
+     one. A create that reached Google before it was cut off leaves an event and no link; the next
+     push of the row (an edit, Retry, or the backfill of the next sync) hits the same deterministic
+     id, relinks that event, stamps the link and now also pushes the row's current state, because the
+     event still holds what the row said at the first attempt. Left: a request Google had already
+     accepted when it was cut off can still be applied by Google after a later push, and an
+     idempotent request (GET, DELETE) is retried by the client, so one push can take a multiple of
+     20 s. Only queued pushes have the limit; every other Google call has none.
+   - *Not covered: requests that overlap.* The place in the queue is taken when an op is fanned out,
+     which for a batch is after the whole batch has been applied and logged. A second request for the
+     same row that applies while an earlier request is still working through the rest of its batch
+     is therefore queued first, although it applied second. The window is the rest of the earlier
+     batch, not a few milliseconds.
+   - *Not covered: pushes that skip the queue.* SyncIssues Retry (`routes/syncIssues.ts`, items and
+     `retryRoutineOp`), and inside a calendar sync run the push after a restore from the last known
+     event id (`routes/calendar.ts` ~1929), the push after an orphaned done item is relinked (~2227),
+     the missed-push sweep and the outbound backfill. Each can run beside a queued push of the same row.
+   - *Not covered: an item and its routine.* The queue key is user, entity type and entity id, so a
+     routine's series push and the push of one of its occurrences are in different queues although
+     both write the same Google series.
+
+   All of these belong to the calendar reconciler's outbox.
 8. **A batch that fails part-way still publishes what settled.** Added in review. The settled ops were
    logged but not fanned out or cascaded; the retried delete of a linked item then had no row to read
    the Google link from, and the event stayed. Fan-out and reference cascades now run for the settled
-   ops before the error is rethrown. RSVP replays wait for the retry.
+   ops before the error is rethrown. RSVP replays wait for the retry. The cost is that a settled op
+   is announced at least once, not exactly once: the retried batch applies it again (same
+   `updatedTs`, and a tie goes to the incoming op) and announces it again. So a webhook subscriber
+   can receive the same event twice, with a different delivery id, and the Google update is sent
+   twice; the second carries the op's `sendUpdates` choice again, so Google may notify the guests a
+   second time if it sees a change. A test pins the double push so that it is removed on purpose
+   (the outbox) and not by accident.
 
 *Done when:* a test replays the 2026-12-23 sequence (sync starts, API edit, sync writes) and the device
 ends up equal to the server. It must fail on today's code.
@@ -247,6 +276,8 @@ Two prerequisites, before the healer exists:
      server confirms it is absent.
    - Differences are re-checked after a fresh pull before being reported, so changes in flight are not
      counted as drift.
+   - A row that another context (Service Worker, second tab) restored after this device's delete was
+     acknowledged is removed; see known gap 2 below.
 5. The "verified" badge means the fingerprint matched, not that a pull finished.
 6. Drift reports are logged as errors with ids only. Connected devices shows "Last verified" and rows
    repaired.
@@ -256,13 +287,24 @@ each heals without a reload. In production, all devices report clean after their
 
 **From here on you should not see lasting drift, even before the causes are gone.**
 
-*Known gap until this phase ships:* a device's pull can land while its own push is still waiting for
+*Known gap until this phase ships, 1:* a device's pull can land while its own push is still waiting for
 the answer (since `ce0108c` the quick refresh pulls without flushing first, so this needs no slow
 answer). The same stale row results when the adoption cannot be written (storage full): the ops are
 removed without it. If the server clamped that push (fast clock, Phase 0 item 5), the device still holds its
 future `updatedTs` during that pull, so an edit made elsewhere in between is rejected by last-write-wins;
 the cursor moves past it and the adoption that follows does not bring it back. The row stays stale on
 that device until it is edited again or the healer repairs it.
+
+*Known gap until this phase ships, 2:* the list of deletes that still wait for their echo
+(`client/src/db/unconfirmedDeletes.ts`) lives in the memory of one context. A tab that deletes a row
+holds back stale ops for it; the Service Worker and other tabs do not know about the delete once its
+op has left the queue. A pull they fetched before the delete reached the server and apply after it
+puts the row back, until the next pull delivers the delete. Since `ce0108c` the Service Worker
+refreshes every account, so this is more exposed than before. It was left alone here because sharing
+the list means a new IndexedDB store (schema upgrade, sign-out wipe, recovery export). The healer
+needs a test for it: a row another context restored after this device's delete was acknowledged is
+removed by the check (the server confirms it is absent), and a row deleted locally with the delete
+op still unsent is left alone.
 
 ### Phase 2: one door for server writes (large, mostly mechanical)
 

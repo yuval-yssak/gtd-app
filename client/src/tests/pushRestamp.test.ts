@@ -378,7 +378,10 @@ describe('flush — adopting the updatedTs the server stored', () => {
 
             await flushSyncQueue(db);
 
-            expect(warn.mock.calls[0]?.[1]).toMatchObject({ err: expect.objectContaining({ name: 'QuotaExceededError' }) });
+            expect(warn.mock.calls).toHaveLength(1);
+            const [warning] = warn.mock.calls;
+            if (!warning) throw new Error('expected one warning');
+            expect(warning[1]).toMatchObject({ err: expect.objectContaining({ name: 'QuotaExceededError' }) });
             expect(await db.getAll('syncOperations')).toEqual([]);
         });
 

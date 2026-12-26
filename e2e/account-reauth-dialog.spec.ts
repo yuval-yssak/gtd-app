@@ -18,28 +18,15 @@ async function flagAccountNeedsReauth(page: Page, userId: string): Promise<void>
 }
 
 /**
- * Resolves once the SSE channel's catch-up pass is under way. A sync pass that succeeds clears any
- * flag raised before it started (the stale-flag self-heal), and two passes run after a page load —
- * the boot pass, then the catch-up the channel fires on connect — so a flag raised before the
- * second one would be healed out from under the test. The boot pass pulls before the channel is
- * even requested, so the first pull after the `/sync/events` request belongs to the catch-up.
+ * A sync pass that succeeds clears a reauth flag raised before it started (the stale-flag
+ * self-heal), and passes keep running after a page load — the boot pass, the quick refresh, the
+ * catch-up the SSE channel fires on connect. The flag these tests raise is not real (the account is
+ * healthy), so any of those passes would rightly heal it out from under the assertions. With every
+ * pull failing at the network no pass can succeed: the flag stays until the test resolves it.
+ * Takes a page or a whole context (every tab of the device).
  */
-function waitForConnectCatchUp(page: Page): Promise<void> {
-    return new Promise((resolve) => {
-        const state = { isChannelRequested: false };
-        // The outgoing document's channel can still request /sync/events before the navigation
-        // commits — only a channel of the document that loads counts.
-        page.on('framenavigated', (frame) => {
-            if (frame === page.mainFrame()) state.isChannelRequested = false;
-        });
-        page.on('request', (request) => {
-            if (request.url().includes('/sync/events')) {
-                state.isChannelRequested = true;
-            } else if (state.isChannelRequested && /\/sync\/pull/.test(request.url())) {
-                resolve();
-            }
-        });
-    });
+async function failEveryPull(target: Pick<Page, 'route'>): Promise<void> {
+    await target.route('**/sync/pull?*', (route) => route.abort());
 }
 
 async function activeAccountId(page: Page): Promise<string> {
@@ -55,12 +42,11 @@ test.describe('account reauth dialog', () => {
         const email = `reauth-dialog-${uniqueStamp()}@example.com`;
 
         await withOneLoggedInDevice(browser, email, async (page) => {
-            const catchUp = waitForConnectCatchUp(page);
             await page.goto(`${CLIENT_URL}/inbox`);
             await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
-            await catchUp;
 
             const userId = await activeAccountId(page);
+            await failEveryPull(page);
             await flagAccountNeedsReauth(page, userId);
 
             // The modal interrupts the app and offers a Re-login action for the account.
@@ -110,6 +96,7 @@ test.describe('account reauth dialog', () => {
             await expect(secondTab.getByRole('heading', { name: 'Inbox' })).toBeVisible();
 
             // The orchestrator flags the broken account in each open tab independently.
+            await failEveryPull(page.context());
             await flagAccountNeedsReauth(page, userId);
             await flagAccountNeedsReauth(secondTab, userId);
             await expect(page.getByTestId('accountReauthDialog')).toBeVisible();

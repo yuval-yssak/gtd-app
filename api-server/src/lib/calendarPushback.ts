@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import type { CalendarProvider, GCalEvent } from '../calendarProviders/CalendarProvider.js';
+import type { CalendarProvider, CreatedCalendarEvent, GCalEvent } from '../calendarProviders/CalendarProvider.js';
 import { attendeesEqual, buildDeterministicGCalId, isDuplicateIdError, isGoogleApiError } from '../calendarProviders/GoogleCalendarProvider.js';
 import calendarIntegrationsDAO from '../dataAccess/calendarIntegrationsDAO.js';
 import calendarSyncConfigsDAO from '../dataAccess/calendarSyncConfigsDAO.js';
@@ -787,12 +787,42 @@ async function pushStateReachedDuringCreate(
         return undefined;
     }
     console.log(`[gcal-pushback] row moved on while its create was in flight — pushing current state | itemId=${linkedRow._id} status=${linkedRow.status}`);
+    return await pushCurrentStateOfJustLinkedRow(linkedRow, userId, ctx, sendUpdates);
+}
+
+/**
+ * A create that collided with its own deterministic id (409) found an event an EARLIER attempt
+ * left on Google — one whose answer never arrived (timed out, connection lost) or whose link stamp
+ * failed. That event holds what the row said then, and the snapshot of this push never reached
+ * Google (the insert was refused), so comparing the two tells nothing: push the row's current state.
+ */
+async function bringRelinkedEventUpToDate(linkedRow: ItemInterface, userId: string, ctx: PushContext, sendUpdates: 'all' | 'none') {
+    console.log('[gcal-pushback] relinked an event an earlier create left behind — pushing current state', { itemId: linkedRow._id, status: linkedRow.status });
+    return await pushCurrentStateOfJustLinkedRow(linkedRow, userId, ctx, sendUpdates);
+}
+
+/** The ordinary linked-item push for a row whose link was stamped a moment ago; a row that left the calendar meanwhile loses the event and the link. */
+async function pushCurrentStateOfJustLinkedRow(linkedRow: ItemInterface, userId: string, ctx: PushContext, sendUpdates: 'all' | 'none') {
     if (CALENDAR_DETACH_STATUSES.has(linkedRow.status)) {
         return await captureFailedOutcome(`post-create removal for detached item ${linkedRow._id}`, () =>
             removeEventOfRowDetachedDuringCreate(linkedRow, userId, ctx),
         );
     }
     return await handleItemPush(linkedRow, userId, () => ctx.provider, sendUpdates);
+}
+
+/** What a create leaves once the link is stamped: the snapshot it sent, the row as stamped, and whether the event was there already. */
+interface FinishedCreate {
+    pushed: ItemInterface;
+    stampedRow: ItemInterface;
+    isRelink: boolean;
+}
+
+async function followUpOfCreate({ pushed, stampedRow, isRelink }: FinishedCreate, userId: string, ctx: PushContext, sendUpdates: 'all' | 'none') {
+    if (isRelink) {
+        return await bringRelinkedEventUpToDate(stampedRow, userId, ctx, sendUpdates);
+    }
+    return await pushStateReachedDuringCreate(pushed, stampedRow, userId, ctx, sendUpdates);
 }
 
 /** Deletes the just-created event of a row that left the calendar mid-flight and clears the link the stamp put on it. */
@@ -960,7 +990,8 @@ export async function pushItemToGCalWithContext(
         const deterministicId = buildDeterministicGCalId(snapshot._id, integration._id);
         console.log(`[gcal-pushback] creating new GCal event | itemId=${snapshot._id} gcalId=${deterministicId}`);
         const sendUpdates = options?.sendUpdates ?? 'none';
-        const { eventId: calendarEventId, htmlLink } = await createOr409Relink(
+        const eventLeftByEarlierCreate: CreatedCalendarEvent = { eventId: deterministicId };
+        const createdEvent = await createOr409Relink(
             integration._id,
             deterministicId,
             () =>
@@ -979,8 +1010,10 @@ export async function pushItemToGCalWithContext(
                     timeZone,
                     { id: deterministicId, sendUpdates },
                 ),
-            { eventId: deterministicId },
+            eventLeftByEarlierCreate,
         );
+        const { eventId: calendarEventId, htmlLink } = createdEvent;
+        const isRelink = createdEvent === eventLeftByEarlierCreate;
 
         const recordedOp = await stampItemCalendarLink(
             { userId, itemId: snapshot._id, ...(snapshot.notes !== undefined ? { lastSyncedNotes: markdownToHtml(snapshot.notes) } : {}) },
@@ -988,7 +1021,7 @@ export async function pushItemToGCalWithContext(
         );
         const created: PushOutcome = { status: 'created', eventId: calendarEventId, ...(recordedOp ? { recordedOp } : {}) };
         const stampedRow = recordedOp?.snapshot as ItemInterface | undefined;
-        const followUp = stampedRow ? await pushStateReachedDuringCreate(snapshot, stampedRow, userId, ctx, sendUpdates) : undefined;
+        const followUp = stampedRow ? await followUpOfCreate({ pushed: snapshot, stampedRow, isRelink }, userId, ctx, sendUpdates) : undefined;
         return withFollowUp(created, followUp);
     } catch (err) {
         console.error(`[calendar-pushback] failed to create GCal event for item ${snapshot._id}:`, err);

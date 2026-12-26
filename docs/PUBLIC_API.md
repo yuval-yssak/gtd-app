@@ -794,6 +794,8 @@ function isValidSignature(secret, body, signatureHeader) {
 }
 ```
 
+**Delivery is at-least-once.** The same event can arrive more than once, and not only as a retry of one delivery: when a sync batch fails part-way, the changes that did settle are announced with the failing request and again when the client pushes the batch again. Such a repeat is a new delivery: a **different** `X-GTD-Delivery-Id` and a later `ts`, with the same `event` and the same `item`. A receiver that must act once should key on the event name and `item._id` (plus `item.updatedTs`, to tell a repeat from a later change), not on the delivery id alone.
+
 ### Retry & disable policy
 
 - 3 attempts per delivery, with exponential backoff: 1m → 5m → 30m.

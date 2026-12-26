@@ -3,14 +3,16 @@
 // edit could land last, and Google's next change to the event then wrote it back into Done.
 import dayjs from 'dayjs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GoogleCalendarProvider } from '../calendarProviders/GoogleCalendarProvider.js';
+import { buildDeterministicGCalId, GoogleCalendarProvider } from '../calendarProviders/GoogleCalendarProvider.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import peopleDAO from '../dataAccess/peopleDAO.js';
 import { applyAndPublishOperation, applyAndPublishOperations, type RawOperation } from '../lib/applyOperation.js';
+import { GCAL_PUSH_REQUEST_TIMEOUT_MS } from '../lib/buildCalendarProvider.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import type { ItemInterface } from '../types/entities.js';
 import { insertIntegrationWithConfig } from './calendarTestKit.js';
+import { hangGoogleRequests } from './hungGoogleRequests.js';
 
 const USER = 'user-gcal-push-order';
 const DEVICE = { deviceId: 'device-1' };
@@ -144,43 +146,54 @@ describe('Google pushes for one row', () => {
         await vi.waitFor(async () => expect(await failedOps()).toEqual(['Fails']));
     });
 
-    it('a create and an edit in one batch make one event, which ends with the edit', async () => {
+    it('a create and an edit in one batch make one event, which ends with the edit: the edit waits for the create', async () => {
         const google = fakeGoogle();
         google.firstUpdate.answer();
-        const createEvent = vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockResolvedValue({ eventId: EVENT_ID });
+        const create = heldRequest();
+        const createEvent = vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockImplementation(async () => {
+            await create.promise;
+            return { eventId: EVENT_ID };
+        });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 
         await applyAndPublishOperations(
             USER,
             [createOp(calendarItem({ title: 'Created', updatedTs: secondsAgo(2) })), updateOp(calendarItem({ title: 'Edited', updatedTs: secondsAgo(1) }))],
             DEVICE,
         );
+        await vi.waitFor(() => expect(createEvent).toHaveBeenCalledOnce());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // The create is still open. An edit pushed past it finds no link and runs into the
+        // create-in-flight guard, which is the only trace such a push leaves.
+        expect(log).not.toHaveBeenCalledWith(expect.stringContaining('GCal creation already in-flight'));
+        expect(google.updateEvent).not.toHaveBeenCalled();
+        create.answer();
 
-        await vi.waitFor(() => expect(google.titleOnGoogle.get(EVENT_ID)).toBe('Edited'));
-        // Let the edit's own push finish: it must find the link the create stamped, not create again.
         await vi.waitFor(async () => expect((await itemsDAO.findByOwnerAndId('item-1', USER))?.calendarEventId).toBe(EVENT_ID));
+        await vi.waitFor(() => expect(google.titleOnGoogle.get(EVENT_ID)).toBe('Edited'));
         await new Promise((resolve) => setTimeout(resolve, 50));
         expect(createEvent).toHaveBeenCalledOnce();
+        expect(log).not.toHaveBeenCalledWith(expect.stringContaining('GCal creation already in-flight'));
         expect(google.titleOnGoogle.get(EVENT_ID)).toBe('Edited');
     });
 
-    it('an edit and then a move off the calendar in one batch: the event is removed, and the edit is not pushed after it', async () => {
+    it('an edit and then a move off the calendar in one batch: the removal waits for the edit, and the event ends removed', async () => {
         await itemsDAO.insertOne(linked());
         const google = fakeGoogle();
-        const events: string[] = [];
-        google.updateEvent.mockImplementation(async (_calendarId, _eventId, updates) => {
-            events.push(`update:${updates.title}`);
-            await new Promise((resolve) => setTimeout(resolve, 30));
-        });
-        vi.spyOn(GoogleCalendarProvider.prototype, 'deleteEvent').mockImplementation(async () => {
-            events.push('delete');
-        });
+        const deleteEvent = vi.spyOn(GoogleCalendarProvider.prototype, 'deleteEvent').mockResolvedValue(undefined);
         const { timeStart: _timeStart, timeEnd: _timeEnd, ...unscheduled } = calendarItem({ status: 'nextAction', title: 'Edited', updatedTs: secondsAgo(1) });
 
         await applyAndPublishOperations(USER, [updateOp(linked({ title: 'Edited', updatedTs: secondsAgo(2) })), updateOp(unscheduled)], DEVICE);
+        await vi.waitFor(() => expect(google.started).toEqual(['Edited']));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // The edit is still open: a removal sent past it would be undone when the edit lands.
+        expect(deleteEvent).not.toHaveBeenCalled();
+        google.firstUpdate.answer();
 
-        await vi.waitFor(() => expect(events).toContain('delete'));
-        await new Promise((resolve) => setTimeout(resolve, 80));
-        expect(events).toEqual(['update:Edited', 'delete']);
+        await vi.waitFor(() => expect(deleteEvent).toHaveBeenCalledWith('primary', EVENT_ID));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(google.started).toEqual(['Edited']);
+        expect(deleteEvent).toHaveBeenCalledOnce();
     });
 
     it('two separate requests for one row are pushed in the order they were applied', async () => {
@@ -195,6 +208,51 @@ describe('Google pushes for one row', () => {
         google.firstUpdate.answer();
 
         await vi.waitFor(() => expect(google.titleOnGoogle.get(EVENT_ID)).toBe('Second request'));
+    });
+});
+
+const failureReasons = async () => (await operationsDAO.findArray({ user: USER, syncFailed: true })).map((op) => op.failureReason);
+
+describe('a Google push that never answers', () => {
+    // A token that is still valid, so the push goes straight to the Calendar request.
+    const keepTokenFresh = () => db.collection('calendarIntegrations').updateOne({}, { $set: { tokenExpiry: dayjs().add(1, 'hour').toISOString() } });
+
+    it('is cut off by the request timeout, shows up as a retryable sync issue, and only then lets the next push of the row out', async () => {
+        await itemsDAO.insertOne(linked());
+        await keepTokenFresh();
+        vi.restoreAllMocks();
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const google = hangGoogleRequests(500);
+
+        await applyAndPublishOperations(
+            USER,
+            [updateOp(linked({ title: 'First edit', updatedTs: secondsAgo(2) })), updateOp(linked({ title: 'Second edit', updatedTs: secondsAgo(1) }))],
+            DEVICE,
+        );
+        await vi.waitFor(() => expect(google.requests).toHaveLength(1), { interval: 5 });
+        // Well inside the first request's timeout: the second push is still waiting behind it.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(google.requests).toHaveLength(1);
+
+        await vi.waitFor(async () => expect(await failedOps()).toEqual(['First edit', 'Second edit']), { timeout: 4000 });
+        expect(await failureReasons()).toEqual(['transient_exhausted', 'transient_exhausted']);
+        expect(google.requestedTimeouts).toEqual([GCAL_PUSH_REQUEST_TIMEOUT_MS, GCAL_PUSH_REQUEST_TIMEOUT_MS]);
+        expect(google.requests.map((request) => request.abort.mock.calls.length)).toEqual([1, 1]);
+    });
+
+    it('a create that reached Google before it was cut off: the next edit relinks that event and brings it up to date', async () => {
+        // The cut-off create left the event on Google with the title of that moment, and no link here.
+        await itemsDAO.insertOne(calendarItem({ title: 'Created' }));
+        const eventOfCutOffCreate = buildDeterministicGCalId('item-1', 'int-1');
+        const google = fakeGoogle();
+        const createEvent = vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockRejectedValue(Object.assign(new Error('Conflict'), { code: 409 }));
+
+        await applyAndPublishOperation(USER, updateOp(calendarItem({ title: 'Edited', updatedTs: secondsAgo(1) })), DEVICE);
+
+        await vi.waitFor(async () => expect((await itemsDAO.findByOwnerAndId('item-1', USER))?.calendarEventId).toBe(eventOfCutOffCreate));
+        await vi.waitFor(() => expect(google.titleOnGoogle.get(eventOfCutOffCreate)).toBe('Edited'));
+        expect(createEvent).toHaveBeenCalledOnce();
+        expect(await failedOps()).toEqual([]);
     });
 });
 
@@ -232,5 +290,83 @@ describe('a batch in which one row fails', () => {
         await expect(applyAndPublishOperations(USER, batch, DEVICE)).rejects.toThrow('mongo went away');
 
         expect(await itemsDAO.findByOwnerAndId('item-referencing', USER)).not.toHaveProperty('peopleIds');
+    });
+
+    it('replays an RSVP of the failing batch once: when the batch is pushed again, not before', async () => {
+        await itemsDAO.insertOne(linked());
+        await itemsDAO.insertOne(calendarItem({ _id: 'item-failing', status: 'inbox' }));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        const patchEventAttendees = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        vi.spyOn(itemsDAO, 'replaceWhere').mockRejectedValue(new Error('mongo went away'));
+        const rsvpOp: RawOperation = {
+            entityType: 'item',
+            entityId: 'item-1',
+            opType: 'rsvp',
+            snapshot: null,
+            rsvp: { itemId: 'item-1', calendarEventId: EVENT_ID, calendarIntegrationId: 'int-1', responseStatus: 'accepted' },
+        };
+        const batch = [rsvpOp, updateOp(calendarItem({ _id: 'item-failing', status: 'inbox', title: 'Never lands', updatedTs: secondsAgo(1) }))];
+
+        await expect(applyAndPublishOperations(USER, batch, DEVICE)).rejects.toThrow('mongo went away');
+        expect(patchEventAttendees).not.toHaveBeenCalled();
+
+        vi.mocked(itemsDAO.replaceWhere).mockRestore();
+        await applyAndPublishOperations(USER, batch, DEVICE);
+
+        expect(patchEventAttendees).toHaveBeenCalledOnce();
+    });
+
+    it('fails with the apply error even when announcing the settled ops fails too', async () => {
+        await itemsDAO.insertOne(linked());
+        await itemsDAO.insertOne(calendarItem({ _id: 'item-failing', status: 'inbox' }));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'deleteEvent').mockResolvedValue(undefined);
+        vi.spyOn(itemsDAO, 'replaceWhere').mockRejectedValue(new Error('mongo went away'));
+        // Every leg of the fan-out guards itself today, so the fault goes in at its one unguarded line.
+        vi.spyOn(console, 'log').mockImplementation((message) => {
+            if (String(message).includes('notifyUserViaSse')) {
+                throw new Error('fan-out broke');
+            }
+        });
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const batch = [deleteOp('item-1'), updateOp(calendarItem({ _id: 'item-failing', status: 'inbox', title: 'Never lands', updatedTs: secondsAgo(1) }))];
+
+        await expect(applyAndPublishOperations(USER, batch, DEVICE)).rejects.toThrow('mongo went away');
+
+        const fanOutFailures = error.mock.calls.filter(([message]) => message === '[apply-op] fan-out for the settled ops of a failing batch failed');
+        expect(fanOutFailures).toHaveLength(1);
+        const [fanOutFailure] = fanOutFailures;
+        if (!fanOutFailure) throw new Error('expected one fan-out failure');
+        expect(fanOutFailure[1]).toMatchObject({ err: expect.objectContaining({ message: 'fan-out broke' }) });
+    });
+
+    // Characterization, not a goal: the settled edit is announced with the failing batch and again
+    // with its retry, where it applies a second time (same `updatedTs`, and a tie goes to the
+    // incoming op). The second Google update repeats the first, so the event ends the same.
+    it('pushes a settled edit to Google twice when the batch is retried', async () => {
+        await itemsDAO.insertOne(linked());
+        await itemsDAO.insertOne(calendarItem({ _id: 'item-failing', status: 'inbox' }));
+        const google = fakeGoogle();
+        google.firstUpdate.answer();
+        const failsForOneRow = itemsDAO.replaceWhere.bind(itemsDAO);
+        vi.spyOn(itemsDAO, 'replaceWhere').mockImplementation(async (...args) => {
+            const [filter] = args;
+            if (filter._id === 'item-failing') {
+                throw new Error('mongo went away');
+            }
+            return await failsForOneRow(...args);
+        });
+        const batch = [
+            updateOp(linked({ title: 'Edited', updatedTs: secondsAgo(2) })),
+            updateOp(calendarItem({ _id: 'item-failing', status: 'inbox', title: 'Never lands', updatedTs: secondsAgo(1) })),
+        ];
+
+        await expect(applyAndPublishOperations(USER, batch, DEVICE)).rejects.toThrow('mongo went away');
+        await vi.waitFor(() => expect(google.started).toEqual(['Edited']));
+
+        vi.mocked(itemsDAO.replaceWhere).mockRestore();
+        await applyAndPublishOperations(USER, batch, DEVICE);
+
+        await vi.waitFor(() => expect(google.started).toEqual(['Edited', 'Edited']));
+        expect(google.titleOnGoogle.get(EVENT_ID)).toBe('Edited');
     });
 });

@@ -12,10 +12,13 @@ import type { SyncOperation } from '../types/MyDB';
  * never records (so never echoes) stops holding its entity back after the TTL, so a genuine
  * re-create is not blocked for the life of the tab.
  *
- * Known residual: the map is per context. A delete the Service Worker pushes (Background Sync) is
- * unknown to the tab, so a tab pull fetched before that push and applied after it can still
- * resurrect the row until the next pull re-delivers the delete. Rare — it needs the SW to flush
- * while a tab pull is in flight.
+ * Known residual: the map is per context, in both directions. A delete the Service Worker pushes
+ * (Background Sync) is unknown to the tab, and a delete a tab pushed is unknown to the Service
+ * Worker and to other tabs once its op has left the queue. A pull one context fetched before the
+ * other's delete reached the server, and applied after it, resurrects the row until the next pull
+ * re-delivers the delete. The Service Worker refreshes every account, so its pulls are frequent.
+ * Sharing the map needs an IndexedDB store; docs/plans/sync-convergence.md (Phase 1, known gap 2)
+ * leaves the repair to the healer.
  */
 const UNCONFIRMED_DELETE_TTL_MS = 2 * 60 * 1000;
 const pushedAtByEntity = new Map<string, number>();

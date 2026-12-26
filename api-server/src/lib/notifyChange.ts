@@ -1,5 +1,5 @@
-import type { OperationInterface } from '../types/entities.js';
-import { buildCalendarProvider } from './buildCalendarProvider.js';
+import type { CalendarIntegrationInterface, OperationInterface } from '../types/entities.js';
+import { buildCalendarProvider, GCAL_PUSH_REQUEST_TIMEOUT_MS } from './buildCalendarProvider.js';
 import { maybePushToGCal } from './calendarPushback.js';
 import { KeyedMutex } from './keyedMutex.js';
 import { notifyUserViaSse } from './sseConnections.js';
@@ -85,6 +85,15 @@ export async function notifyChange(op: OperationInterface, opts: NotifyChangeOpt
 const gcalPushesPerRow = new KeyedMutex();
 
 /**
+ * The provider of a queued push. Its HTTP client cuts each request off after the timeout and tears
+ * it down, so a stalled request ends as an ordinary push failure (a retryable Sync issue). A timer
+ * around the push instead would free the row's queue with the request still on its way to Google.
+ */
+function buildQueuedPushProvider(integration: CalendarIntegrationInterface, userId: string) {
+    return buildCalendarProvider(integration, userId, { requestTimeoutMs: GCAL_PUSH_REQUEST_TIMEOUT_MS });
+}
+
+/**
  * The GCal leg, fire-and-forget. Ops the push recorded server-side (the link stamp after a Google
  * create) get their own fan-out — to EVERY device, the originating one included: it is a different
  * op than the one that device pushed, so the own-echo rule does not apply, and without it the
@@ -95,7 +104,7 @@ function pushToGCalAndFanOutRecordedOps(op: OperationInterface): void {
     // The place in the row's queue is taken synchronously, here: callers reach this in apply order.
     // A push that throws does not hold up the next one (the mutex runs it regardless).
     void gcalPushesPerRow
-        .withLock(`${op.user}:${op.entityType}:${op.entityId}`, () => maybePushToGCal(op, buildCalendarProvider))
+        .withLock(`${op.user}:${op.entityType}:${op.entityId}`, () => maybePushToGCal(op, buildQueuedPushProvider))
         .then((recordedOps) => notifyChanges(recordedOps, { suppressGCalPushback: true }))
         .catch((err) => {
             console.error('[notify-change] gcal pushback failed', { opId: op._id, opType: op.opType, err });

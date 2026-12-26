@@ -403,18 +403,37 @@ function optionalField<K extends string, V>(key: K, value: V | undefined): Recor
     return value === undefined ? {} : ({ [key]: value } as Record<K, V>);
 }
 
+export interface GoogleProviderOptions {
+    /**
+     * Cuts off each HTTP request to Google after this long. The HTTP client aborts the request
+     * itself (the connection is torn down), unlike a timer around the call, which would leave the
+     * request running and free to land later. One provider call can still take a multiple of it:
+     * the client retries an idempotent request (GET, DELETE) that timed out, up to three times.
+     * Unset: no limit.
+     */
+    requestTimeoutMs?: number;
+}
+
 export class GoogleCalendarProvider implements CalendarProvider {
     private readonly auth: InstanceType<typeof google.auth.OAuth2>;
     // Per-instance cache for the authenticated account's email. Resolved on first RSVP/lookup and
     // reused for the lifetime of the provider (one request) so we don't issue a userinfo call per RSVP.
     private myEmail?: string;
 
-    constructor(integration: CalendarIntegrationInterface, onTokenRefresh?: (accessToken: string, refreshToken: string, expiry: string) => Promise<void>) {
-        const oauth2 = new google.auth.OAuth2(
-            process.env.GOOGLE_OAUTH_APP_CLIENT_ID,
-            process.env.GOOGLE_OAUTH_APP_CLIENT_SECRET,
-            `${process.env.BETTER_AUTH_URL ?? 'http://localhost:4000'}/calendar/auth/google/callback`,
-        );
+    constructor(
+        integration: CalendarIntegrationInterface,
+        onTokenRefresh?: (accessToken: string, refreshToken: string, expiry: string) => Promise<void>,
+        options: GoogleProviderOptions = {},
+    ) {
+        const { GOOGLE_OAUTH_APP_CLIENT_ID: clientId, GOOGLE_OAUTH_APP_CLIENT_SECRET: clientSecret } = process.env;
+        const oauth2 = new google.auth.OAuth2({
+            ...(clientId !== undefined ? { clientId } : {}),
+            ...(clientSecret !== undefined ? { clientSecret } : {}),
+            redirectUri: `${process.env.BETTER_AUTH_URL ?? 'http://localhost:4000'}/calendar/auth/google/callback`,
+            // On the auth client's transport, so the Calendar calls AND the token refresh in front of
+            // them inherit it.
+            ...(options.requestTimeoutMs !== undefined ? { transporterOptions: { timeout: options.requestTimeoutMs } } : {}),
+        });
         oauth2.setCredentials({
             access_token: integration.accessToken,
             refresh_token: integration.refreshToken,

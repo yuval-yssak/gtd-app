@@ -548,6 +548,7 @@ It also ranks the **open lists** that gained a manual order (Inbox, Someday / Ma
 - **SSE is single-process:** The connection registry is in-memory. Scaling to multiple instances requires a shared pub/sub layer (e.g. Redis).
 - **`skipLibCheck: true`** in tsconfig — required because Better Auth's `.d.mts` files have unresolved Bun/Cloudflare/Zod type dependencies.
 - **`noPropertyAccessFromIndexSignature`** — add new env vars to `src/env.d.ts` to use dot notation on `process.env`. Never use bracket notation.
+- **A queued Google push cannot hang.** Each of its HTTP requests is aborted after 20 s (`GCAL_PUSH_REQUEST_TIMEOUT_MS`) and the push then shows in the SyncIssuesPanel as a retryable issue. If Google had already created the event, the next push of the row relinks it (same deterministic id) and brings it up to date.
 - **Calendar pushback is fire-and-forget** — it never blocks the sync response. Provider errors land on the op as `syncFailed` + `failureReason` and show in the SyncIssuesPanel; a push skipped because the integration is `suspended`/`revoked` is logged only (`grep 'skipping suspended integration'`), so check server logs when done/trash markers made around an auth failure are missing on Google.
 - **Operation purging** — once ops are purged, a device that hasn't synced must use `/sync/bootstrap` instead of `/sync/pull`. The server handles this transparently.
 - **Token encryption key rotation** — changing `CALENDAR_ENCRYPTION_KEY` invalidates all stored OAuth tokens. Users would need to re-authorize their calendar integrations.
