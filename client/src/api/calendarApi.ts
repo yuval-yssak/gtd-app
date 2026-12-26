@@ -42,8 +42,10 @@ async function apiFetch(path: string, init: RequestInit & { deadlineMs?: number 
     return response;
 }
 
-export async function listIntegrations(): Promise<CalendarIntegration[]> {
-    const res = await apiFetch('/calendar/integrations');
+/** `userId` names the account to list for — any signed in on this device; without it, the session's. */
+export async function listIntegrations(userId?: string, { deadlineMs }: { deadlineMs?: number } = {}): Promise<CalendarIntegration[]> {
+    const query = userId ? `?${new URLSearchParams({ expectUserId: userId })}` : '';
+    const res = await apiFetch(`/calendar/integrations${query}`, deadlineMs === undefined ? {} : { deadlineMs });
     return res.json();
 }
 
@@ -59,6 +61,23 @@ export async function linkRoutine(integrationId: string, routineId: string): Pro
 
 export async function syncIntegration(integrationId: string): Promise<void> {
     await apiFetch(`/calendar/integrations/${integrationId}/sync`, { method: 'POST' });
+}
+
+/** `background`: an app opening or resuming, which the server skips after a recent run. `user`: always runs. */
+export type CalendarSyncTrigger = 'user' | 'background';
+
+const LIST_DEADLINE_MS = 30_000;
+/** Just over the server's own 300 s request limit: a run that is still working is never cut off. */
+const SYNC_DEADLINE_MS = 310_000;
+
+/** Syncs every calendar integration of one account, whichever account the session cookie points at. Never rejects. */
+export async function syncAccountCalendars(userId: string, trigger: CalendarSyncTrigger): Promise<void> {
+    const integrations = await listIntegrations(userId, { deadlineMs: LIST_DEADLINE_MS }).catch(() => []);
+    const query = new URLSearchParams({ expectUserId: userId, trigger });
+    // Settled, not all-or-nothing: one calendar failing must not hide the others.
+    await Promise.allSettled(
+        integrations.map(({ _id }) => apiFetch(`/calendar/integrations/${_id}/sync?${query}`, { method: 'POST', deadlineMs: SYNC_DEADLINE_MS })),
+    );
 }
 
 /** Per-category counts returned by the server's stranded-marker relink sweep. */

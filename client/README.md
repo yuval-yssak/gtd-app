@@ -168,7 +168,7 @@ await refreshItems();                       // re-reads IDB into React state
 1. **`beforeLoad`** — checks for a cached account in IDB. If online and no session, redirects to `/login`. Offline users with a cached account pass through.
 2. **`useEffect` on mount:**
    - `loadAll()` — reads items, workContexts, people from IDB (instant)
-   - If online: `syncAndRefresh()` — flush queue, bootstrap if needed, pull new ops
+   - If online: a quick refresh pulls every account at once and repaints as each lands; the full sync (flush queue, bootstrap if needed, pull) and then the calendar sync follow behind it
    - Opens SSE connection
    - Registers Web Push subscription
 
@@ -194,8 +194,8 @@ All entity stores index by `userId` so a single database supports multiple OAuth
 ### Three Sync Channels
 
 1. **Sync Queue** — every mutation queues a `SyncOperation` in IDB. Flushed to the server when online.
-2. **SSE** — `EventSource` listens for changes from other devices. Triggers `syncAndRefresh()`.
-3. **Web Push** — Service Worker receives push notifications when the tab is closed, pulls updates into IDB in the background.
+2. **SSE** — `EventSource` listens for changes from other devices. Triggers a pull for the account that changed.
+3. **Web Push** — Service Worker receives push notifications when the tab is closed, pulls every account's updates into IDB in the background, so the next open starts fresh.
 
 ### Offline Queue Coalescing
 

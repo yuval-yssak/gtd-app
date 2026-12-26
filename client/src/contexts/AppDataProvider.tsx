@@ -13,18 +13,20 @@ import {
     useState,
     useSyncExternalStore,
 } from 'react';
-import { listIntegrations, syncIntegration } from '../api/calendarApi';
+import { type CalendarSyncTrigger, syncAccountCalendars } from '../api/calendarApi';
 import { BootstrapRequiredError, SyncAuthError } from '../api/syncClient';
 import { AppResourceProvider, useAppResource } from '../data/AppResourceProvider';
 import { triggerAppResourceRefresh } from '../data/appResource';
 import { getInitialAuthBundle } from '../data/initialAuthBundle';
 import { getActiveAccount, getLoggedInAccounts, getLoggedInUserIds, upsertAccount } from '../db/accountHelpers';
+import { syncAnnouncedAccount } from '../db/announcedAccountSync';
 import { getOrCreateDeviceId } from '../db/deviceId';
 import { evaporateUserAndRecoverGated } from '../db/evaporateUser';
-import { reconcileActiveSessionCookie, syncAllLoggedInUsers, syncSingleUser, withAccountSession } from '../db/multiUserSync';
+import { reconcileActiveSessionCookie, syncAllLoggedInUsers, withAccountSession } from '../db/multiUserSync';
 import { registerPushSubscriptionIfPermitted } from '../db/pushSubscription';
+import { refreshAccountsFromServer } from '../db/refreshAccounts';
 import { areLiveChannelsUp, closeSseConnections, openSseConnections, reopenSseConnections } from '../db/sseClient';
-import { flushSyncQueue, pullFromServer } from '../db/syncHelpers';
+import { flushSyncQueue } from '../db/syncHelpers';
 import { recoverFromBootstrapRequired } from '../db/syncRecovery';
 import { syncThenSeedRoutines } from '../db/syncThenSeedRoutines';
 import { refreshCalendarOptions } from '../hooks/useCalendarOptions';
@@ -35,6 +37,7 @@ import { authClient } from '../lib/authClient';
 import { coalesceAsync } from '../lib/coalesceAsync';
 import { areAccountsCaughtUp, nextSyncAction } from '../lib/connectionSupervisor';
 import { isBrowserOffline } from '../lib/onlineStatus';
+import { trackRefresh } from '../lib/refreshStatus';
 import { logSyncFailure } from '../lib/syncFailureLog';
 import { forgetNetworkVerification, isVerifiedWithNetwork } from '../lib/syncFreshness';
 import { shouldRaiseInitialSync } from '../lib/syncIndicators';
@@ -52,7 +55,7 @@ import type {
 } from '../types/MyDB';
 import { ACCOUNT_EVAPORATED_EVENT, type AccountEvaporatedDetail, subscribeToEvaporationBroadcast } from './accountEvaporatedEvents';
 import { type ReloadDestination, refreshAfterAccountEvaporation, reloadIfTabAccountGone, shouldReloadOnEvaporation } from './accountEvaporatedRecovery';
-import { clearAccountReauthAfterSuccessfulSync, dispatchAccountNeedsReauth, isAccountFlaggedForReauth } from './accountReauthEvents';
+import { dispatchAccountNeedsReauth, isAccountFlaggedForReauth } from './accountReauthEvents';
 import { filterOutHiddenAccounts, getHiddenAccountIds, subscribeHiddenAccounts } from './hiddenAccounts';
 import { applyOverrideToItem, applyOverrideToRoutine, usePendingReassignMaps } from './PendingReassignProvider';
 import { dispatchSyncIssuesRefresh } from './syncIssuesEvents';
@@ -145,14 +148,6 @@ export function useAppData(): AppData {
     return useContext(AppDataContext);
 }
 
-async function syncCalendarIntegrationsForActiveSession(): Promise<void> {
-    // Reads through the active Better Auth session — the caller (multiUserSync) pivots the active
-    // session per user, so this implicitly scopes the listed integrations to that user.
-    const integrations = await listIntegrations().catch(() => []);
-    // Fire-and-forget each integration — a single calendar failure shouldn't block the rest.
-    await Promise.allSettled(integrations.map((i) => syncIntegration(i._id)));
-}
-
 interface AuthBundle {
     account: StoredAccount | null;
     loggedInAccounts: StoredAccount[];
@@ -186,9 +181,8 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
     // cursor yet (first launch on this device), and cleared once the first sync settles. Returning
     // devices already have cached items + a cursor, so they never see the skeleton.
     const [isInitialSyncing, setIsInitialSyncing] = useState(false);
-    // Raised around syncCalendarIntegrationsForActiveSession so the calendar + routines pages can
-    // show a "Syncing calendar…" chip. Independent of isInitialSyncing — a GCal sync runs on every
-    // syncAndRefresh, not just the first.
+    // Raised around syncCalendars so the calendar + routines pages can show a "Syncing calendar…"
+    // chip. Independent of isInitialSyncing — a GCal sync follows every full sync, not just the first.
     const [isCalendarSyncing, setIsCalendarSyncing] = useState(false);
     const isOnline = useOnline();
     const isFirstOnlineRender = useRef(true); // Skips the first render of the isOnline effect — the connection supervisor handles mount
@@ -272,9 +266,14 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
     // flag ensures a follow-up sync runs after the current one finishes. Without it, the
     // incoming event would be silently dropped and the user wouldn't see the update.
     const syncRequestedWhileBusy = useRef(false);
-    // Set once a full sync (flush, pull, calendar sync, routine seeding) has succeeded in this page
-    // session. Until then the connection supervisor retries the full sync, not just a catch-up pull.
+    // Calendar sync passes in flight; the "Syncing calendar…" chip is up while there is any.
+    const calendarSyncsInFlightRef = useRef(0);
+    // Whether the latest full sync (flush, pull, routine seeding) succeeded. Until it did the
+    // connection supervisor retries the full sync, not just a catch-up pull: the quick refresh can
+    // have pulled every account while the user's own changes still failed to go out.
     const hasFullSyncSucceededRef = useRef(false);
+    // Wakes the connection supervisor's retries; assigned once its hook has run, below.
+    const ensureRepairingRef = useRef<() => void>(() => {});
     // True while a catch-up pull pass runs (a live channel's first open, an SSE update mid-sync). The
     // supervisor starts no second orchestrator pass meanwhile — see nextSyncAction.
     const isCatchingUpRef = useRef(false);
@@ -310,6 +309,46 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         [db],
     );
 
+    // Fresh data on screen as fast as the network allows: one pull per account, all at once, each
+    // painted as it lands. Runs beside the full sync, which takes seconds to work through the
+    // accounts one by one and would otherwise be the first thing to repaint.
+    const refreshNow = useCallback(
+        () =>
+            trackRefresh(
+                refreshAccountsFromServer(db, () => {
+                    if (!unmountedRef.current) {
+                        triggerAppResourceRefresh('all');
+                    }
+                }),
+            ).catch((err) => console.error('[refresh] could not read the accounts to refresh', { err })),
+        [db],
+    );
+
+    // Google Calendar sync for every account. Never awaited by a sync pass: one run takes seconds to
+    // minutes, and whatever it changes reaches this device as ordinary ops (the server announces them).
+    const syncCalendars = useCallback(
+        async (trigger: CalendarSyncTrigger) => {
+            if (trigger === 'background' && calendarSyncsInFlightRef.current > 0) {
+                return;
+            }
+            calendarSyncsInFlightRef.current += 1;
+            setIsCalendarSyncing(true);
+            try {
+                const userIds = loggedInUserIdsRef.current.filter((userId) => !isAccountFlaggedForReauth(userId));
+                await Promise.all(userIds.map((userId) => syncAccountCalendars(userId, trigger)));
+            } finally {
+                calendarSyncsInFlightRef.current -= 1;
+                if (!unmountedRef.current && calendarSyncsInFlightRef.current === 0) {
+                    setIsCalendarSyncing(false);
+                    // The run repairs failed pushes, or finds new ones, and can change the calendar list.
+                    dispatchSyncIssuesRefresh();
+                    void refreshCalendarOptions(db);
+                }
+            }
+        },
+        [db],
+    );
+
     // Extracted so both the mount effect and the isOnline effect can call it.
     // One deps object for every "this tab's boot account is gone" reload decision (boot sync,
     // post-sync check, cross-tab evaporation). `account` is the sticky boot-time account.
@@ -318,96 +357,107 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         [db, account],
     );
 
-    const syncAndRefresh = useCallback(async () => {
+    const runFullSync = useCallback(
+        async (calendarTrigger: CalendarSyncTrigger) => {
+            if (isSyncingRef.current) {
+                syncRequestedWhileBusy.current = true;
+                // The running pass may be a background one, whose calendar sync the server can skip.
+                if (calendarTrigger === 'user') {
+                    void syncCalendars('user');
+                }
+                return;
+            }
+            isSyncingRef.current = true;
+            hasFullSyncSucceededRef.current = false;
+            try {
+                const acct = await getActiveAccount(db);
+                if (!acct) {
+                    // No active pointer. With survivors present this is another tab mid-evaporation (it
+                    // moves the pointer, then broadcasts) — its broadcast will route us, so don't race it.
+                    // With nobody left, every live signal was missed and only /login makes sense.
+                    await reloadIfTabAccountGone({ ...tabAccountGoneDeps, onlyWhenNoneRemain: true });
+                    return;
+                }
+                // Multi-account orchestrator: pivots active session per logged-in user, flushes that
+                // user's queue, pulls (or bootstraps), and finally materializes the active account's
+                // startDate-due routines so the user sees today's first occurrence without waiting for
+                // the next disposal event (skipped when the active account's own pass did not sync — a
+                // stale view would seed a duplicate).
+                const { navigated } = await syncThenSeedRoutines(db, acct.id);
+                if (navigated) {
+                    // An evaporation already set location.href (to / or /login). Anything below — the
+                    // missing-account check included — would override that navigation.
+                    return;
+                }
+
+                // Guard after the async work — component may have unmounted while awaiting network.
+                if (unmountedRef.current) {
+                    return;
+                }
+                // This tab's boot-time account was removed from IDB by another tab (deleted server-side,
+                // or signed out there) and every live signal was missed — reload onto whatever is active.
+                if (await reloadIfTabAccountGone(tabAccountGoneDeps)) {
+                    return;
+                }
+                hasFullSyncSucceededRef.current = true;
+                triggerAppResourceRefresh('all');
+                // Tell the SyncIssuesPanel to re-poll. Every sync round-trip is a candidate for new
+                // failed ops (server-side rsvp replay marks `syncFailed` during the pushback step).
+                dispatchSyncIssuesRefresh();
+                // Background only — the editors read the stored list. Calendars connected or toggled
+                // elsewhere reach this device on the same cadence as entity changes (boot, reconnect,
+                // resume, push).
+                void refreshCalendarOptions(db);
+                void syncCalendars(calendarTrigger);
+            } catch (err) {
+                ensureRepairingRef.current();
+                throw err;
+            } finally {
+                isSyncingRef.current = false;
+                if (!unmountedRef.current) {
+                    // The first sync (bootstrap or pull) has now populated IDB — drop the skeleton. No-op on
+                    // every later sync since it is only raised at mount on a cursor-less first launch.
+                    setIsInitialSyncing(false);
+                }
+                if (syncRequestedWhileBusy.current) {
+                    syncRequestedWhileBusy.current = false;
+                    void runCatchUpPull();
+                }
+            }
+        },
+        [db, runCatchUpPull, syncCalendars, tabAccountGoneDeps],
+    );
+
+    // What pages call after an action whose calendar effects the user expects now.
+    const syncAndRefresh = useCallback(() => runFullSync('user'), [runFullSync]);
+
+    // Asks for a catch-up pull: a channel (re)connected and missed broadcasts while down, or the retrier
+    // found the device still behind. Never a per-channel sync — a pass already running owns the
+    // catch-up (and its session pivots), and otherwise concurrent requests share one coalesced pull.
+    const requestCatchUpPull = useCallback(() => {
         if (isSyncingRef.current) {
             syncRequestedWhileBusy.current = true;
             return;
         }
-        isSyncingRef.current = true;
-        // Wrap the whole orchestrator (not the per-user onUserSynced hook) so the calendar chip
-        // doesn't flicker off-then-on between accounts on a multi-account device. The chip is "on"
-        // for the full sync, which the "Syncing calendar…" label still reads correctly.
-        setIsCalendarSyncing(true);
-        try {
-            const acct = await getActiveAccount(db);
-            if (!acct) {
-                // No active pointer. With survivors present this is another tab mid-evaporation (it
-                // moves the pointer, then broadcasts) — its broadcast will route us, so don't race it.
-                // With nobody left, every live signal was missed and only /login makes sense.
-                await reloadIfTabAccountGone({ ...tabAccountGoneDeps, onlyWhenNoneRemain: true });
-                return;
-            }
-            // Multi-account orchestrator: pivots active session per logged-in user, flushes that
-            // user's queue, pulls (or bootstraps), then runs that user's calendar integrations —
-            // and finally materializes the active account's startDate-due routines so the user sees
-            // today's first occurrence without waiting for the next disposal event (skipped when the
-            // active account's own pass did not sync — a stale view would seed a duplicate).
-            const { navigated } = await syncThenSeedRoutines(db, acct.id, async () => syncCalendarIntegrationsForActiveSession());
-            if (navigated) {
-                // An evaporation already set location.href (to / or /login). Anything below — the
-                // missing-account check included — would override that navigation.
-                return;
-            }
-
-            // Guard after the async work — component may have unmounted while awaiting network.
-            if (unmountedRef.current) {
-                return;
-            }
-            // This tab's boot-time account was removed from IDB by another tab (deleted server-side,
-            // or signed out there) and every live signal was missed — reload onto whatever is active.
-            if (await reloadIfTabAccountGone(tabAccountGoneDeps)) {
-                return;
-            }
-            hasFullSyncSucceededRef.current = true;
-            triggerAppResourceRefresh('all');
-            // Tell the SyncIssuesPanel to re-poll. Every sync round-trip is a candidate for new
-            // failed ops (server-side rsvp replay marks `syncFailed` during the pushback step).
-            dispatchSyncIssuesRefresh();
-            // Background only — the editors read the stored list. Calendars connected or toggled
-            // elsewhere reach this device on the same cadence as entity changes (boot, reconnect,
-            // resume, push).
-            void refreshCalendarOptions(db);
-        } finally {
-            isSyncingRef.current = false;
-            if (!unmountedRef.current) {
-                setIsCalendarSyncing(false);
-                // The first sync (bootstrap or pull) has now populated IDB — drop the skeleton. No-op on
-                // every later sync since it is only raised at mount on a cursor-less first launch.
-                setIsInitialSyncing(false);
-            }
-            if (syncRequestedWhileBusy.current) {
-                syncRequestedWhileBusy.current = false;
-                void runCatchUpPull();
-            }
+        // Until the latest full sync has succeeded, the supervisor is about to run (or retry) it, and
+        // it pulls everything a catch-up would. A catch-up now would only start a second orchestrator
+        // pass beside it — and delay the full sync, which alone runs the calendar sync and routines.
+        if (!hasFullSyncSucceededRef.current) {
+            return;
         }
-    }, [db, runCatchUpPull, tabAccountGoneDeps]);
+        void runCatchUpPull();
+    }, [runCatchUpPull]);
 
-    // SSE callback receives the userId of the channel that fired. We trigger a per-user pull only —
-    // re-syncing every account on every event would multiply network round-trips by N for no
-    // benefit, since changes on user A's channel can't affect user B's data.
-    //
-    // Important: the per-user pull MUST run under that user's active Better Auth session so the
-    // server returns ops for that user. When the fired channel matches the active session, we
-    // pull directly. When it doesn't, we use `syncSingleUser` to pivot/flush/pull/restore for just
-    // that one user — far cheaper than `syncAllLoggedInUsers` which would re-run every account.
+    // SSE callback receives the userId of the channel that fired. Only that account syncs — re-syncing
+    // every account on every event would multiply network round-trips by N for no benefit, since
+    // changes on user A's channel can't affect user B's data.
     const onSseUpdateForUser = useCallback(
         (userId: string) => {
             void (async () => {
                 try {
-                    const activeAcct = await getActiveAccount(db);
-                    if (activeAcct?.id === userId) {
-                        // Snapshot BEFORE the pass — a success may only clear a reauth flag that
-                        // predates it; a flag raised mid-pass reports a new failure and must survive.
-                        const wasFlaggedBeforePass = isAccountFlaggedForReauth(userId);
-                        await flushSyncQueue(db, { userIdFilter: userId });
-                        await pullFromServer(db, userId);
-                        // This branch bypasses syncOneUser, so it must clear a stale reauth flag
-                        // itself when the pass proves the session works again.
-                        if (wasFlaggedBeforePass) {
-                            clearAccountReauthAfterSuccessfulSync(userId);
-                        }
-                    } else {
-                        await syncSingleUser(db, userId);
+                    if ((await syncAnnouncedAccount(db, userId)) === 'awaitsBootstrap') {
+                        requestCatchUpPull();
+                        return;
                     }
                     if (unmountedRef.current) return;
                     triggerAppResourceRefresh('all');
@@ -428,7 +478,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
                 }
             })();
         },
-        [db],
+        [db, requestCatchUpPull],
     );
 
     // The server announces a deleted account on its own SSE channel (and then closes it). Evaporate
@@ -443,22 +493,6 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         [db],
     );
 
-    // Asks for a catch-up pull: a channel (re)connected and missed broadcasts while down, or the retrier
-    // found the device still behind. Never a per-channel sync — a pass already running owns the
-    // catch-up (and its session pivots), and otherwise concurrent requests share one coalesced pull.
-    const requestCatchUpPull = useCallback(() => {
-        if (isSyncingRef.current) {
-            syncRequestedWhileBusy.current = true;
-            return;
-        }
-        // Before the first full sync has succeeded, the supervisor is about to run (or retry) it, and
-        // it pulls everything a catch-up would. A catch-up now would only start a second orchestrator
-        // pass beside it — and delay the full sync, which alone runs the calendar sync and routines.
-        if (!hasFullSyncSucceededRef.current) {
-            return;
-        }
-        void runCatchUpPull();
-    }, [runCatchUpPull]);
     const onSseConnected = requestCatchUpPull;
 
     // One handlers object per channel set — the device id is only known asynchronously at each
@@ -469,20 +503,19 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
     );
 
     // When the SW handles a push event it updates IndexedDB and then messages open tabs.
-    // Without this listener the tab only sees fresh data after the next mount. The SW also
+    // Without this listener the tab only sees fresh data after the next mount. Re-reading is enough —
+    // what the SW failed to pull reaches an open tab over SSE — and a network pass per tab per push adds up. The SW also
     // messages 'account-needs-reauth' when its background pull/flush hits a 401 — the SW has no
     // `window` to call dispatchAccountNeedsReauth itself (see serviceWorker.ts).
-    const onSwMessage = useCallback(
-        (event: MessageEvent) => {
-            const data = event.data as { type?: unknown; userId?: unknown } | undefined;
-            if (data?.type === 'sync-complete') {
-                syncAndRefresh().catch((err) => console.error('[sw-push] sync failed:', err));
-            } else if (data?.type === 'account-needs-reauth' && typeof data.userId === 'string') {
-                dispatchAccountNeedsReauth(data.userId);
-            }
-        },
-        [syncAndRefresh],
-    );
+    const onSwMessage = useCallback((event: MessageEvent) => {
+        const data = event.data as { type?: unknown; userId?: unknown } | undefined;
+        if (data?.type === 'sync-complete') {
+            triggerAppResourceRefresh('all');
+            dispatchSyncIssuesRefresh();
+        } else if (data?.type === 'account-needs-reauth' && typeof data.userId === 'string') {
+            dispatchAccountNeedsReauth(data.userId);
+        }
+    }, []);
 
     // No cursor for the active account ⇒ a first-time bootstrap is coming (the ~20s empty window), so
     // the skeleton/chip goes up at mount, before the supervisor starts the full sync that bootstraps
@@ -500,7 +533,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
 
     // The full sync the supervisor runs until one succeeds: at boot, and again after a failed one.
     // The session cookie was already aligned by the supervisor's preceding step.
-    const startFullSync = useCallback(() => syncAndRefresh(), [syncAndRefresh]);
+    const startFullSync = useCallback(() => runFullSync('background'), [runFullSync]);
 
     const isEveryAccountCaughtUp = useCallback(
         () => areAccountsCaughtUp(loggedInUserIdsRef.current, { isVerified: isVerifiedWithNetwork, needsReauth: isAccountFlaggedForReauth }),
@@ -515,7 +548,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
     // Connecting to the server is a set of steps the supervisor keeps repairing while online, rather
     // than a one-shot boot chain: a step that fails on a spotty network is retried, and never stops
     // the steps after it (lib/connectionSupervisor.ts).
-    useConnectionSupervisor(isOnline && Boolean(initial.account), {
+    const ensureRepairing = useConnectionSupervisor(isOnline && Boolean(initial.account), {
         ensureLiveChannels: async () => {
             const deviceId = await getOrCreateDeviceId(db);
             // A pass still running when the network dropped must not reopen what the offline effect closed.
@@ -549,6 +582,10 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         },
         isCaughtUp: () => hasFullSyncSucceededRef.current && isEveryAccountCaughtUp(),
     });
+
+    useEffect(() => {
+        ensureRepairingRef.current = ensureRepairing;
+    }, [ensureRepairing]);
 
     const refreshAccounts = useCallback(async () => {
         await refreshAccountsInternal();
@@ -620,6 +657,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         if (initial.account && navigator.onLine) {
             // Background only: a device with an empty calendar store gets its list without waiting
             // for the supervisor's first sync. Connecting itself is the supervisor's job (below).
+            void refreshNow();
             void refreshCalendarOptions(db);
             void raiseInitialSyncIfNoCursor(initial.account.id);
         }
@@ -629,7 +667,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
             closeSseConnections();
             navigator.serviceWorker?.removeEventListener('message', onSwMessage);
         };
-    }, [initial.account, onSwMessage, db, raiseInitialSyncIfNoCursor]);
+    }, [initial.account, onSwMessage, db, raiseInitialSyncIfNoCursor, refreshNow]);
 
     /**
      * Online/offline effect: when the device comes back online, aligns the cookie, flushes the sync
@@ -674,7 +712,8 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
             });
             // Live channels and push re-registration are the connection supervisor's, which repairs on
             // every return online.
-            syncAndRefresh().catch((err) => console.error('[online] sync failed:', err));
+            void refreshNow();
+            runFullSync('background').catch((err) => console.error('[online] sync failed:', err));
         } else {
             // Close every SSE channel; they'll be re-opened when online fires
             closeSseConnections();
@@ -685,7 +724,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
         // for Strict Mode remounts. If this effect returned a cleanup that also reset it, the
         // offline→online transition would set the flag back to true (via the offline run's
         // cleanup), making the online run skip entirely — silently dropping the reconnect flush.
-    }, [isOnline, db, syncAndRefresh, sseHandlersFor]);
+    }, [isOnline, db, runFullSync, refreshNow, sseHandlersFor]);
 
     // Resume trigger: an installed PWA (iOS especially) is frozen while backgrounded and comes back
     // with no sync of any kind. Boot only fires on a cold launch, `online` never fires because the
@@ -699,12 +738,16 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
             if (isAwayLongEnoughToDoubtData(awayMs)) {
                 forgetNetworkVerification();
             }
+            // The Service Worker may have pulled into IndexedDB while the page was frozen: show that at
+            // once, before anything is asked of the network.
+            triggerAppResourceRefresh('all');
             if (isBrowserOffline()) {
-                // Nothing to do while offline, and the isOnline effect already owns the reconnect
+                // Nothing more to do while offline, and the isOnline effect already owns the reconnect
                 // for the moment connectivity returns. A resume that finds the device offline is
                 // therefore a no-op by design, not a dropped sync.
                 return;
             }
+            void refreshNow();
             // Unconditional reopen: a socket frozen with the web view can report OPEN while being
             // attached to a connection the OS already dropped, so its readyState proves nothing.
             getOrCreateDeviceId(db)
@@ -717,16 +760,16 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
                     reopenSseConnections(sseHandlersFor(deviceId), loggedInUserIdsRef.current);
                 })
                 .catch((err) => console.error('[resume] sse reopen failed:', err));
-            // Routed through syncAndRefresh (not a direct pull) so the multi-account session pivot,
-            // the session gate and the per-account reauth/bootstrap recovery paths all still apply.
+            // The full sync follows for what the quick refresh leaves out: pushing the queue, and the
+            // per-account reauth and bootstrap recovery paths.
             // It self-serializes: a call landing mid-sync sets syncRequestedWhileBusy and returns.
-            syncAndRefresh().catch((err) => console.error('[resume] sync failed:', err));
+            runFullSync('background').catch((err) => console.error('[resume] sync failed:', err));
         });
         return () => {
             unmounted = true;
             stopListening();
         };
-    }, [db, syncAndRefresh, sseHandlersFor]);
+    }, [db, runFullSync, refreshNow, sseHandlersFor]);
 
     // An account was evaporated (deleted server-side) WITHOUT this tab navigating. Usually it was a
     // non-active account: refresh the account list and re-open SSE with the survivors. But it can
@@ -751,7 +794,11 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
                 isStillMounted: () => !unmounted,
                 isOnline: () => navigator.onLine,
                 reopenSse: (deviceId) => openSseConnections(sseHandlersFor(deviceId), loggedInUserIdsRef.current),
-                refreshResources: () => triggerAppResourceRefresh('all'),
+                refreshResources: () => {
+                    triggerAppResourceRefresh('all');
+                    // Also drops the gone account from the refresh status.
+                    void refreshNow();
+                },
             }).catch((err) => console.error('[evaporate] account refresh failed:', err));
         };
         const onSameTabEvent = (event: Event) => onAccountEvaporated((event as CustomEvent<AccountEvaporatedDetail>).detail.userId);
@@ -762,7 +809,7 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
             window.removeEventListener(ACCOUNT_EVAPORATED_EVENT, onSameTabEvent);
             unsubscribeBroadcast();
         };
-    }, [db, account, refreshAccountsInternal, sseHandlersFor, tabAccountGoneDeps]);
+    }, [db, account, refreshAccountsInternal, refreshNow, sseHandlersFor, tabAccountGoneDeps]);
 
     return (
         <AppResourceProvider db={db} userIds={loggedInUserIds}>

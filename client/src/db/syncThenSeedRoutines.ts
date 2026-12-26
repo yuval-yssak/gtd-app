@@ -8,12 +8,11 @@ import { materializePendingNextActionRoutines } from './routineItemHelpers';
  * only when that account's own pass synced. A skipped pass (expired session, reaped device) leaves
  * IDB stale, and seeding off a view that lacks the routine's open item mints a duplicate occurrence.
  */
-export async function syncThenSeedRoutines(db: IDBPDatabase<MyDB>, activeUserId: string, onUserSynced?: (userId: string) => Promise<void>) {
+export async function syncThenSeedRoutines(db: IDBPDatabase<MyDB>, activeUserId: string) {
     const syncedUserIds = new Set<string>();
     const result = await syncAllLoggedInUsers(db, {
-        onUserSynced: async (userId) => {
+        onUserSynced: (userId) => {
             syncedUserIds.add(userId);
-            await onUserSynced?.(userId);
         },
     });
     if (!result.navigated && syncedUserIds.has(activeUserId)) {

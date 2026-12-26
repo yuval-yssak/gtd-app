@@ -95,3 +95,5 @@
 - [Ended predicate includes split heads](project_ended_predicate_includes_split_heads.md) — split heads are 'ended' at once; unlocking Ends/resume on ended routines lets a head overlap its tail (dup items + GCal series).
 - [Reconnect reload clobbers optimistic save](project_reconnect_reload_clobbers_optimistic_save.md) — Settings preference hooks re-GET on online flip; account-only guard lets a stale GET overwrite an optimistic PUT.
 - [Legal copy names UI controls](project_legal_copy_names_ui_controls.md) — privacy policy quotes Settings labels (test-pinned); relabels skip it + api/docs "Settings → X" crumbs.
+- [Verified flag masks unflushed queue](project_shared_verification_flag_masks_unflushed_queue.md) — a pull beside the full sync marks accounts caught up, so a failed push is never retried; check what the gate serialized for free.
+- [Added query param defeats e2e glob](project_added_query_param_defeats_e2e_route_glob.md) — page.route globs match the query too; also "first N fail" budgets eaten by new parallel requests.

@@ -95,12 +95,22 @@ After bootstrap, incremental pulls start from that cursor, so no old ops are rep
 
 `db/sseClient.ts` holds a module-level `EventSource` singleton. `_authenticated.tsx` opens it when the device is online and closes it on unmount or offline.
 
-When another device pushes a change to the server, the server broadcasts an SSE message. The client's listener calls `syncAndRefresh()`:
+When another device pushes a change to the server, the server broadcasts an SSE message. The client's listener syncs just that account (`db/announcedAccountSync.ts`; one that never bootstrapped here waits for a sync pass instead):
 1. `flushSyncQueue()` — sends any locally queued ops first
 2. `pullFromServer()` — fetches ops newer than the cursor, applies to IDB (last-write-wins on `updatedTs`; a losing item snapshot still hands its server-owned calendar fields to the newer local row — same owner, same event only; `db/calendarLinkMerge.ts`)
 3. `refreshItems()` / `refreshPeople()` / etc. — re-reads IDB → React state
 
 EventSource reconnects automatically on error. A channel's first connect, and a reconnect after an outage longer than a scheduled stream rotation (`ROTATION_RECONNECT_WINDOW_MS`), fire `onConnected`, which runs one coalesced catch-up pull for all channels (deferred into the running pass's own catch-up when a sync is in flight) — a change broadcast while a channel was connecting reached no one, and the review-start brief sweep writes exactly in that window after a page load. **Be careful adding per-message refetches** — an SSE fan-out that triggers a per-tab pull that triggers another fetch has previously burned the Cloudflare Worker free-tier daily request limit from the user's own open tabs alone.
+
+### Opening and resuming
+
+Three passes, fastest first, so the screen never waits for slow work:
+
+1. **Quick refresh** (`db/refreshAccounts.ts`) — one `/sync/pull` per account, all at once, repainting as each lands. A pull names its account (`expectUserId`) and the server serves any account signed in on the device, so pulls take **neither the session gate nor a cookie pivot**. Bootstrap and push still need the pivot.
+2. **Full sync** (`runFullSync`) — account by account under the session gate: push the queue, pull or bootstrap, recovery paths, routine seeding. The supervisor retries it until the latest one succeeded, because the quick refresh can look current while a push still fails.
+3. **Calendar sync** (`syncCalendars`) — never awaited by the other two; a run can take minutes. Boot, resume and reconnect send `trigger=background`, which the server skips within 5 minutes of the last run; `syncAndRefresh()` (user actions) always runs.
+
+`lib/refreshStatus.ts` tracks the quick refresh for the phone top bar (`RefreshStatusLabel`): "Updating…", "Can't reach server", "Offline", and nothing once current.
 
 ### Account deletion (evaporation)
 
@@ -120,7 +130,9 @@ Rules that came out of review: never evaporate inside a sync pass (IDB's active 
 2. Call `PushManager.subscribe()` with the VAPID key
 3. `POST /push/subscribe` with the push endpoint + stable device ID
 4. Server stores subscription; on any push, broadcasts a Web Push notification
-5. `serviceWorker.ts` intercepts the `push` event and pulls in the background (`db/backgroundSync.ts`)
+5. `serviceWorker.ts` intercepts the `push` event and pulls **every** account in the background (`db/refreshAccounts.ts`), then tells open tabs to re-read IndexedDB
+
+The notification is shown whatever becomes of the pull: iOS cancels the subscription of an app whose push events show nothing.
 
 Degrades gracefully — returns early if the browser lacks Service Worker or PushManager support.
 
@@ -155,7 +167,7 @@ This layout route is the central orchestrator for all authenticated state.
 
 **On mount**:
 1. Reads entities from IDB and seeds React state (instant, no network)
-2. If online: `syncAndRefresh()` — flush queue, bootstrap if needed, pull new ops, refresh state
+2. If online: the quick refresh and, behind it, the full sync (see "Opening and resuming")
 3. Open SSE connection
 4. Register push subscription
 

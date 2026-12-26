@@ -447,18 +447,16 @@ async function readNextPushBatch(db: IDBPDatabase<MyDB>, options: FlushOptions):
 }
 
 /**
- * Throws if the active Better Auth session does not belong to `userId`. Per-user pulls and
- * bootstraps depend on the cookie pivot landing the request on the right server-side user — if
- * the active session is stale or belongs to a different account, the response would be attributed
- * to the wrong cursor and the wrong user's IDB rows. Used as a defensive guard inside `doPull` and
- * `bootstrapFromServer` so callers (orchestrator, SSE handler, devTools) cannot accidentally pull
- * for a user without first pivoting the session.
+ * Throws if the active Better Auth session does not belong to `userId`. A bootstrap is answered as
+ * whichever account the cookie points at, so the orchestrator must have pivoted there first; the
+ * server refuses a mismatch too (`expectUserId`), this catches a caller that forgot to pivot.
+ * Pulls need no such guard — the server serves them for the account they name.
  */
 async function assertActiveSessionMatches(db: IDBPDatabase<MyDB>, userId: string, callerName: string): Promise<void> {
     const active = await getActiveAccount(db);
     if (!active || active.id !== userId) {
         throw new Error(
-            `${callerName}: active Better Auth session is ${active?.id ?? 'none'} but pull/bootstrap was requested for ${userId}. The orchestrator must pivot the active session before calling.`,
+            `${callerName}: active Better Auth session is ${active?.id ?? 'none'} but bootstrap was requested for ${userId}. The orchestrator must pivot the active session before calling.`,
         );
     }
 }
@@ -552,12 +550,10 @@ async function runBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<voi
     });
 }
 
-// Active-session-dependent operations (pulls, orchestrator passes) all read or mutate the global
-// Better Auth session cookie. We serialize them through a single mutex so two parallel pulls for
-// different users can't observe one user's session pivot mid-fetch and attribute that response to
-// the wrong user's cursor (the failure mode H1/M1 in the per-user-cursor review). Per-user dedup
-// (an SSE event arriving while a SW-push pull is in flight for the same user) is layered on top
-// via `pullStates`.
+// Operations that depend on the active session (sync passes, bootstraps, pushes for another account)
+// all read or switch the global Better Auth session cookie. We serialize them through a single mutex
+// so one can't observe another's switch mid-request and act as the wrong user. Pulls stay outside it:
+// they name their account (see `pullFromServer`).
 let sessionGate: Promise<void> = Promise.resolve();
 
 /**
@@ -624,16 +620,9 @@ export function readSettledActiveAccount(db: IDBPDatabase<MyDB>) {
     return withSessionGate(() => getIntendedActiveAccount(db));
 }
 
-/**
- * Per-user pull bookkeeping. "Queued" (a gated pull waiting for the session gate) is kept apart from
- * "running" (a pull past the gate, or an unguarded one): the orchestrator holds the gate while it
- * calls `pullFromServerUnguarded`, so joining a queued pull there would wait on the gate it holds
- * until the gate's hard timeout, then race that pull through the pass's session pivots.
- */
+/** Per-user pull bookkeeping. */
 interface UserPullState {
-    /** A gated pull waiting for the session gate. Only `pullFromServer` may join it. */
-    queued?: Promise<void> | undefined;
-    /** The pull past the gate (or unguarded) — joinable by both entry points while not yet reading. */
+    /** The pull in progress — joinable while it has not started reading. */
     running?: Promise<void> | undefined;
     /** The running pull has sent its request: what it returns was read before any later commit. */
     isReading: boolean;
@@ -654,9 +643,9 @@ function pullStateOf(userId: string): UserPullState {
 }
 
 /**
- * Per-user pull that acquires the session gate. Use from any caller outside the orchestrator
- * (SSE handler, devTools). The orchestrator calls `pullFromServerUnguarded` to avoid recursing
- * into the gate it already holds.
+ * Pulls one account's changes. Needs neither the session gate nor a cookie pivot: the request names
+ * its account (`expectUserId`) and the server answers for that one — any account signed in on this
+ * device — or refuses. So all accounts can pull at once, whatever pass holds the gate.
  *
  * A request joins a pull that has not sent its request yet (it will read the change the request
  * announces — SSE notifies after the commit). Once the pull is reading, it may have read the server
@@ -666,27 +655,10 @@ function pullStateOf(userId: string): UserPullState {
  */
 export function pullFromServer(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
     const state = pullStateOf(userId);
-    if (state.running) {
-        return state.isReading ? followUpPull(db, userId, state.running) : state.running;
+    if (!state.running) {
+        return runTrackedPull(db, userId);
     }
-    return state.queued ?? queueGatedPull(db, userId);
-}
-
-function queueGatedPull(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
-    const state = pullStateOf(userId);
-    // Holder, because the gate task needs the promise `withSessionGate` is about to return.
-    const queuedPull: { promise?: Promise<void> } = {};
-    queuedPull.promise = withSessionGate(() => {
-        // Past the gate: from here on it is a running pull the orchestrator may join.
-        if (state.queued === queuedPull.promise) {
-            state.queued = undefined;
-        }
-        // A pass that outlived the gate's hard timeout released the gate while its unguarded pull
-        // still runs: wait for it rather than run a second doPull for this user alongside it.
-        return state.running ? state.running.catch(() => undefined).then(() => runTrackedPull(db, userId)) : runTrackedPull(db, userId);
-    });
-    state.queued = queuedPull.promise;
-    return queuedPull.promise;
+    return state.isReading ? followUpPull(db, userId, state.running) : state.running;
 }
 
 /** Registers the pull as running for the whole of `doPull`, and clears it — and its reading flag — when it settles. */
@@ -702,8 +674,8 @@ function runTrackedPull(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
     return running;
 }
 
-/** A failure a second request would hit in exactly the same way — no point in a follow-up. */
-function isTerminalPullFailure(err: unknown): boolean {
+/** The server answered and refused: a second request fails the same way until someone recovers the account. */
+export function isTerminalPullFailure(err: unknown): boolean {
     return err instanceof SyncAuthError || err instanceof BootstrapRequiredError || err instanceof SessionUserMismatchError;
 }
 
@@ -730,28 +702,11 @@ function followUpPull(db: IDBPDatabase<MyDB>, userId: string, running: Promise<v
 }
 
 /**
- * Per-user pull WITHOUT acquiring the session gate. Caller must already hold it. It joins only a
- * RUNNING pull — never one queued for the gate the caller holds (see `UserPullState`).
- */
-export function pullFromServerUnguarded(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
-    const existing = pullStateOf(userId).running;
-    if (existing) {
-        return existing;
-    }
-    return runTrackedPull(db, userId);
-}
-
-/**
  * Fetches and applies server operations for a single user from the sync endpoint.
  * Must not run concurrently for the same userId — call through `pullFromServer()` which provides a guard.
- * Parallel runs for the same user can race on `setLastSyncedTs` and silently drop ops from one run.
- *
- * The `userId` argument names which per-user cursor to read/write — it must match the user whose
- * Better Auth session is *currently active*, since the server scopes the pull response to
- * `session.user.id`. Callers using `syncAllLoggedInUsers` pivot the active session per-pass.
+ * Parallel runs for the same user can race on the cursor and silently drop ops from one run.
  */
 async function doPull(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
-    await assertActiveSessionMatches(db, userId, 'doPull');
     const deviceId = await getOrCreateDeviceId(db);
     const outcome = await storeAllPages(db, userId, pullPages(db, userId, deviceId)).catch((err: unknown) => {
         // A page failed to arrive or to apply: the device may have missed changes — its badges say
@@ -775,7 +730,7 @@ export function setPullPageSize(size: number): void {
 }
 
 /** How a pull ended. Only `complete` means the device now holds everything the server had. */
-type PullOutcome = 'complete' | 'accountRemoved' | 'sessionChanged' | 'cursorStalled';
+type PullOutcome = 'complete' | 'accountRemoved' | 'cursorStalled';
 
 interface PulledPage {
     page: PullPayload;
@@ -824,17 +779,8 @@ async function storeAllPages(db: IDBPDatabase<MyDB>, userId: string, pages: Asyn
     return 'complete';
 }
 
-/**
- * Re-checked before every page after the first. The pull holds the session gate, but the gate
- * releases a task after its hard timeout while the task keeps running — a slow multi-page catch-up
- * can outlive it, a queued pass can switch the active session, and the next page would then go out
- * under another account's cookie (its ops applied here, its device row acknowledged with our cursor).
- * A page that claims more remain but did not move the cursor would be requested forever.
- */
+/** A page that claims more remain but did not move the cursor would be requested forever. */
 async function reasonNotToRequestNextPage(db: IDBPDatabase<MyDB>, userId: string, requestedFrom: OpCursor): Promise<PullOutcome | undefined> {
-    if ((await getActiveAccount(db))?.id !== userId) {
-        return 'sessionChanged';
-    }
     const stored = await getSyncCursor(db, userId);
     return stored.ts === requestedFrom.ts && stored.id === requestedFrom.id ? 'cursorStalled' : undefined;
 }

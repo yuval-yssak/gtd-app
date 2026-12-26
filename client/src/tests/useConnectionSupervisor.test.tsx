@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, render } from '@testing-library/react';
+import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useConnectionSupervisor } from '../hooks/useConnectionSupervisor';
 import type { ConnectionRepairSteps } from '../lib/connectionSupervisor';
@@ -92,6 +93,32 @@ describe('useConnectionSupervisor', () => {
 
         health.caughtUp = false;
         act(() => notifySyncQueueChanged());
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS);
+        });
+
+        expect(steps.syncIfBehind).toHaveBeenCalledTimes(2);
+    });
+
+    it('starts retrying again when told of a failure that freshness does not show', async () => {
+        const { steps, health } = fakeSteps();
+        const reported: { ensureRepairing?: () => void } = {};
+        const Reporting = () => {
+            const ensureRepairing = useConnectionSupervisor(true, steps);
+            useEffect(() => {
+                reported.ensureRepairing = ensureRepairing;
+            }, [ensureRepairing]);
+            return null;
+        };
+        render(<Reporting />);
+        await settle();
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS * 4);
+        });
+        expect(steps.syncIfBehind).toHaveBeenCalledTimes(1);
+
+        health.caughtUp = false;
+        reported.ensureRepairing?.();
         await act(async () => {
             await vi.advanceTimersByTimeAsync(FIRST_RETRY_MS);
         });

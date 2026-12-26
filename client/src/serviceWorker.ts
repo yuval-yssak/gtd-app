@@ -3,13 +3,14 @@
 import { clientsClaim } from 'workbox-core';
 import { createHandlerBoundToURL, precacheAndRoute } from 'workbox-precaching';
 import { NavigationRoute, registerRoute } from 'workbox-routing';
-import { BootstrapRequiredError, SyncAuthError } from './api/syncClient';
-import { fetchSessionUserId, flushQueueForSessionUser, pullForSessionUser } from './db/backgroundSync';
+import { SyncAuthError } from './api/syncClient';
+import { fetchSessionUserId, flushQueueForSessionUser } from './db/backgroundSync';
 // withAppDB (not a bare openAppDB) — the SW outlives individual events, and a connection left
 // open here holds the schema version and blocks the next upgrade in every tab.
 import { withAppDB } from './db/indexedDB';
+import { refreshAccountsFromServer } from './db/refreshAccounts';
 import { APP_NAME } from './lib/appName';
-import { hasAtLeastOne } from './lib/typeUtils';
+import { buildNotificationBody, parsePushPayload } from './lib/pushNotification';
 
 /** Posted to open tabs so they can call `dispatchAccountNeedsReauth` — the SW has no `window` to dispatch on directly. */
 interface AccountNeedsReauthMessage {
@@ -79,92 +80,31 @@ self.addEventListener('sync', (event) => {
 });
 
 // ---------------------------------------------------------------------------
-// Web Push — another device pushed changes while this app was closed.
-// Wake up, pull the new ops, and write them to IndexedDB so the next app
-// open shows fresh data even if the device is offline again by then.
-// Browsers require showNotification() to be called from a push handler;
-// omitting it can cause the browser to display a generic fallback notification.
+// Web Push — another device pushed changes. Runs even while the app is closed: pulls every account
+// into IndexedDB, so the next open starts from fresh data instead of catching up on screen.
 // ---------------------------------------------------------------------------
 
-interface PushOpSummary {
-    entityType: string;
-    opType: string;
-    name: string | null;
-}
-
-function opTypeVerb(opType: string): string {
-    return opType === 'create' ? 'Added' : opType === 'delete' ? 'Deleted' : 'Updated';
-}
-
-function formatOp({ opType, name }: PushOpSummary): string {
-    return name ? `${opTypeVerb(opType)}: ${name}` : `${opTypeVerb(opType)} item`;
-}
-
-function buildNotificationBody(ops: PushOpSummary[]): string {
-    if (!hasAtLeastOne(ops)) {
-        return 'Your tasks have been updated from another device.';
+/** Pulls every account, then tells open tabs to re-read: without it they show the change only on their next mount. */
+async function refreshInBackground(): Promise<void> {
+    await withAppDB((db) => refreshAccountsFromServer(db));
+    const clients = await self.clients.matchAll({ type: 'window' });
+    for (const client of clients) {
+        client.postMessage({ type: 'sync-complete' });
     }
-    if (ops.length === 1) {
-        return formatOp(ops[0]);
-    }
-    const previews = ops.slice(0, 2).map(formatOp);
-    const tail = ops.length > 2 ? ` (+${ops.length - 2} more)` : '';
-    return previews.join(' · ') + tail;
 }
 
 self.addEventListener('push', (event) => {
-    // event.data may be absent if the push was sent without a payload (e.g. older server version)
-    const payload = (event.data?.json() as { ops?: PushOpSummary[] } | null) ?? null;
-
-    console.log('[sw-push] received push notification', payload);
-
-    event.waitUntil(
-        // Per-user cursors require a userId on every pull. The SW can't pivot Better Auth
-        // sessions (the auth client is React-only), so the pull is scoped to whoever the
-        // cookie authenticates as — and ONLY when that agrees with IDB's activeAccount
-        // (pullForSessionUser skips on drift, e.g. an offline account switch not yet
-        // reconciled; pulling in that window would land the cookie-user's ops under the
-        // IDB-user's cursor). Other logged-in accounts catch up at the next foreground sync.
-        withAppDB(async (db) => {
-            const sessionUserId = await fetchSessionUserId();
-            if (!sessionUserId) return;
-            try {
-                await pullForSessionUser(db, async () => sessionUserId);
-            } catch (err) {
-                if (err instanceof SyncAuthError) {
-                    await notifyClientsAccountNeedsReauth(sessionUserId);
-                    return;
-                }
-                if (err instanceof BootstrapRequiredError) {
-                    // The SW can't show the recovery dialog. Swallow — the next foreground sync
-                    // (syncOneUser) detects the reaped device and runs the recovery flow there.
-                    console.log('[sw-push] pull requires full bootstrap — deferring recovery to the next foreground sync');
-                    return;
-                }
-                throw err;
-            }
-        })
-            .then(() => {
-                console.log('[sw-push] pulled from server, notifying open tabs');
-                // Notify any open tabs so they can refresh React state from IndexedDB —
-                // without this, the tab only sees the updated data after the next mount.
-                return self.clients.matchAll({ type: 'window' });
-            })
-            .then((clients) =>
-                clients.forEach((c) => {
-                    c.postMessage({ type: 'sync-complete' });
-                }),
-            )
-            .then(() =>
-                self.registration.showNotification(APP_NAME, {
-                    body: buildNotificationBody(payload?.ops ?? []),
-                    icon: '/icon.svg',
-                    // Unique tag per push so each notification is shown separately rather than
-                    // silently replacing the previous one.
-                    tag: `gtd-sync-update${Date.now()}`,
-                }),
-            ),
-    );
+    const notification = self.registration.showNotification(APP_NAME, {
+        body: buildNotificationBody(parsePushPayload(event.data)),
+        icon: '/icon.svg',
+        // Unique tag per push so each notification is shown separately rather than
+        // silently replacing the previous one.
+        tag: `gtd-sync-update${Date.now()}`,
+    });
+    // Shown whatever becomes of the pull: iOS cancels the push subscription of an app whose push
+    // events repeatedly show nothing, which would end background updates for good.
+    const refresh = refreshInBackground().catch((err) => console.error('[sw-push] background refresh failed', { err }));
+    event.waitUntil(Promise.all([notification, refresh]));
 });
 
 self.addEventListener('notificationclick', (event) => {

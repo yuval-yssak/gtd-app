@@ -17,18 +17,16 @@ async function openItemsOf(page: Page, routineId: string) {
 /** Reloads onto /routines and waits for the boot sync pass (seeding included) to finish. */
 async function reloadAndAwaitBootSync(page: Page) {
     await page.goto(`${CLIENT_URL}/routines`);
-    await expect(page.getByTestId('syncingChip')).toBeVisible();
-    await expect(page.getByTestId('syncingChip')).toHaveCount(0);
+    await expect(page.getByTestId('accountReauthDialog')).toBeVisible();
+    // Passes run one at a time, so by the time this one ends the boot pass has decided about seeding.
+    await gtd.pull(page);
 }
 
 test.describe('routine single open item', () => {
     test('the boot seeding pass waits for a sync that succeeded', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `routine-seed-gate-${uniqueStamp()}@example.com`, async (page) => {
-            // The delay keeps the boot pass's "Syncing…" chip on screen long enough to watch it end.
-            await page.route('**/sync/pull?*', async (route) => {
-                await new Promise((r) => setTimeout(r, 800));
-                await route.fulfill({ status: 401, body: 'unauthorized' });
-            });
+            // The boot pass answers a refused pull by asking the user to sign in again — the sign it ran.
+            await page.route('**/sync/pull?*', (route) => route.fulfill({ status: 401, body: 'unauthorized' }));
             // Reload first so no pass that pulled successfully (login's, or one an SSE echo of the
             // routine create would start) is still in flight to seed the routine behind our back.
             await reloadAndAwaitBootSync(page);

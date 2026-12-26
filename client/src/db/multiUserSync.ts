@@ -10,7 +10,7 @@ import type { MyDB } from '../types/MyDB';
 import { getActiveAccount, getIntendedActiveAccount, getLoggedInUserIds, setActiveAccount } from './accountHelpers';
 import { accountToRestore, isPivotAllowed, whilePivoting } from './activeAccountChoice';
 import { evaporateUserAndRecover } from './evaporateUser';
-import { bootstrapFromServerUnguarded, flushSyncQueue, pullFromServerUnguarded, withSessionGate } from './syncHelpers';
+import { bootstrapFromServerUnguarded, flushSyncQueue, pullFromServer, withSessionGate } from './syncHelpers';
 import { countQueuedOpsForUser, isDeviceUnregistered, recoverFromBootstrapRequiredUnderGate } from './syncRecovery';
 
 /** The auth server answered with an error rather than an answer: treat as unreachable, retry later. */
@@ -21,12 +21,7 @@ class AuthServerUnreachableError extends Error {
     }
 }
 
-/**
- * Optional callbacks injected by tests + AppDataProvider so the orchestrator can drive
- * calendar sync per-user without taking a hard dependency on the calendar API module
- * (which would create a circular import — AppDataProvider imports both this and the API).
- */
-
+/** Optional callbacks: what the caller wants to learn, or decide, about each account's pass. */
 export interface SyncAllLoggedInUsersOptions {
     /** Called once per pass after pull settles, with the userId being synced. */
     onUserSynced?: (userId: string) => Promise<void> | void;
@@ -105,7 +100,7 @@ interface DeviceSession {
  *   1. pivots `multiSession.setActive` to that account so the server reads the right session,
  *   2. flushes the queued ops scoped to that user,
  *   3. pulls (or bootstraps on first run) under that session,
- *   4. invokes `onUserSynced` so the caller can run calendar-integration sync for that user.
+ *   4. invokes `onUserSynced` so the caller knows this account's pass really synced.
  *
  * The loop is strictly serialized — concurrent active-session swaps would race the cookie write,
  * leaving the server reading the wrong session for at least one of the passes.
@@ -120,8 +115,7 @@ interface DeviceSession {
  */
 export async function syncAllLoggedInUsers(db: IDBPDatabase<MyDB>, options: SyncAllLoggedInUsersOptions = {}): Promise<{ navigated: boolean }> {
     // The whole loop pivots the active Better Auth session multiple times, so it must serialize
-    // against any standalone `pullFromServer` call. Without the gate, an SSE-driven pull for a
-    // different user could fetch under the wrong session mid-pivot and write to the wrong cursor.
+    // against every other pivot. (Pulls outside it need no gate: they name their account.)
     return withSessionGate(async () => {
         const loggedInUserIds = await getLoggedInUserIds(db);
         if (!loggedInUserIds.length) {
@@ -362,7 +356,7 @@ async function loadDeviceSessionsByUserId(): Promise<Map<string, DeviceSession>>
  *   snapshot can predate a login completed in another tab) and re-resolve. If now present, pivot
  *   and proceed. If still missing, skip with a warning and hand off to `probeDeadSession` — without
  *   a session token we'd authenticate as whoever the cookie points at and attribute their data to
- *   the wrong cursor (the failure mode `assertActiveSessionMatches` catches downstream).
+ *   the wrong account.
  *
  * A 401 from the flush/pull themselves (the pivoted session cookie itself has expired — distinct
  * from the "no multi-session entry" case above, which is caught before any request is made) takes
@@ -486,7 +480,7 @@ async function pullOrBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<
         await bootstrapFromServerUnguarded(db, userId);
         return;
     }
-    await pullFromServerUnguarded(db, userId);
+    await pullFromServer(db, userId);
 }
 
 /** A run that pivots the active account away and back: the sessions it pivots with and the account it started on. */
