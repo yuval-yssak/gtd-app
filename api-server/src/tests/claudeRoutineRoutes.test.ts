@@ -15,7 +15,7 @@ import {
     type ItemInterface,
     type OperationInterface,
 } from '../types/entities.js';
-import { authenticatedRequest, oauthLogin, SESSION_COOKIE } from './helpers.js';
+import { authenticatedRequest, bootstrapAsSessionAccount, oauthLogin, SESSION_COOKIE } from './helpers.js';
 
 const app = new Hono()
     .on(['GET', 'POST'], '/auth/*', (c) => auth.handler(c.req.raw))
@@ -211,12 +211,12 @@ describe('POST /account/claude-routine/asks', () => {
         const { ask } = (await (await request(alice, 'POST', '/asks', { itemId: item._id, prompt: 'Go' })).json()) as { ask: ClaudeAskInterface };
 
         await registerDevice('device-b', alice.userId);
-        const params = new URLSearchParams({ since: dayjs(0).toISOString(), deviceId: 'device-b' });
+        const params = new URLSearchParams({ since: dayjs(0).toISOString(), deviceId: 'device-b', expectUserId: alice.userId });
         const pull = await authenticatedRequest(app, { method: 'GET', path: `/sync/pull?${params}`, sessionCookie: alice.cookie });
         const { ops } = (await pull.json()) as { ops: OperationInterface[] };
         expect(ops.filter((op) => op.entityType === 'claudeAsk').map((op) => op.entityId)).toEqual([ask._id]);
 
-        const bootstrap = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=device-c', sessionCookie: alice.cookie });
+        const bootstrap = await bootstrapAsSessionAccount(app, alice.cookie, 'deviceId=device-c');
         const body = (await bootstrap.json()) as { claudeAsks: ClaudeAskInterface[] };
         expect(body.claudeAsks.map((row) => row._id)).toEqual([ask._id]);
     });

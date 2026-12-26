@@ -3,7 +3,16 @@ import { useEffect, useRef, useState } from 'react';
 import { useAppData } from '../../contexts/AppDataProvider';
 import { updateItem } from '../../db/itemMutations';
 import type { MyDB } from '../../types/MyDB';
-import { excludeFromLiveAppend, removeDecision, requeueAtCursor, requeueReadiness, type StageDecision, type StageQueue, undoDecision } from './reviewFlowState';
+import {
+    excludeFromLiveAppend,
+    removeDecision,
+    requeueAtCursor,
+    requeueReadiness,
+    type StageDecision,
+    type StageQueue,
+    type UndoneRestore,
+    undoDecision,
+} from './reviewFlowState';
 
 interface DecisionUndoHost {
     db: IDBPDatabase<MyDB>;
@@ -33,7 +42,7 @@ interface DecisionUndoHost {
  */
 export function useDecisionUndo({ db, onQueueChange, onUndone, onUndoFailed }: DecisionUndoHost) {
     const { allItems, refreshItems } = useAppData();
-    const [awaitedRequeue, setAwaitedRequeue] = useState<{ itemId: string; restoredTs: string } | null>(null);
+    const [awaitedRequeue, setAwaitedRequeue] = useState<({ itemId: string } & UndoneRestore) | null>(null);
     // effect body (not just initializer) sets true so a StrictMode remount re-arms after the
     // spurious first cleanup flipped it false.
     const isMountedRef = useRef(true);
@@ -50,7 +59,7 @@ export function useDecisionUndo({ db, onQueueChange, onUndone, onUndoFailed }: D
         }
         const readiness = requeueReadiness(
             allItems.find((item) => item._id === awaitedRequeue.itemId),
-            awaitedRequeue.restoredTs,
+            awaitedRequeue,
         );
         if (readiness === 'wait') {
             return;
@@ -77,6 +86,8 @@ export function useDecisionUndo({ db, onQueueChange, onUndone, onUndoFailed }: D
             onUndone();
             return;
         }
+        // Read before the write: the row as the snapshot shows it now is what "not refreshed yet" looks like.
+        const decided = allItems.find((item) => item._id === decision.itemId);
         try {
             const restored = await updateItem(db, snapshot);
             // Phase 1 AFTER the write succeeded — a failed write then rolls back nothing. The
@@ -87,7 +98,7 @@ export function useDecisionUndo({ db, onQueueChange, onUndone, onUndoFailed }: D
             }
             onQueueChange((liveQueue) => excludeFromLiveAppend(removeDecision(liveQueue, decision.itemId), decision.itemId));
             onUndone();
-            setAwaitedRequeue({ itemId: decision.itemId, restoredTs: restored.updatedTs });
+            setAwaitedRequeue({ itemId: decision.itemId, decided, restored });
             await refreshItems();
         } catch (err) {
             console.error('[weekly-review] undo restore failed:', err);

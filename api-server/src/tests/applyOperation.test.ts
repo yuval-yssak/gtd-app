@@ -384,14 +384,15 @@ describe('applyAndPublishOperation — routine-delete snapshot hydration', () =>
     });
 
     it('handles a routine.delete whose row was already removed by another device — cascade no-ops', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        // An expected outcome (two devices deleted the same row), so it is recorded with console.log, not a warning.
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
         const op = await applyAndPublishOperation(
             userId,
             { entityType: 'routine', opType: 'delete', entityId: 'r-already-gone', snapshot: null },
             { deviceId: 'dev-1' },
         );
         expect(op.snapshot).toBeNull();
-        expect(warn).toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('delete of a row already gone'), { entityType: 'routine', entityId: 'r-already-gone' });
     });
 });
 

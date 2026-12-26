@@ -73,6 +73,11 @@ class AbstractDAO<S extends Document> {
         return await this._collection.updateMany(filter, update, updateOptions ?? {});
     }
 
+    /** Updates one document and returns it as stored afterwards, or null when nothing matched. Never upserts. */
+    async findOneAndUpdate(filter: Filter<S>, update: Parameters<Collection<S>['findOneAndUpdate']>[1]): Promise<WithId<S> | null> {
+        return await this._collection.findOneAndUpdate(filter, update, { returnDocument: 'after', upsert: false });
+    }
+
     async insertOne(doc: OptionalUnlessRequiredId<S>, options?: Parameters<Collection<S>['insertOne']>[1]) {
         return await this._collection.insertOne(doc, options ?? {});
     }
@@ -116,6 +121,17 @@ class AbstractDAO<S extends Document> {
     async replaceByOwner(entityId: string, ownerId: string, doc: S): Promise<number> {
         const result = await this._collection.replaceOne({ _id: entityId, user: ownerId } as never, doc, { upsert: false });
         return result.matchedCount;
+    }
+
+    /**
+     * Full-document replace of the one row matching `filter`, with NO upsert. The compare-and-set
+     * behind the apply pipeline: the filter names the row as it was read, so a write that landed
+     * in between makes this a miss instead of being overwritten, and a row deleted in between is
+     * not resurrected. Returns whether a row matched.
+     */
+    async replaceWhere(filter: Filter<S>, doc: S): Promise<boolean> {
+        const result = await this._collection.replaceOne(filter, doc, { upsert: false });
+        return result.matchedCount > 0;
     }
 
     // protected so subclasses can still access the raw collection for operations not covered

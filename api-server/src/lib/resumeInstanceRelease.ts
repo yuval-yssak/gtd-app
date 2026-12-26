@@ -2,6 +2,7 @@ import dayjs from 'dayjs';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { ItemInterface, OperationInterface, RoutineInterface } from '../types/entities.js';
 import type { PushContext } from './calendarPushback.js';
+import { writeStamped } from './monotonicStamp.js';
 import { recordOperation } from './operationHelpers.js';
 import { generationHorizonEnd } from './routineItemRegeneration.js';
 
@@ -59,11 +60,17 @@ async function releaseInstanceIds(resume: PushedResume, items: ItemInterface[]):
  * device that restored or edited it meanwhile keeps its row, and no stale trash op is recorded over it.
  */
 async function releaseInstanceId({ userId, now }: PushedResume, item: ItemInterface): Promise<OperationInterface | null> {
-    const { calendarInstanceEventId, ...released } = item;
-    const asRead = { _id: item._id, user: userId, status: 'trash', updatedTs: item.updatedTs, calendarInstanceEventId };
-    const result = await itemsDAO.updateOne(asRead as never, { $set: { updatedTs: now }, $unset: { calendarInstanceEventId: '' } });
-    if (result.matchedCount === 0 || !item._id) {
+    const { _id: itemId, calendarInstanceEventId } = item;
+    if (!itemId || calendarInstanceEventId === undefined) {
         return null;
     }
-    return recordOperation(userId, { entityType: 'item', entityId: item._id, snapshot: { ...released, updatedTs: now }, opType: 'update', now });
+    const released = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: userId, status: 'trash', updatedTs: item.updatedTs, calendarInstanceEventId },
+        unset: ['calendarInstanceEventId'],
+        clock: now,
+    });
+    if (!released) {
+        return null;
+    }
+    return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot: released, opType: 'update', now });
 }

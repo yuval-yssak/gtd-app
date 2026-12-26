@@ -2,6 +2,8 @@
 import dayjs from 'dayjs';
 import { Hono } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import itemsDAO from '../dataAccess/itemsDAO.js';
+import operationsDAO from '../dataAccess/operationsDAO.js';
 import { recordOperation } from '../lib/operationHelpers.js';
 import { PULL_PAGE_MAX } from '../lib/pullPaging.js';
 import { STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
@@ -22,7 +24,7 @@ import {
     type RoutineInterface,
     type WorkContextInterface,
 } from '../types/entities.js';
-import { authenticatedRequest, oauthLogin, SESSION_COOKIE } from './helpers.js';
+import { authenticatedRequest, bootstrapAsSessionAccount, namingAccount, oauthLogin, SESSION_COOKIE } from './helpers.js';
 
 const app = new Hono().on(['GET', 'POST'], '/auth/*', (c) => auth.handler(c.req.raw)).route('/sync', syncRoutes);
 
@@ -123,7 +125,8 @@ async function pull(
 ) {
     const params = new URLSearchParams();
     if (opts.limit !== undefined) params.set('limit', opts.limit);
-    if (opts.expectUserId !== undefined) params.set('expectUserId', opts.expectUserId);
+    // Names the session's own account unless the test names another: a pull that names none is refused.
+    params.set('expectUserId', opts.expectUserId ?? (await getUserId(sessionCookie)));
     if (opts.since !== undefined) params.set('since', opts.since);
     if (opts.sinceId !== undefined) params.set('sinceId', opts.sinceId);
     if (opts.ackedTs !== undefined) params.set('ackedTs', opts.ackedTs);
@@ -131,8 +134,7 @@ async function pull(
     if (opts.deviceId !== undefined) params.set('deviceId', opts.deviceId);
     if (opts.timezone !== undefined) params.set('timezone', opts.timezone);
     if (opts.appVersion !== undefined) params.set('appVersion', opts.appVersion);
-    const query = params.toString() ? `?${params}` : '';
-    return authenticatedRequest(app, { method: 'GET', path: `/sync/pull${query}`, sessionCookie });
+    return authenticatedRequest(app, { method: 'GET', path: `/sync/pull?${params}`, sessionCookie });
 }
 
 /**
@@ -395,6 +397,88 @@ describe('POST /sync/push', () => {
         // The snapshot stored on the op should expose `user`, not `userId` — the server's strip+remap.
         expect(op?.snapshot).toMatchObject({ user: userId });
         expect(op?.snapshot).not.toHaveProperty('userId');
+    });
+});
+
+// ─── POST /sync/push — clamped timestamps ───────────────────────────────────
+
+describe('POST /sync/push — a batch that hits a unique index', () => {
+    it('answers 400 and records it as a routine rejection, without the key value Mongo reports', async () => {
+        const cookie = await loginAsAlice();
+        const entityId = crypto.randomUUID();
+        // What the driver throws for E11000: the message and `keyValue` quote the colliding value.
+        const duplicateKey = Object.assign(new Error('E11000 duplicate key error dup key: { calendarEventId: "evt-private-123" }'), {
+            code: 11000,
+            keyPattern: { user: 1, calendarEventId: 1 },
+            keyValue: { user: 'u', calendarEventId: 'evt-private-123' },
+        });
+        vi.spyOn(operationsDAO, 'insertMany').mockRejectedValueOnce(duplicateKey);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+        const res = await push(cookie, 'dev-dup', [makeClientOp('item', entityId, 'create', makeItemSnapshot(entityId, '2024-01-01T00:00:00.000Z'))]);
+
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ code: 'duplicate_key' });
+        expect(warn).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('[sync-push] duplicate-key rejection answered 400', {
+            deviceId: 'dev-dup',
+            opCount: 1,
+            keyFields: ['user', 'calendarEventId'],
+        });
+        expect(JSON.stringify(log.mock.calls)).not.toContain('evt-private-123');
+    });
+});
+
+describe('POST /sync/push — a device whose clock runs fast', () => {
+    const minutesAhead = (minutes: number) => dayjs().add(minutes, 'minute').toISOString();
+    type Restamped = { entityType: string; entityId: string; pushedUpdatedTs: string; updatedTs: string };
+
+    it('answers with the row and the updatedTs it stored when it clamped the pushed one', async () => {
+        const cookie = await loginAsAlice();
+        const entityId = crypto.randomUUID();
+        const pushedUpdatedTs = minutesAhead(3);
+
+        const res = await push(cookie, 'dev-fast', [makeClientOp('item', entityId, 'create', makeItemSnapshot(entityId, pushedUpdatedTs))]);
+
+        const stored = await db.collection<ItemInterface>('items').findOne({ _id: entityId });
+        if (!stored) throw new Error('expected the pushed item to be stored');
+        expect(stored.updatedTs < pushedUpdatedTs).toBe(true);
+        expect(await res.json()).toEqual({ ok: true, restamped: [{ entityType: 'item', entityId, pushedUpdatedTs, updatedTs: stored.updatedTs }] });
+    });
+
+    it('names no row when the pushed updatedTs was stored as sent', async () => {
+        const cookie = await loginAsAlice();
+        const entityId = crypto.randomUUID();
+
+        const res = await push(cookie, 'dev-on-time', [makeClientOp('item', entityId, 'create', makeItemSnapshot(entityId, '2024-01-01T00:00:00.000Z'))]);
+
+        expect(await res.json()).toEqual({ ok: true, restamped: [] });
+    });
+
+    it('names no row for a clamped update that was not applied because its row is gone', async () => {
+        const cookie = await loginAsAlice();
+        const entityId = crypto.randomUUID();
+
+        const res = await push(cookie, 'dev-fast', [makeClientOp('item', entityId, 'update', makeItemSnapshot(entityId, minutesAhead(3)))]);
+
+        expect(res.status).toBe(200);
+        expect(await db.collection<ItemInterface>('items').countDocuments({ _id: entityId })).toBe(0);
+        expect(((await res.json()) as { restamped: Restamped[] }).restamped).toEqual([]);
+    });
+
+    it('names only the clamped rows of a batch', async () => {
+        const cookie = await loginAsAlice();
+        const [fastId, onTimeId] = [crypto.randomUUID(), crypto.randomUUID()];
+
+        const res = await push(cookie, 'dev-fast', [
+            makeClientOp('item', fastId, 'create', makeItemSnapshot(fastId, minutesAhead(2))),
+            makeClientOp('item', onTimeId, 'create', makeItemSnapshot(onTimeId, '2024-01-01T00:00:00.000Z')),
+        ]);
+
+        expect(((await res.json()) as { restamped: Restamped[] }).restamped.map((row) => row.entityId)).toEqual([fastId]);
     });
 });
 
@@ -687,7 +771,7 @@ describe('GET /sync/bootstrap', () => {
                 .insertOne({ _id: crypto.randomUUID(), user: userId, name: 'At desk', createdTs: ts, updatedTs: ts }),
         ]);
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie);
 
         expect(res.status).toBe(200);
         const body = (await res.json()) as { items: unknown[]; routines: unknown[]; people: unknown[]; workContexts: unknown[]; serverTs: string };
@@ -713,7 +797,7 @@ describe('GET /sync/bootstrap', () => {
             .collection<ItemInterface>('items')
             .insertOne({ _id: crypto.randomUUID(), user: bobId, status: 'inbox', title: "Bob's item", createdTs: ts, updatedTs: ts });
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap', sessionCookie: aliceCookie });
+        const res = await bootstrapAsSessionAccount(app, aliceCookie);
         const { items } = (await res.json()) as { items: { title: string }[] };
 
         expect(items).toHaveLength(1);
@@ -723,7 +807,7 @@ describe('GET /sync/bootstrap', () => {
     it('new user with no data: bootstrap returns empty arrays and serverTs', async () => {
         const cookie = await loginAsAlice();
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie);
 
         expect(res.status).toBe(200);
         const body = (await res.json()) as { items: unknown[]; routines: unknown[]; people: unknown[]; workContexts: unknown[]; serverTs: string };
@@ -747,7 +831,7 @@ describe('GET /sync/bootstrap', () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-boot', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-boot');
         const { serverTs } = (await res.json()) as { serverTs: string };
 
         const state = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-boot::${userId}` });
@@ -766,11 +850,7 @@ describe('GET /sync/bootstrap', () => {
         const userId = await getUserId(cookie);
 
         const longLabel = `  Chrome on macOS${'x'.repeat(100)}`;
-        await authenticatedRequest(app, {
-            method: 'GET',
-            path: `/sync/bootstrap?deviceId=dev-boot&deviceLabel=${encodeURIComponent(longLabel)}`,
-            sessionCookie: cookie,
-        });
+        await bootstrapAsSessionAccount(app, cookie, `deviceId=dev-boot&deviceLabel=${encodeURIComponent(longLabel)}`);
 
         const state = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-boot::${userId}` });
         expect(state?.autoLabel).toBe(longLabel.trim().slice(0, 80));
@@ -780,8 +860,8 @@ describe('GET /sync/bootstrap', () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
 
-        await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-boot&deviceLabel=Firefox%20on%20Linux', sessionCookie: cookie });
-        await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-boot', sessionCookie: cookie });
+        await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-boot&deviceLabel=Firefox%20on%20Linux');
+        await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-boot');
 
         const state = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-boot::${userId}` });
         expect(state?.autoLabel).toBe('Firefox on Linux');
@@ -801,7 +881,7 @@ describe('GET /sync/bootstrap', () => {
         const entityId = crypto.randomUUID();
         await push(cookie, 'dev-1', [makeClientOp('item', entityId, 'create', makeItemSnapshot(entityId, '2024-01-01T00:00:00.000Z'))]);
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-boot', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-boot');
         const { serverTs, serverId } = (await res.json()) as { serverTs: string; serverId: string };
         expect(serverId).toBe('');
         expect(MAX_OP_ID > serverId).toBe(true); // legacy sentinel rows must still sort above the new boundary ids
@@ -821,7 +901,7 @@ describe('GET /sync/bootstrap', () => {
 
     it('does NOT register a device when ?deviceId= is absent (back-compat for old clients)', async () => {
         const cookie = await loginAsAlice();
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie);
         expect(res.status).toBe(200);
         expect(await db.collection<DeviceSyncStateInterface>('deviceSyncState').countDocuments()).toBe(0);
     });
@@ -846,7 +926,7 @@ describe('GET /sync/bootstrap', () => {
         const res = await push(cookie, 'device-1', [makeClientOp('routine', routineId, 'create', snapshot)]);
         expect(res.status).toBe(200);
 
-        const bootstrap = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap', sessionCookie: cookie });
+        const bootstrap = await bootstrapAsSessionAccount(app, cookie);
         const body = (await bootstrap.json()) as { routines: Array<{ startDate?: string }> };
         expect(body.routines[0]!.startDate).toBe('2026-06-15');
     });
@@ -1374,7 +1454,7 @@ describe('Reaped-device bootstrap guard', () => {
         expect(before.status).toBe(200);
         expect(await before.json()).toEqual({ registered: false });
 
-        await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-probe', sessionCookie: cookie });
+        await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-probe');
 
         const after = await authenticatedRequest(app, { method: 'GET', path: '/sync/device-status?deviceId=dev-probe', sessionCookie: cookie });
         expect(await after.json()).toEqual({ registered: true });
@@ -1395,7 +1475,7 @@ describe('Reaped-device bootstrap guard', () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-fresh', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-fresh');
         const { serverTs } = (await res.json()) as { serverTs: string };
 
         const row = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-fresh::${userId}` });
@@ -1653,7 +1733,7 @@ describe('Stale-run-clock op delivery (moved-meeting IDB-staleness regression)',
         const advancedTs = dayjs().toISOString(); // inside the holdback window → ahead of the boundary
         await registerDevice('dev-boot-again', userId, { lastSyncedTs: advancedTs, lastSyncedId: 'op-xyz' });
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-boot-again', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-boot-again');
         const { serverTs, serverId } = (await res.json()) as { serverTs: string; serverId: string };
         expect(serverTs).toBe(advancedTs);
         expect(serverId).toBe('op-xyz');
@@ -1697,7 +1777,7 @@ describe('Auth middleware deviceUsers upsert', () => {
         if (deviceId !== undefined) {
             headers['X-Device-Id'] = deviceId;
         }
-        return app.fetch(new Request('http://localhost:4000/sync/pull', { headers }));
+        return app.fetch(new Request(`http://localhost:4000${namingAccount('/sync/pull', await getUserId(sessionCookie))}`, { headers }));
     }
 
     it('upserts a deviceUsers row when an authenticated request carries X-Device-Id', async () => {
@@ -1860,11 +1940,7 @@ describe('Timezone reporting', () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
 
-        const res = await authenticatedRequest(app, {
-            method: 'GET',
-            path: '/sync/bootstrap?deviceId=dev-tz&timezone=Asia%2FJerusalem',
-            sessionCookie: cookie,
-        });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-tz&timezone=Asia%2FJerusalem');
         expect(res.status).toBe(200);
 
         const state = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-tz::${userId}` });
@@ -1920,7 +1996,7 @@ describe('App version reporting', () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
 
-        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=dev-ver&appVersion=8b77e17', sessionCookie: cookie });
+        const res = await bootstrapAsSessionAccount(app, cookie, 'deviceId=dev-ver&appVersion=8b77e17');
         expect(res.status).toBe(200);
 
         const state = await db.collection<DeviceSyncStateInterface>('deviceSyncState').findOne({ _id: `dev-ver::${userId}` });
@@ -2228,21 +2304,87 @@ describe('expectUserId guard', () => {
         expect((await rowOf(aliceId))?.lastSyncedTs).toBe('2024-01-01T00:00:00.000Z');
     });
 
-    // An empty value would otherwise answer 412 forever, a silent retry loop for the caller.
-    it('rejects an empty expectUserId as a malformed request', async () => {
-        const cookie = await loginAsAlice();
+    // A request that names no account is answered as whichever account the cookie points at — on a
+    // multi-account device, possibly not the one the caller is syncing. An empty value is refused
+    // the same way: answering it 412 would loop the caller forever.
+    describe.each([
+        { naming: 'no expectUserId at all', accountQuery: '' },
+        { naming: 'an empty expectUserId', accountQuery: '&expectUserId=' },
+    ])('a request with $naming', ({ accountQuery }) => {
+        const deviceRows = () => db.collection<DeviceSyncStateInterface>('deviceSyncState').find({}).toArray();
 
-        const res = await pull(cookie, { expectUserId: '' });
+        it('is refused by /sync/pull before any read, and the device row is neither advanced nor touched', async () => {
+            const cookie = await loginAsAlice();
+            const userId = await getUserId(cookie);
+            await registerDevice('dev-unnamed', userId, { lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+            const rowsBefore = await deviceRows();
+            const opsRead = vi.spyOn(operationsDAO, 'findOpsAfter');
 
-        expect(res.status).toBe(400);
+            const res = await authenticatedRequest(app, {
+                method: 'GET',
+                path: `/sync/pull?deviceId=dev-unnamed&ackedTs=2030-01-01T00:00:00.000Z&ackedId=x${accountQuery}`,
+                sessionCookie: cookie,
+            });
+
+            expect(res.status).toBe(400);
+            expect(await res.json()).toEqual({ error: 'expectUserId is required' });
+            expect(opsRead).not.toHaveBeenCalled();
+            expect(await deviceRows()).toEqual(rowsBefore);
+        });
+
+        it('is refused by /sync/pull without creating a device row for an unknown device', async () => {
+            const cookie = await loginAsAlice();
+
+            const res = await authenticatedRequest(app, { method: 'GET', path: `/sync/pull?deviceId=dev-never-seen${accountQuery}`, sessionCookie: cookie });
+
+            expect(res.status).toBe(400);
+            expect(await deviceRows()).toEqual([]);
+        });
+
+        it('is refused by /sync/bootstrap before any read, without registering the device', async () => {
+            const cookie = await loginAsAlice();
+            const itemsRead = vi.spyOn(itemsDAO, 'findArray');
+
+            const res = await authenticatedRequest(app, {
+                method: 'GET',
+                path: `/sync/bootstrap?deviceId=dev-unnamed-boot${accountQuery}`,
+                sessionCookie: cookie,
+            });
+
+            expect(res.status).toBe(400);
+            expect(await res.json()).toEqual({ error: 'expectUserId is required' });
+            expect(itemsRead).not.toHaveBeenCalled();
+            expect(await deviceRows()).toEqual([]);
+        });
+
+        it('is refused by /sync/bootstrap without moving the cursor of a device that is already registered', async () => {
+            const cookie = await loginAsAlice();
+            await registerDevice('dev-registered', await getUserId(cookie), { lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+            const rowsBefore = await deviceRows();
+
+            const res = await authenticatedRequest(app, {
+                method: 'GET',
+                path: `/sync/bootstrap?deviceId=dev-registered${accountQuery}`,
+                sessionCookie: cookie,
+            });
+
+            expect(res.status).toBe(400);
+            expect(await deviceRows()).toEqual(rowsBefore);
+        });
     });
 
-    it('serves an old client that names no account exactly as before', async () => {
+    it('serves a bootstrap that names the session account', async () => {
         const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
 
-        const res = await pull(cookie);
+        const res = await authenticatedRequest(app, {
+            method: 'GET',
+            path: `/sync/bootstrap?deviceId=dev-named-boot&expectUserId=${userId}`,
+            sessionCookie: cookie,
+        });
 
         expect(res.status).toBe(200);
+        expect(await db.collection<DeviceSyncStateInterface>('deviceSyncState').countDocuments({ _id: `dev-named-boot::${userId}` })).toBe(1);
     });
 
     it('refuses a bootstrap whose session belongs to another account, without registering the device', async () => {

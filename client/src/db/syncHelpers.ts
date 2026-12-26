@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import type { IDBPDatabase } from 'idb';
+import type { IDBPDatabase, IDBPTransaction } from 'idb';
 import type { OpCursor, PullPayload, ServerOp } from '#api/syncClient';
 import {
     BootstrapRequiredError,
@@ -13,7 +13,9 @@ import {
 } from '#api/syncClient';
 import type { ServerItemBriefSnapshot } from '../api/briefApi';
 import type { ServerClaudeAskSnapshot } from '../api/claudeRoutineApi';
+import type { RestampedRow } from '../api/restampedRows';
 import { describeDevice } from '../lib/deviceLabel';
+import { ENTITY_STORE_BY_TYPE, type EntityStoreName } from '../lib/entityStores';
 import { forgetNetworkVerificationFor, markVerifiedWithNetwork, notifySyncQueueChanged } from '../lib/syncFreshness';
 import { hasAtLeastOne } from '../lib/typeUtils';
 import type {
@@ -383,11 +385,11 @@ async function pushBatch(db: IDBPDatabase<MyDB>, ops: SyncOperation[], options: 
         ops.map((op) => `${op.opType}:${op.entityType}:${op.entityId}`),
     );
     const deviceId = await getOrCreateDeviceId(db);
-    await pushSyncOps(deviceId, ops);
+    const restamped = await pushSyncOps(deviceId, ops);
     // Before dequeuing: from here until its echo is pulled, the delete is held only in memory.
     rememberPushedDeletes(ops);
     console.log(`[sync-flush] push succeeded, removed ${ops.length} ops from queue`);
-    await deleteSentOps(db, ops);
+    await settleAcknowledgedPush(db, { sent: ops, restamped });
 }
 
 /**
@@ -423,12 +425,79 @@ export function __resetPushAttemptedForTests() {
     pushAttemptedOpIds.clear();
 }
 
-/** Batch succeeded — remove the sent ops in ONE transaction, so a context dying mid-way cannot leave half of them to be re-pushed. If the request failed, they stay for retry. */
-async function deleteSentOps(db: IDBPDatabase<MyDB>, sent: SyncOperation[]): Promise<void> {
-    const tx = db.transaction('syncOperations', 'readwrite');
-    await Promise.all([...queuedOpIds(sent).map((id) => tx.store.delete(id)), tx.done]);
+/** A batch the server accepted, and the rows it says it stored under another `updatedTs` than the one sent. */
+interface AcknowledgedPush {
+    sent: SyncOperation[];
+    restamped: RestampedRow[];
+}
+
+type PushSettlement = IDBPTransaction<MyDB, ('syncOperations' | EntityStoreName)[], 'readwrite'>;
+
+/**
+ * Batch succeeded — in ONE transaction, remove the sent ops and adopt the `updatedTs` the server
+ * stored for each row it restamped. One transaction so a context dying mid-way can neither leave
+ * half the ops to be re-pushed nor drop the ops while keeping a timestamp the server never stored:
+ * once the ops are gone no later push would name those rows again. If the request failed, the ops
+ * stay for retry.
+ */
+async function settleAcknowledgedPush(db: IDBPDatabase<MyDB>, { sent, restamped }: AcknowledgedPush): Promise<void> {
+    const adoptable = restampedRowsPushedIn(sent, restamped);
+    const stores = [...new Set(adoptable.map(({ row }) => ENTITY_STORE_BY_TYPE[row.entityType]))];
+    const tx: PushSettlement = db.transaction(['syncOperations', ...stores], 'readwrite');
+    const queue = tx.objectStore('syncOperations');
+    try {
+        await Promise.all([...queuedOpIds(sent).map((id) => queue.delete(id)), ...adoptable.map((pushed) => adoptStoredUpdatedTs(tx, pushed))]);
+    } catch (err) {
+        // A write that throws (rather than failing as a request) does not abort the transaction by
+        // itself: the removals already issued would commit without the adoption. Abort, so the ops
+        // stay queued and the next flush pushes and settles them again.
+        tx.abort();
+        await tx.done.catch(() => undefined);
+        throw err;
+    }
+    await tx.done;
     forgetPushAttempted(sent);
     notifySyncQueueChanged();
+}
+
+/** A restamped row together with the account whose batch pushed it. */
+interface PushedRestamp {
+    row: RestampedRow;
+    userId: string;
+}
+
+/** Only rows this batch pushed are adopted: the answer is trusted for what was sent, not for arbitrary rows. */
+function restampedRowsPushedIn(sent: SyncOperation[], restamped: RestampedRow[]): PushedRestamp[] {
+    const pushedBy = new Map(sent.map((op) => [`${op.entityType}:${op.entityId}`, op.userId]));
+    return restamped.flatMap((row) => {
+        const userId = pushedBy.get(`${row.entityType}:${row.entityId}`);
+        return userId === undefined ? [] : [{ row, userId }];
+    });
+}
+
+/**
+ * Replaces a local row's `updatedTs` with the one the server stored — only while the row still
+ * carries the timestamp that was pushed. A row edited (or pulled) since holds another timestamp
+ * and is left alone: its newer edit has its own queued op, whose push gets its own answer.
+ *
+ * Only ever downwards. The server restamps by clamping a future timestamp to its clock, so the
+ * stored value is the earlier one; an answer naming a later one is not a clamp this build knows,
+ * and taking it would plant the future stamp this exists to remove.
+ *
+ * Without this, a device whose clock runs fast keeps a future `updatedTs` on the row and
+ * last-write-wins rejects every later edit from other devices until its clock is passed —
+ * `isPoisonedWatermark` only rescues stamps more than five minutes ahead.
+ */
+async function adoptStoredUpdatedTs(tx: PushSettlement, { row, userId }: PushedRestamp): Promise<void> {
+    if (row.updatedTs >= row.pushedUpdatedTs) {
+        return;
+    }
+    const store = tx.objectStore(ENTITY_STORE_BY_TYPE[row.entityType]);
+    const local = await store.get(row.entityId);
+    if (!local || local.userId !== userId || local.updatedTs !== row.pushedUpdatedTs) {
+        return;
+    }
+    await store.put({ ...local, updatedTs: row.updatedTs });
 }
 
 /**
@@ -966,9 +1035,6 @@ async function applyServerOp(db: IDBPDatabase<MyDB>, pullUserId: string, op: Ser
         }
     }
 }
-
-/** The IDB stores that back syncable entities. */
-type EntityStoreName = 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks';
 
 /**
  * Applies a brief row the server handed straight back to this device (the on-demand generate

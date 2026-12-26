@@ -2023,14 +2023,15 @@ describe('disconnect/reconnect — idempotency and done preservation', () => {
         });
 
         // Simulate a concurrent winner: another webhook claimed the candidate between our
-        // findArray (which returns the still-naked snapshot) and our conditional updateOne (which
+        // findArray (which returns the still-naked snapshot) and our conditional write (which
         // refuses to write because the link fields are now present). We model this by directly
-        // poisoning the row in the DB so our conditional updateOne matches 0 docs.
+        // poisoning the row in the DB so our conditional write matches 0 docs.
         const realUpdateOne = itemsDAO.updateOne.bind(itemsDAO);
-        vi.spyOn(itemsDAO, 'updateOne').mockImplementation(async (filter, update, options) => {
-            // Trigger the race exactly once: when the relink's conditional updateOne runs (it has
+        const realFindOneAndUpdate = itemsDAO.findOneAndUpdate.bind(itemsDAO);
+        vi.spyOn(itemsDAO, 'findOneAndUpdate').mockImplementation(async (filter, update) => {
+            // Trigger the race exactly once: when the relink's conditional write runs (it has
             // the calendarEventId-$exists-false guard in the filter). Apply the rival's claim
-            // first, then forward to the real updateOne — which now matches 0 docs.
+            // first, then forward to the real write — which now matches 0 docs.
             type FilterShape = { calendarEventId?: { $exists?: boolean } };
             const guard = (filter as FilterShape).calendarEventId;
             if (guard && guard.$exists === false) {
@@ -2039,7 +2040,7 @@ describe('disconnect/reconnect — idempotency and done preservation', () => {
                     { $set: { calendarEventId: 'gcal-other-winner', calendarIntegrationId: 'int-1', calendarSyncConfigId: 'sync-config-1' } },
                 );
             }
-            return await realUpdateOne(filter, update, options);
+            return await realFindOneAndUpdate(filter, update);
         });
 
         vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({

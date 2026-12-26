@@ -396,7 +396,7 @@ describe('DELETE /devices/:deviceId', () => {
 
         const pullRes = await authenticatedRequest(app, {
             method: 'GET',
-            path: '/sync/pull?since=2024-01-01T00:00:00.000Z&deviceId=dev-1',
+            path: `/sync/pull?since=2024-01-01T00:00:00.000Z&deviceId=dev-1&expectUserId=${alice.userId}`,
             sessionCookie: alice.cookie,
         });
         expect(pullRes.status).toBe(409);

@@ -8,7 +8,7 @@ import calendarSyncConfigsDAO from '../dataAccess/calendarSyncConfigsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
-import { applyEntityOp } from '../lib/applyEntityOp.js';
+import { applyOpToStoredRow } from '../lib/applyOpToStoredRow.js';
 import { maybePushToGCal } from '../lib/calendarPushback.js';
 import { DONE_COLOR_ID } from '../lib/doneMarker.js';
 import type { ItemInterface, RoutineInterface } from '../types/entities.js';
@@ -203,15 +203,18 @@ describe('disconnect/reconnect — lastKnownCalendar* rename and strong-key rest
         });
 
         // Interleave a competing mutation between findArray (which already located the candidate)
-        // and the conditional updateOne (which checks the `lastKnownCalendarEventId` guard).
-        // Spy on itemsDAO.updateOne: when the restore's conditional update fires, apply the rival
-        // claim first — that flips the candidate's markers, so the real updateOne matches 0 docs
+        // and the conditional write (which checks the `lastKnownCalendarEventId` guard).
+        // Spy on itemsDAO.findOneAndUpdate: when the restore's conditional write fires, apply the rival
+        // claim first — that flips the candidate's markers, so the real write matches 0 docs
         // and the restore returns undefined. The caller then falls through to the naked/create path.
         const realUpdateOne = itemsDAO.updateOne.bind(itemsDAO);
-        vi.spyOn(itemsDAO, 'updateOne').mockImplementation(async (filter, update, options) => {
+        const realFindOneAndUpdate = itemsDAO.findOneAndUpdate.bind(itemsDAO);
+        let rivalClaimed = false;
+        vi.spyOn(itemsDAO, 'findOneAndUpdate').mockImplementation(async (filter, update) => {
             type FilterShape = { lastKnownCalendarEventId?: string };
             const matchesRestoreGuard = (filter as FilterShape).lastKnownCalendarEventId === 'gcal-toctou-1';
             if (matchesRestoreGuard) {
+                rivalClaimed = true;
                 // Rival webhook restored the item first — clears the markers and binds the calendar* fields.
                 await realUpdateOne(
                     { _id: 'item-toctou', user: userId },
@@ -221,7 +224,7 @@ describe('disconnect/reconnect — lastKnownCalendar* rename and strong-key rest
                     },
                 );
             }
-            return await realUpdateOne(filter, update, options);
+            return await realFindOneAndUpdate(filter, update);
         });
 
         vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({
@@ -240,6 +243,7 @@ describe('disconnect/reconnect — lastKnownCalendar* rename and strong-key rest
 
         const res = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
         expect(res.status).toBe(200);
+        expect(rivalClaimed).toBe(true);
 
         // The rival's restore wins → the loser's `tryRestoreFromLastKnownEventId` returns undefined and
         // falls through to the create path. That insert now collides on the unique
@@ -803,9 +807,9 @@ describe('disconnect/reconnect — lastKnownCalendar* rename and strong-key rest
         // Interleave the race: a rival sync activates a routine on the same series AFTER the restore
         // candidate was read but BEFORE its conditional update executes. The reactivating $set then
         // violates uniq_active_routine_per_gcal_series — the catch must treat it as a miss, not 500.
-        const realUpdateOne = routinesDAO.updateOne.bind(routinesDAO);
+        const realFindOneAndUpdate = routinesDAO.findOneAndUpdate.bind(routinesDAO);
         let rivalInjected = false;
-        vi.spyOn(routinesDAO, 'updateOne').mockImplementation(async (filter, update, options) => {
+        vi.spyOn(routinesDAO, 'findOneAndUpdate').mockImplementation(async (filter, update) => {
             type FilterShape = { lastKnownCalendarEventId?: string };
             if ((filter as FilterShape).lastKnownCalendarEventId === 'gcal-master-race-restore' && !rivalInjected) {
                 rivalInjected = true;
@@ -819,7 +823,7 @@ describe('disconnect/reconnect — lastKnownCalendar* rename and strong-key rest
                     }),
                 );
             }
-            return await realUpdateOne(filter, update, options);
+            return await realFindOneAndUpdate(filter, update);
         });
 
         vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({
@@ -1223,13 +1227,13 @@ describe('pushback self-heal — stale calendarIntegrationId falls back to user 
         expect(postHeal!.calendarSyncConfigId).toBe('sync-config-1');
         expect(postHeal!.updatedTs).toBe(t1);
 
-        // Step 2: a real client edit with updatedTs T2 (newer than T1) replays via applyEntityOp.
+        // Step 2: a real client edit with updatedTs T2 (newer than T1) replays via applyOpToStoredRow.
         const clientEdit: ItemInterface = {
             ...postHeal!,
             title: 'User edited title',
             updatedTs: t2,
         };
-        await applyEntityOp(userId, {
+        await applyOpToStoredRow(userId, {
             _id: 'op-client-edit',
             user: userId,
             deviceId: 'device-client',

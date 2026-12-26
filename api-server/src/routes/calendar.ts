@@ -8,6 +8,7 @@ dayjs.extend(timezone);
 
 import { google } from 'googleapis';
 import { type Context, Hono } from 'hono';
+import type { Filter } from 'mongodb';
 import { requireCronSecret } from '../auth/cronSecret.js';
 import { authenticateRequest } from '../auth/middleware.js';
 import type { CalendarProvider, EventSyncResult, GCalEvent, GCalException } from '../calendarProviders/CalendarProvider.js';
@@ -42,8 +43,10 @@ import { revokeGoogleGrant } from '../lib/googleTokenRevoke.js';
 import { toInstant } from '../lib/isoInstant.js';
 import { htmlToMarkdown, markdownToHtml } from '../lib/markdownHtml.js';
 import { isDuplicateKeyError } from '../lib/mongoErrors.js';
+import { rowChangeBetween, type StampedWrite, stampedUpdatePipeline, writeManyStamped, writeStamped } from '../lib/monotonicStamp.js';
 import { recordOperation } from '../lib/operationHelpers.js';
 import { exceptionsWithinSeries, withoutExceptionsPastSeriesEnd } from '../lib/routineExceptionPrune.js';
+import { type RoutineException, rebaseRoutineExceptions } from '../lib/routineExceptionRebase.js';
 import {
     buildCalendarInstanceEventId,
     normalizeMasterEventId,
@@ -530,8 +533,8 @@ async function rewriteMarkersToLiveIntegration(userId: string, filter: StaleMark
     if (!hasAtLeastOne(staleItems) && !hasAtLeastOne(staleRoutines)) {
         return;
     }
-    const set = { $set: { lastKnownCalendarIntegrationId: liveIntegrationId, updatedTs: dayjs().toISOString() } } as const;
-    await Promise.all([itemsDAO.updateMany(filter, set), routinesDAO.updateMany(filter, set)]);
+    const repoint = stampedUpdatePipeline<CalendarLinkedRow>({ set: { lastKnownCalendarIntegrationId: liveIntegrationId }, clock: dayjs().toISOString() });
+    await Promise.all([itemsDAO.updateMany(filter, repoint), routinesDAO.updateMany(filter, repoint)]);
     await recordRepairOpsForOrphans(userId, staleItems, staleRoutines);
 }
 
@@ -784,6 +787,19 @@ calendarRoutes.get('/all-sync-configs', authenticateRequest, async (c) => {
  */
 type CalendarLinkDAO = { updateMany: (filter: object, update: object) => Promise<unknown> };
 
+/** The calendar-link fields items and routines share — what the disconnect and reconnect writers move. */
+type CalendarLinkedRow = Pick<
+    ItemInterface,
+    | 'updatedTs'
+    | 'calendarEventId'
+    | 'calendarIntegrationId'
+    | 'calendarSyncConfigId'
+    | 'lastKnownCalendarEventId'
+    | 'lastKnownCalendarIntegrationId'
+    | 'lastKnownCalendarSyncConfigId'
+    | 'lastKnownCalendarAccountEmail'
+>;
+
 async function renameOrUnsetCalendarLinkFields(dao: CalendarLinkDAO, baseFilter: object, now: string, accountEmail?: string): Promise<void> {
     await Promise.all([renameCalendarLinkFieldsToLastKnown(dao, baseFilter, now, accountEmail), unsetUnpushedCalendarLinkFields(dao, baseFilter, now)]);
 }
@@ -791,23 +807,24 @@ async function renameOrUnsetCalendarLinkFields(dao: CalendarLinkDAO, baseFilter:
 async function renameCalendarLinkFieldsToLastKnown(dao: CalendarLinkDAO, baseFilter: object, now: string, accountEmail?: string): Promise<void> {
     await dao.updateMany(
         { ...baseFilter, calendarEventId: { $exists: true } },
-        {
-            $rename: {
+        stampedUpdatePipeline<CalendarLinkedRow>({
+            rename: {
                 calendarEventId: 'lastKnownCalendarEventId',
                 calendarIntegrationId: 'lastKnownCalendarIntegrationId',
                 calendarSyncConfigId: 'lastKnownCalendarSyncConfigId',
             },
             // Stamp the origin account so a later reconnect can tell same-account (rewrite markers) from
             // a different-account one (wipe them). Lowercased to match the integration's stored form.
-            $set: { updatedTs: now, ...(accountEmail ? { lastKnownCalendarAccountEmail: accountEmail.toLowerCase() } : {}) },
-        },
+            set: accountEmail ? { lastKnownCalendarAccountEmail: accountEmail.toLowerCase() } : {},
+            clock: now,
+        }),
     );
 }
 
 async function unsetUnpushedCalendarLinkFields(dao: CalendarLinkDAO, baseFilter: object, now: string): Promise<void> {
     await dao.updateMany(
         { ...baseFilter, calendarEventId: { $exists: false } },
-        { $unset: { calendarIntegrationId: '', calendarSyncConfigId: '' }, $set: { updatedTs: now } },
+        stampedUpdatePipeline<CalendarLinkedRow>({ unset: ['calendarIntegrationId', 'calendarSyncConfigId'], clock: now }),
     );
 }
 
@@ -836,10 +853,12 @@ async function trashItemsForIntegration(userId: string, integrationId: string, n
         // Free `calendarInstanceEventId` on trash so a reconnect re-import can regenerate these
         // occurrences — a trashed item otherwise keeps reserving its id on the presence-partial
         // unique index, silently E11000-blocking the new routine's inserts (→ invisible series).
-        await itemsDAO.updateMany(
-            { _id: { $in: openIds }, user: userId },
-            { $set: { status: 'trash', updatedTs: now }, $unset: { calendarInstanceEventId: '' } },
-        );
+        await writeManyStamped(itemsDAO, {
+            filter: { _id: { $in: openIds }, user: userId },
+            set: { status: 'trash' },
+            unset: ['calendarInstanceEventId'],
+            clock: now,
+        });
     }
     if (hasAtLeastOne(doneIds)) {
         // Done items: unlink only (clear calendar fields, status stays 'done'). Same shape as
@@ -915,7 +934,7 @@ async function trashRoutinesForIntegration(userId: string, routines: RoutineInte
         return;
     }
     const ids = routines.map((r) => r._id);
-    await routinesDAO.updateMany({ _id: { $in: ids }, user: userId }, { $set: { active: false, updatedTs: now } });
+    await writeManyStamped(routinesDAO, { filter: { _id: { $in: ids }, user: userId }, set: { active: false }, clock: now });
     // Rename link fields to lastKnown* (same shape as the keep path) so a same-account reconnect
     // RESTORES these routines via `tryRestoreRoutineFromLastKnownEventId` instead of minting duplicate
     // twins — the deactivated routines would otherwise keep pointing at the deleted integration id,
@@ -1263,8 +1282,8 @@ async function clearSyncConfigReferences(userId: string, configId: string, now: 
     const routineIds = routinesBefore.map((r) => r._id);
 
     await Promise.all([
-        itemsDAO.updateMany({ user: userId, calendarSyncConfigId: configId }, { $unset: { calendarSyncConfigId: '' }, $set: { updatedTs: now } }),
-        routinesDAO.updateMany({ user: userId, calendarSyncConfigId: configId }, { $unset: { calendarSyncConfigId: '' }, $set: { updatedTs: now } }),
+        writeManyStamped(itemsDAO, { filter: { user: userId, calendarSyncConfigId: configId }, unset: ['calendarSyncConfigId'], clock: now }),
+        writeManyStamped(routinesDAO, { filter: { user: userId, calendarSyncConfigId: configId }, unset: ['calendarSyncConfigId'], clock: now }),
     ]);
 
     // Re-fetch by stable IDs so operation snapshots reflect the persisted post-write state.
@@ -1353,17 +1372,19 @@ calendarRoutes.post('/integrations/:id/link-routine/:routineId', authenticateReq
     // our own description for an inbound change and doesn't synthesize spurious instance exceptions
     // (buildModifiedException compares each instance description against this baseline).
     const pushedDescription = routine.template.notes !== undefined ? markdownToHtml(routine.template.notes) : undefined;
-    const updatedRoutine: RoutineInterface = {
-        ...routine,
-        calendarEventId,
-        calendarIntegrationId: integrationId,
-        ...(pushedDescription !== undefined ? { lastSyncedNotes: pushedDescription } : {}),
-        updatedTs: now,
-    };
-    await routinesDAO.replaceById(routineId, updatedRoutine);
+    // Only the link fields: the routine was read before the Google call above, and an edit that
+    // landed meanwhile must survive in the row and in the op every device pulls.
+    const linkedRoutine = await writeStamped(routinesDAO, {
+        filter: { _id: routineId, user: userId },
+        set: { calendarEventId, calendarIntegrationId: integrationId, ...(pushedDescription !== undefined ? { lastSyncedNotes: pushedDescription } : {}) },
+        clock: now,
+    });
+    if (!linkedRoutine) {
+        return c.json({ error: 'Routine not found' }, 404);
+    }
 
     // Record as an operation so other devices sync the calendarEventId update.
-    await recordOperation(userId, { entityType: 'routine', entityId: routineId, snapshot: updatedRoutine, opType: 'update', now });
+    await recordOperation(userId, { entityType: 'routine', entityId: routineId, snapshot: linkedRoutine, opType: 'update', now });
 
     return c.json({ calendarEventId }, 201);
 });
@@ -1804,30 +1825,29 @@ function lastGCalContactTs(item: ItemInterface): string {
     return pushed > synced ? pushed : synced;
 }
 
+/** The disconnect-with-keep marker: where a row was linked before its integration went away. */
+const LAST_KNOWN_MARKER_FIELDS = [
+    'lastKnownCalendarEventId',
+    'lastKnownCalendarIntegrationId',
+    'lastKnownCalendarSyncConfigId',
+    'lastKnownCalendarAccountEmail',
+] as const;
+
 /** Clears all four lastKnown* marker fields on an item row and records the op. Returns the cleared snapshot. */
 async function clearItemMarkers(item: ItemInterface, ctx: SyncContext, extraSet: Partial<ItemInterface> = {}): Promise<ItemInterface | undefined> {
     const itemId = item._id;
     if (!itemId) {
         return undefined;
     }
-    const result = await itemsDAO.updateOne(
-        { _id: itemId, user: ctx.userId, lastKnownCalendarEventId: { $exists: true } },
-        {
-            $set: { updatedTs: ctx.now, ...extraSet },
-            $unset: {
-                lastKnownCalendarEventId: '',
-                lastKnownCalendarIntegrationId: '',
-                lastKnownCalendarSyncConfigId: '',
-                lastKnownCalendarAccountEmail: '',
-            },
-        },
-    );
-    if (result.matchedCount === 0) {
-        return undefined; // concurrent sweep/restore won — nothing left to do
-    }
-    const cleared = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
+    const { updatedTs: _stampedByTheWrite, ...extraFields } = extraSet;
+    const cleared = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId, lastKnownCalendarEventId: { $exists: true } },
+        set: extraFields,
+        unset: LAST_KNOWN_MARKER_FIELDS,
+        clock: ctx.now,
+    });
     if (!cleared) {
-        return undefined;
+        return undefined; // concurrent sweep/restore won — nothing left to do
     }
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: cleared, opType: 'update', now: ctx.now }));
     return cleared;
@@ -1946,22 +1966,12 @@ async function sweepMarkerItems(
 
 /** Clears a marker routine's lastKnown* fields (optionally deactivating it) and records the op. */
 async function clearRoutineMarkers(routine: RoutineInterface, ctx: SyncContext, deactivate: boolean): Promise<RoutineInterface | undefined> {
-    const result = await routinesDAO.updateOne(
-        { _id: routine._id, user: ctx.userId, lastKnownCalendarEventId: { $exists: true } },
-        {
-            $set: { updatedTs: ctx.now, ...(deactivate ? { active: false } : {}) },
-            $unset: {
-                lastKnownCalendarEventId: '',
-                lastKnownCalendarIntegrationId: '',
-                lastKnownCalendarSyncConfigId: '',
-                lastKnownCalendarAccountEmail: '',
-            },
-        },
-    );
-    if (result.matchedCount === 0) {
-        return undefined;
-    }
-    const cleared = await routinesDAO.findByOwnerAndId(routine._id, ctx.userId);
+    const cleared = await writeStamped(routinesDAO, {
+        filter: { _id: routine._id, user: ctx.userId, lastKnownCalendarEventId: { $exists: true } },
+        set: deactivate ? { active: false } : {},
+        unset: LAST_KNOWN_MARKER_FIELDS,
+        clock: ctx.now,
+    });
     if (!cleared) {
         return undefined;
     }
@@ -1998,11 +2008,7 @@ async function resolveGoneMarkerRoutine(
     if (cleared && routine.active) {
         result.deactivatedRoutines += 1;
         // Trash the future generated items the dead series would otherwise keep showing in the app.
-        await updateItemsAndRecordOps(ctx, {
-            filter: { user: ctx.userId, routineId: routine._id, status: 'calendar', timeStart: { $gte: ctx.now } },
-            setFields: { status: 'trash', updatedTs: ctx.now },
-            unsetFields: { calendarInstanceEventId: '' },
-        });
+        await trashItemsAndRecordOps(ctx, { user: ctx.userId, routineId: routine._id, status: 'calendar', timeStart: { $gte: ctx.now } });
     } else if (cleared) {
         result.clearedMarkers += 1;
     }
@@ -2226,22 +2232,16 @@ async function repairOneOrphanedDoneItem(
 
 /** Writes the link onto the done row (only if still unlinked) and records the op. Returns the op, or undefined when another writer got there first. */
 async function stampRelinkedDoneItem(itemId: string, source: CalendarSource, event: GCalEvent, ctx: SyncContext): Promise<OperationInterface | undefined> {
-    const update = await itemsDAO.updateOne(
-        { _id: itemId, user: ctx.userId, calendarEventId: { $exists: false } },
-        {
-            $set: {
-                calendarEventId: event.id,
-                calendarIntegrationId: source.integration._id,
-                calendarSyncConfigId: source.config._id,
-                ...(event.htmlLink ? { htmlLink: event.htmlLink } : {}),
-                updatedTs: ctx.now,
-            },
+    const relinked = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId, calendarEventId: { $exists: false } },
+        set: {
+            calendarEventId: event.id,
+            calendarIntegrationId: source.integration._id,
+            calendarSyncConfigId: source.config._id,
+            ...(event.htmlLink ? { htmlLink: event.htmlLink } : {}),
         },
-    );
-    if (update.matchedCount === 0) {
-        return undefined;
-    }
-    const relinked = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
+        clock: ctx.now,
+    });
     if (!relinked) {
         return undefined;
     }
@@ -2824,9 +2824,14 @@ async function detectAndLinkSplits(
             continue;
         }
 
-        const linked: RoutineInterface = { ...tail, splitFromRoutineId: parent._id, updatedTs: ctx.now };
-        await routinesDAO.replaceById(tail._id, linked);
-        ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: tail._id, snapshot: linked, opType: 'update', now: ctx.now }));
+        const linked = await writeStamped(routinesDAO, {
+            filter: { _id: tail._id, user: ctx.userId },
+            set: { splitFromRoutineId: parent._id },
+            clock: ctx.now,
+        });
+        if (linked) {
+            ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: tail._id, snapshot: linked, opType: 'update', now: ctx.now }));
+        }
     }
 }
 
@@ -3123,8 +3128,11 @@ async function rekeySuccessorRebasedId(routine: RoutineInterface, rebasedEventId
     if (routine.calendarRebasedEventId === rebasedEventId) {
         return routine;
     }
-    await routinesDAO.updateOne({ _id: routine._id, user: ctx.userId }, { $set: { calendarRebasedEventId: rebasedEventId, updatedTs: ctx.now } });
-    const fresh = await routinesDAO.findByOwnerAndId(routine._id, ctx.userId);
+    const fresh = await writeStamped(routinesDAO, {
+        filter: { _id: routine._id, user: ctx.userId },
+        set: { calendarRebasedEventId: rebasedEventId },
+        clock: ctx.now,
+    });
     if (!fresh) {
         return { ...routine, calendarRebasedEventId: rebasedEventId, updatedTs: ctx.now };
     }
@@ -3290,11 +3298,7 @@ async function retireRoutineOnDeadChain(routine: RoutineInterface, terminal: Cha
     // deactivateRoutineFromGCal trashes items from `now` forward; the chain died at `endedAt`, which
     // can predate now by days — items generated in that gap are phantoms for meetings that never
     // happened. Sweep them too.
-    await updateItemsAndRecordOps(ctx, {
-        filter: { user: ctx.userId, routineId: routine._id, status: 'calendar', timeStart: { $gt: terminal.endedAt } },
-        setFields: { status: 'trash', updatedTs: ctx.now },
-        unsetFields: { calendarInstanceEventId: '' },
-    });
+    await trashItemsAndRecordOps(ctx, { user: ctx.userId, routineId: routine._id, status: 'calendar', timeStart: { $gt: terminal.endedAt } });
 }
 
 /**
@@ -3525,37 +3529,24 @@ async function restoreRoutineCalendarLink(
         return undefined;
     }
     const reactivate = !candidate.active && rrule !== null && isOpenRrule(rrule);
-    try {
-        const result = await routinesDAO.updateOne(
-            { _id: candidate._id, user: ctx.userId, lastKnownCalendarEventId: event.id },
-            {
-                $set: {
-                    calendarEventId: event.id,
-                    calendarIntegrationId: source.integration._id,
-                    calendarSyncConfigId: source.config._id,
-                    ...(reactivate ? { active: true } : {}),
-                    updatedTs: ctx.now,
-                },
-                $unset: {
-                    lastKnownCalendarEventId: '',
-                    lastKnownCalendarIntegrationId: '',
-                    lastKnownCalendarSyncConfigId: '',
-                    lastKnownCalendarAccountEmail: '',
-                },
-            },
-        );
-        if (result.matchedCount === 0) {
-            return undefined;
-        }
-    } catch (err) {
+    const restored = await writeStamped(routinesDAO, {
+        filter: { _id: candidate._id, user: ctx.userId, lastKnownCalendarEventId: event.id },
+        set: {
+            calendarEventId: event.id,
+            calendarIntegrationId: source.integration._id,
+            calendarSyncConfigId: source.config._id,
+            ...(reactivate ? { active: true } : {}),
+        },
+        unset: LAST_KNOWN_MARKER_FIELDS,
+        clock: ctx.now,
+    }).catch((err: unknown) => {
         // uniq_active_routine_per_gcal_series: a concurrent sync already activated a routine on this
         // series — treat the race loser as a miss (createRoutineFromGCal has its own duplicate guard).
         if (isDuplicateKeyError(err)) {
-            return undefined;
+            return null;
         }
         throw err;
-    }
-    const restored = await routinesDAO.findByOwnerAndId(candidate._id, ctx.userId);
+    });
     if (!restored) {
         return undefined;
     }
@@ -3581,24 +3572,15 @@ async function relinkRoutineToEvent(
     source: CalendarSource,
     ctx: SyncContext,
 ): Promise<RoutineInterface | undefined> {
-    const result = await routinesDAO.updateOne(
-        { _id: routine._id, user: ctx.userId, calendarEventId: { $exists: false }, calendarIntegrationId: { $exists: false } },
-        {
-            $set: {
-                calendarEventId: event.id,
-                calendarIntegrationId: source.integration._id,
-                calendarSyncConfigId: source.config._id,
-                updatedTs: ctx.now,
-            },
-        },
-    );
-    if (result.matchedCount === 0) {
-        return undefined;
-    }
-    const relinked = await routinesDAO.findByOwnerAndId(routine._id, ctx.userId);
+    const relinked = await writeStamped(routinesDAO, {
+        filter: { _id: routine._id, user: ctx.userId, calendarEventId: { $exists: false }, calendarIntegrationId: { $exists: false } },
+        set: { calendarEventId: event.id, calendarIntegrationId: source.integration._id, calendarSyncConfigId: source.config._id },
+        clock: ctx.now,
+    });
     if (!relinked) {
         return undefined;
     }
+
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: routine._id, snapshot: relinked, opType: 'update', now: ctx.now }));
     console.log(`[gcal-sync] relinked naked routine to GCal event | routineId=${routine._id} eventId=${event.id}`);
     return relinked;
@@ -3889,10 +3871,14 @@ async function unlinkDoneMasterDuplicate(duplicate: ItemInterface, ctx: SyncCont
     if (!itemId) {
         return;
     }
-    await itemsDAO.updateOne({ _id: itemId, user: ctx.userId }, { $set: { updatedTs: ctx.now }, $unset: { calendarEventId: '', calendarInstanceEventId: '' } });
-    const { calendarEventId: _unlinked, calendarInstanceEventId: _unlinkedInstance, ...kept } = duplicate;
-    const snapshot = { ...kept, updatedTs: ctx.now };
-    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot, opType: 'update', now: ctx.now }));
+    const snapshot = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId },
+        unset: ['calendarEventId', 'calendarInstanceEventId'],
+        clock: ctx.now,
+    });
+    if (snapshot) {
+        ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot, opType: 'update', now: ctx.now }));
+    }
 }
 
 async function updateRoutineFromGCal(existing: RoutineInterface, event: GCalEvent, rrule: string, source: CalendarSource, ctx: SyncContext): Promise<void> {
@@ -3981,7 +3967,6 @@ async function updateRoutineFromGCal(existing: RoutineInterface, event: GCalEven
               }
             : {}),
         ...pickGCalOwnedFields(event),
-        updatedTs: ctx.now,
     };
     // This function only runs for CONFIRMED masters (the cancelled branch returns earlier), so a
     // structurally-newer payload is GCal itself proving the series alive — any cancellation-retirement
@@ -3999,7 +3984,11 @@ async function updateRoutineFromGCal(existing: RoutineInterface, event: GCalEven
     // emitted each sync — bloating the op log and spamming web push. Skip only the routine-entity
     // write when nothing but `updatedTs` changed; item-side propagation below has its own guards.
     const hasEntityDelta = stableStringify({ ...updated, updatedTs: '' }) !== stableStringify({ ...fresh, updatedTs: '' });
-    const persisted = hasEntityDelta ? await replaceRoutineGuardingActiveSlot(routineId, updated, fresh) : updated;
+    const persisted = hasEntityDelta ? await writeRoutineGuardingActiveSlot({ read: fresh, merged: updated }, ctx) : updated;
+    if (!persisted) {
+        // Deleted (or moved to another account) since it was read — nothing left to update or propagate.
+        return;
+    }
     if (hasEntityDelta) {
         ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: routineId, snapshot: persisted, opType: 'update', now: ctx.now }));
     }
@@ -4008,11 +3997,7 @@ async function updateRoutineFromGCal(existing: RoutineInterface, event: GCalEven
     if (newlyGainsUntil) {
         const untilDate = extractUntilFromRrule(rrule);
         if (untilDate) {
-            await updateItemsAndRecordOps(ctx, {
-                filter: { user: ctx.userId, routineId, status: 'calendar', timeStart: { $gt: untilDate } },
-                setFields: { status: 'trash', updatedTs: ctx.now },
-                unsetFields: { calendarInstanceEventId: '' },
-            });
+            await trashItemsAndRecordOps(ctx, { user: ctx.userId, routineId, status: 'calendar', timeStart: { $gt: untilDate } });
         }
     }
 
@@ -4055,26 +4040,37 @@ async function isActiveSlotTakenByAnother(routine: RoutineInterface, ctx: SyncCo
     return hasAtLeastOne(holders);
 }
 
+/** A routine as the sync read it, and the row its merge with the Google master produced. */
+interface RoutineMerge {
+    read: RoutineInterface;
+    merged: RoutineInterface;
+}
+
 /**
- * `replaceById` wrapper that survives an activation race on `uniq_active_routine_per_gcal_series`:
+ * Writes the fields the merge changed (never the whole row: an edit that landed on any other field
+ * since the read survives) and returns the stored routine, or null when it no longer exists.
+ */
+function writeRoutineMerge({ read, merged }: RoutineMerge, ctx: SyncContext) {
+    return writeStamped(routinesDAO, { filter: { _id: read._id, user: ctx.userId }, ...rowChangeBetween(read, merged), clock: ctx.now });
+}
+
+/**
+ * Routine write that survives an activation race on `uniq_active_routine_per_gcal_series`:
  * a write flipping `active: true` can still collide when a concurrent sync activated another routine
  * on the same series between the slot check and this write. A duplicate-key abort here used to kill
  * the WHOLE sync — and, because the sync token never advances on failure, every retry died at the
  * same spot. Instead, retry once keeping the routine inactive (the slot holder is the live series);
  * any other error, or an E11000 not caused by our activation, still propagates.
  */
-async function replaceRoutineGuardingActiveSlot(routineId: string, updated: RoutineInterface, fresh: RoutineInterface): Promise<RoutineInterface> {
+async function writeRoutineGuardingActiveSlot(merge: RoutineMerge, ctx: SyncContext): Promise<RoutineInterface | null> {
     try {
-        await routinesDAO.replaceById(routineId, updated);
-        return updated;
+        return await writeRoutineMerge(merge, ctx);
     } catch (err) {
-        if (!isDuplicateKeyError(err) || !updated.active || fresh.active) {
+        if (!isDuplicateKeyError(err) || !merge.merged.active || merge.read.active) {
             throw err;
         }
-        console.warn(`[gcal-sync] routine reactivation raced E11000 — keeping it inactive | routineId=${routineId}`);
-        const keptInactive: RoutineInterface = { ...updated, active: false };
-        await routinesDAO.replaceById(routineId, keptInactive);
-        return keptInactive;
+        console.warn(`[gcal-sync] routine reactivation raced E11000 — keeping it inactive | routineId=${merge.read._id}`);
+        return await writeRoutineMerge({ read: merge.read, merged: { ...merge.merged, active: false } }, ctx);
     }
 }
 
@@ -4107,55 +4103,27 @@ async function propagateMasterGCalOwnedChangesToItems(routine: RoutineInterface,
             // survive a master attendee/organizer change reaching this item.
             const overrideSlice = override ? pickGCalOwnedExceptionFields(override) : {};
             const { merged, clearableKeys } = mergeGCalOwnedForInstance(routine, overrideSlice);
-            const updateOps = buildGCalOwnedFieldUpdate(merged, clearableKeys);
-            if (updateOps.$set === undefined && updateOps.$unset === undefined) {
+            const ownedFields = pickGCalOwnedRoutineFields(merged);
+            if (Object.keys(ownedFields).length === 0 && clearableKeys.length === 0) {
                 return;
             }
-            const setOps = { ...(updateOps.$set ?? {}), updatedTs: ctx.now };
             // Mirrors applyModifiedExceptionToOne: filter on the snapshot's updatedTs so a
             // concurrent /sync/push edit landing between the find and the write loses cleanly.
-            const result = await itemsDAO.updateOne({ _id: itemId, user: ctx.userId, updatedTs: item.updatedTs } as never, {
-                $set: setOps,
-                ...(updateOps.$unset ? { $unset: updateOps.$unset } : {}),
+            const refreshed = await writeStamped(itemsDAO, {
+                filter: { _id: itemId, user: ctx.userId, updatedTs: item.updatedTs },
+                // Present merged keys are set; keys carried by neither surface (minus the responseStatus
+                // carve-out — see `mergeGCalOwnedForInstance`) are removed so inherited stale values clear.
+                set: ownedFields,
+                unset: clearableKeys,
+                clock: ctx.now,
             });
-            if (result.matchedCount === 0) {
-                console.log(`[gcal-sync] propagateMasterGCalOwnedChangesToItems: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
-                return;
-            }
-            const refreshed = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
             if (!refreshed) {
+                console.log(`[gcal-sync] propagateMasterGCalOwnedChangesToItems: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
                 return;
             }
             ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: refreshed, opType: 'update', now: ctx.now }));
         }),
     );
-}
-
-/**
- * Builds `$set` / `$unset` slices for a Mongo update: present merged keys get `$set`, and
- * `clearableKeys` (keys carried by neither surface, minus the responseStatus carve-out — see
- * `mergeGCalOwnedForInstance`) get `$unset` to clear inherited stale values. Returns undefined
- * slices when neither operation has any keys, so the caller can skip the write.
- */
-function buildGCalOwnedFieldUpdate(
-    merged: GCalOwnedSlice,
-    clearableKeys: (typeof GCAL_OWNED_ROUTINE_KEYS)[number][],
-): {
-    $set?: Record<string, unknown>;
-    $unset?: Record<string, ''>;
-} {
-    const setOps: Record<string, unknown> = {};
-    for (const key of GCAL_OWNED_ROUTINE_KEYS) {
-        const value = merged[key];
-        if (value !== undefined) {
-            setOps[key] = value;
-        }
-    }
-    const unsetOps = Object.fromEntries(clearableKeys.map((key) => [key, '' as const]));
-    return {
-        ...(Object.keys(setOps).length > 0 ? { $set: setOps } : {}),
-        ...(clearableKeys.length > 0 ? { $unset: unsetOps } : {}),
-    };
 }
 
 /**
@@ -4206,17 +4174,19 @@ async function deactivateRoutineFromGCal(existing: RoutineInterface | undefined,
     const cappedRrule = opts?.capRruleFrom ? { rrule: addUntilToRrule(current.rrule, opts.capRruleFrom) } : {};
     // `retiredByGCal` records that this deactivation is GCal truth, not an accident of sync — the
     // `/maintenance` heals skip marked rows instead of resurrecting the phantoms this retirement removes.
-    const updated: RoutineInterface = { ...current, ...cappedRrule, active: false, retiredByGCal: true, updatedTs: ctx.now };
-    await routinesDAO.replaceById(routineId, updated);
+    const updated = await writeStamped(routinesDAO, {
+        filter: { _id: routineId, user: ctx.userId },
+        set: { ...cappedRrule, active: false, retiredByGCal: true },
+        clock: ctx.now,
+    });
+    if (!updated) {
+        return;
+    }
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: routineId, snapshot: updated, opType: 'update', now: ctx.now }));
 
     // Trash all future items belonging to this routine — freeing their instance ids so a replacement
     // routine on the same series can regenerate them.
-    await updateItemsAndRecordOps(ctx, {
-        filter: { user: ctx.userId, routineId, status: 'calendar', timeStart: { $gte: ctx.now } },
-        setFields: { status: 'trash', updatedTs: ctx.now },
-        unsetFields: { calendarInstanceEventId: '' },
-    });
+    await trashItemsAndRecordOps(ctx, { user: ctx.userId, routineId, status: 'calendar', timeStart: { $gte: ctx.now } });
 }
 
 // ── Notes/description conflict resolution ───────────────────────────────────
@@ -4400,22 +4370,12 @@ async function applyGCalOwnedRoutineDeltaOnly(existing: RoutineInterface, event:
     // LWW gates reject the op, leaving those devices permanently divergent on the GCal-owned fields.
     // Notes-LWW (`resolveInboundNotes`) and the gone-master guard now see this write as a local
     // touch at ctx.now — the same window any local edit would open.
-    const setOps: Record<string, unknown> = { updatedTs: ctx.now };
-    const unsetOps: Record<string, ''> = {};
-    for (const key of GCAL_OWNED_ROUTINE_KEYS) {
-        const value = event[key];
-        if (value === undefined) {
-            unsetOps[key] = '';
-        } else {
-            setOps[key] = value;
-        }
-    }
-    const updateDoc: { $set: Record<string, unknown>; $unset?: Record<string, ''> } = { $set: setOps };
-    if (Object.keys(unsetOps).length > 0) {
-        updateDoc.$unset = unsetOps;
-    }
-    await routinesDAO.updateOne({ _id: routineId, user: ctx.userId }, updateDoc);
-    const updated = await routinesDAO.findByOwnerAndId(routineId, ctx.userId);
+    const updated = await writeStamped(routinesDAO, {
+        filter: { _id: routineId, user: ctx.userId },
+        set: pickGCalOwnedRoutineFields(event),
+        unset: GCAL_OWNED_ROUTINE_KEYS.filter((key) => event[key] === undefined),
+        clock: ctx.now,
+    });
     if (!updated) {
         return;
     }
@@ -4477,22 +4437,12 @@ async function tryRestoreFromLastKnownEventId(event: CalendarEvent, source: Cale
         return undefined;
     }
     const itemId = candidate._id;
-    const result = await itemsDAO.updateOne(
-        { _id: itemId, user: ctx.userId, lastKnownCalendarEventId: event.id },
-        {
-            $set: {
-                calendarEventId: event.id,
-                calendarIntegrationId: source.integration._id,
-                calendarSyncConfigId: source.config._id,
-                updatedTs: ctx.now,
-            },
-            $unset: { lastKnownCalendarEventId: '', lastKnownCalendarIntegrationId: '', lastKnownCalendarSyncConfigId: '', lastKnownCalendarAccountEmail: '' },
-        },
-    );
-    if (result.matchedCount === 0) {
-        return undefined;
-    }
-    const restored = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
+    const restored = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId, lastKnownCalendarEventId: event.id },
+        set: { calendarEventId: event.id, calendarIntegrationId: source.integration._id, calendarSyncConfigId: source.config._id },
+        unset: LAST_KNOWN_MARKER_FIELDS,
+        clock: ctx.now,
+    });
     if (!restored) {
         return undefined;
     }
@@ -4563,24 +4513,15 @@ async function relinkBestNakedCandidate(
     if (!itemId) {
         return undefined;
     }
-    const result = await itemsDAO.updateOne(
-        { _id: itemId, user: ctx.userId, calendarEventId: { $exists: false }, calendarIntegrationId: { $exists: false } },
-        {
-            $set: {
-                calendarEventId: event.id,
-                calendarIntegrationId: source.integration._id,
-                calendarSyncConfigId: source.config._id,
-                updatedTs: ctx.now,
-            },
-        },
-    );
-    if (result.matchedCount === 0) {
-        return undefined;
-    }
-    const relinked = await itemsDAO.findOne({ _id: itemId, user: ctx.userId });
+    const relinked = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId, calendarEventId: { $exists: false }, calendarIntegrationId: { $exists: false } },
+        set: { calendarEventId: event.id, calendarIntegrationId: source.integration._id, calendarSyncConfigId: source.config._id },
+        clock: ctx.now,
+    });
     if (!relinked) {
         return undefined;
     }
+
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: relinked, opType: 'update', now: ctx.now }));
     console.log(`[gcal-sync] relinked naked item to GCal event | itemId=${itemId} eventId=${event.id}`);
     return relinked;
@@ -4682,11 +4623,8 @@ async function reviveTrashedCalendarItem(existing: ItemInterface, event: Calenda
             calendarSyncConfigId: source.config._id,
             ...pickGCalOwnedFields(event),
             lastSyncedFromGCalTs: event.updated,
-            updatedTs: ctx.now,
         };
-        const restored = clearOmittedGCalOwnedFields(merged, event);
-        await itemsDAO.replaceById(itemId, restored);
-        ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: restored, opType: 'update', now: ctx.now }));
+        await writeItemMergeAndRecordOp({ read: existing, merged: clearOmittedGCalOwnedFields(merged, event) }, ctx);
         return;
     }
     // On revive, treat GCal's title verbatim (no `stripDoneMarker`) — the item is being restored
@@ -4713,13 +4651,46 @@ async function reviveTrashedCalendarItem(existing: ItemInterface, event: Calenda
         ...pickGCalOwnedFields(event),
         ...notesUpdate,
         lastSyncedFromGCalTs: event.updated,
-        updatedTs: ctx.now,
     };
-    // Strip stale GCal-owned values (e.g. attendees removed) — replaceById would otherwise preserve them.
+    // Strip stale GCal-owned values (e.g. attendees removed) — the merge would otherwise preserve them.
     // Also clear `allDay` if GCal no longer marks the event as all-day.
     const updated = clearAllDayIfAbsent(clearOmittedGCalOwnedFields(merged, event), event);
-    await itemsDAO.replaceById(itemId, updated);
-    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: updated, opType: 'update', now: ctx.now }));
+    await writeItemMergeAndRecordOp({ read: existing, merged: updated }, ctx);
+}
+
+/** An item as the sync read it, and the row its merge with the Google event produced. */
+interface ItemMerge {
+    read: ItemInterface;
+    merged: ItemInterface;
+}
+
+/**
+ * Writes the fields the merge changed — never the whole row, so an edit that landed on any other
+ * field since the read survives — and records the op from the row as stored.
+ *
+ * Guarded on the status the merge was decided from: status decides which fields a row may hold, so
+ * an item that changed status since the read (completed, clarified out of the calendar, trashed)
+ * is left alone rather than given calendar fields its new status forbids. Google does NOT deliver
+ * the unchanged event again, so nothing re-runs this merge by itself; what brings the two sides
+ * back together is the status change's own op — its pushback writes the row's new state to Google
+ * (marks it done, deletes or detaches the event) — and, for a row that stays linked, the
+ * missed-push sweep, which re-pushes it while its `updatedTs` is ahead of both anchors.
+ */
+async function writeItemMergeAndRecordOp({ read, merged }: ItemMerge, ctx: SyncContext): Promise<void> {
+    const itemId = read._id;
+    if (!itemId) {
+        return;
+    }
+    const stored = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId, status: read.status },
+        ...rowChangeBetween(read, merged),
+        clock: ctx.now,
+    });
+    if (!stored) {
+        console.log('[gcal-sync] inbound merge skipped — item changed status or was removed since it was read', { itemId });
+        return;
+    }
+    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: stored, opType: 'update', now: ctx.now }));
 }
 
 /** Symmetric to `clearOmittedGCalOwnedFields` for the `allDay` flag — replaceById would otherwise
@@ -4766,20 +4737,17 @@ async function trashItem(existing: ItemInterface | undefined, ctx: SyncContext, 
     if (!itemId) {
         return;
     }
-    const setFields = {
-        status: 'trash' as const,
-        updatedTs: ctx.now,
-        ...(options.cancelledByGCal ? { cancelledByGCal: true } : {}),
-    };
-    await itemsDAO.updateOne({ _id: itemId, user: ctx.userId }, { $set: setFields });
-    const op = await recordOperation(ctx.userId, {
-        entityType: 'item',
-        entityId: itemId,
-        snapshot: { ...existing, ...setFields },
-        opType: 'update',
-        now: ctx.now,
+    // The op carries the row as stored, not `existing` with the new status spread over it: an
+    // edit that landed after `existing` was read must reach every device with the trash.
+    const trashed = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: ctx.userId },
+        set: { status: 'trash', ...(options.cancelledByGCal ? { cancelledByGCal: true } : {}) },
+        clock: ctx.now,
     });
-    ctx.ops.push(op);
+    if (!trashed) {
+        return;
+    }
+    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: trashed, opType: 'update', now: ctx.now }));
 }
 
 async function updateExistingCalendarItem(existing: ItemInterface, event: CalendarEvent, source: CalendarSource, ctx: SyncContext): Promise<void> {
@@ -4863,15 +4831,13 @@ async function updateExistingCalendarItem(existing: ItemInterface, event: Calend
         // delivery) must not regress the anchor — that would let an even-older subsequent
         // payload overwrite structural fields by passing the guard again.
         ...(structurallyNewer ? { lastSyncedFromGCalTs: event.updated } : {}),
-        updatedTs: ctx.now,
     };
     const withGCalOwnedCleared = clearOmittedGCalOwnedFields(merged, event);
     // Only re-evaluate `allDay` against the inbound event when structural fields are being
     // applied — a non-structural inbound (notes-only / older payload) must not erase the local
     // `allDay` flag, since GCal didn't authorize a structural change.
     const updated = structurallyNewer ? clearAllDayIfAbsent(withGCalOwnedCleared, event) : withGCalOwnedCleared;
-    await itemsDAO.replaceById(itemId, updated);
-    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: updated, opType: 'update', now: ctx.now }));
+    await writeItemMergeAndRecordOp({ read: existing, merged: updated }, ctx);
 }
 
 async function createNewCalendarItem(event: CalendarEvent, source: CalendarSource, ctx: SyncContext): Promise<void> {
@@ -4921,8 +4887,6 @@ async function createNewCalendarItem(event: CalendarEvent, source: CalendarSourc
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: newItem, opType: 'create', now: ctx.now }));
 }
 
-type RoutineException = NonNullable<RoutineInterface['routineExceptions']>[number];
-
 /** Builds a single exception entry from a GCal exception. */
 function buildExceptionEntry(ex: GCalException): RoutineException {
     if (ex.type === 'deleted') {
@@ -4959,30 +4923,24 @@ function mergeExceptions(existing: RoutineException[], ex: GCalException): Routi
 }
 
 /**
- * Applies a MongoDB $set to items matching `filter`, then records an operation for each
- * affected item.
+ * Trashes the items matching `filter` and records an operation for each.
  *
- * IDs are collected BEFORE the update because `filter` may reference fields that `setFields`
- * changes (e.g. `modified` exceptions change `timeStart` — re-querying with the original
- * timeStart filter after the write would return zero results).  The post-write re-fetch by
- * stable ID ensures operation snapshots reflect the persisted state.
+ * Frees `calendarInstanceEventId` with the trash so the id no longer occupies the presence-partial
+ * `(user, calendarInstanceEventId)` unique index — otherwise a replacement routine on the same GCal
+ * series (split successor / reconnect re-import) can't regenerate that occurrence (silent E11000 in
+ * insertFreshOccurrence → invisible series).
+ *
+ * IDs are collected BEFORE the update because `filter` names the status the write changes —
+ * re-querying with it afterwards would return nothing. The re-fetch by stable ID makes each op
+ * carry the row as stored.
  */
-async function updateItemsAndRecordOps(
-    ctx: SyncContext,
-    query: { filter: Record<string, unknown>; setFields: Record<string, unknown>; unsetFields?: Record<string, ''> },
-): Promise<void> {
-    const before = await itemsDAO.findArray(query.filter);
+async function trashItemsAndRecordOps(ctx: SyncContext, filter: Filter<ItemInterface>): Promise<void> {
+    const before = await itemsDAO.findArray(filter);
     const ids = before.map((item) => item._id).filter((id): id is string => Boolean(id));
     if (!hasAtLeastOne(ids)) {
         return;
     }
-    // `unsetFields` lets trash call sites release `calendarInstanceEventId` so the freed id no longer
-    // occupies the presence-partial `(user, calendarInstanceEventId)` unique index — otherwise a
-    // replacement routine on the same GCal series (split successor / reconnect re-import) can't
-    // regenerate that occurrence (silent E11000 in insertFreshOccurrence → invisible series).
-    const updateDoc = query.unsetFields ? { $set: query.setFields, $unset: query.unsetFields } : { $set: query.setFields };
-    await itemsDAO.updateMany(query.filter, updateDoc);
-    // Re-fetch by stable ID so the snapshot reflects the post-write state.
+    await writeManyStamped(itemsDAO, { filter, set: { status: 'trash' }, unset: ['calendarInstanceEventId'], clock: ctx.now });
     const updated = await itemsDAO.findArray({ _id: { $in: ids }, user: ctx.userId });
     const ops = await Promise.all(
         updated.flatMap((item) => {
@@ -5030,17 +4988,13 @@ export async function applyExceptionToItems(routine: RoutineInterface, ex: GCalE
     if (ex.type === 'deleted') {
         // No create-on-miss for deletes — there's nothing to delete if no item matches. Free the
         // instance id too: the occurrence is gone from GCal, so its id must not keep the index slot.
-        await updateItemsAndRecordOps(ctx, {
-            filter: target.filter,
-            setFields: { status: 'trash', updatedTs: ctx.now },
-            unsetFields: { calendarInstanceEventId: '' },
-        });
+        await trashItemsAndRecordOps(ctx, target.filter);
         return;
     }
 
     if (ex.type === 'modified') {
         if (hasAtLeastOne(target.matches)) {
-            await applyModifiedExceptionToMatches(target.matches, ex, buildModifiedExceptionPatch(routine, ex, ctx), ctx);
+            await applyModifiedExceptionToMatches(target.matches, ex, buildModifiedExceptionPatch(routine, ex), ctx);
             return;
         }
         // Past-cutoff guard: on a fresh reconnect (lastSyncedTs unset), GCal returns every modified
@@ -5167,7 +5121,7 @@ async function findLegacyRowsAtInstants(routineId: string, candidateInstants: nu
  * keys carried by neither surface, which must be `$unset` from items still holding a stale value.
  */
 interface ModifiedExceptionFieldPatch {
-    sharedFields: Record<string, unknown>;
+    sharedFields: Omit<Partial<ItemInterface>, 'updatedTs'>;
     absentGCalOwnedKeys: (typeof GCAL_OWNED_ROUTINE_KEYS)[number][];
 }
 
@@ -5203,10 +5157,9 @@ function mergeGCalOwnedForInstance(
  * value" contract silently stripped attendees, because the unset path cleared inherited keys and
  * the re-mirror it counted on never ran.
  */
-function buildModifiedExceptionPatch(routine: RoutineInterface, ex: GCalException, ctx: SyncContext): ModifiedExceptionFieldPatch {
+function buildModifiedExceptionPatch(routine: RoutineInterface, ex: GCalException): ModifiedExceptionFieldPatch {
     const { merged, clearableKeys } = mergeGCalOwnedForInstance(routine, pickGCalOwnedExceptionFields(ex));
     const sharedFields = {
-        updatedTs: ctx.now,
         ...(ex.newTimeStart ? { timeStart: ex.newTimeStart } : {}),
         ...(ex.newTimeEnd ? { timeEnd: ex.newTimeEnd } : {}),
         // ex.notes is raw HTML from GCal — convert to markdown for storage, keep HTML as lastSyncedNotes
@@ -5236,20 +5189,19 @@ async function applyModifiedExceptionToMatches(
 }
 
 /**
- * True iff applying `setFields` (minus the always-present `updatedTs` bump) and removing `unsetFields`
- * leaves the item structurally unchanged. Lets the exception-apply path skip the write + op when an
- * inbound modified-exception carries the same values the item already holds — the per-item analogue
- * of the `routineExceptions` deep-equal guard in `syncRoutineExceptions`.
+ * True iff applying `setFields` and removing `unsetFields` leaves the item structurally unchanged
+ * (the `updatedTs` and `lastSyncedFromGCalTs` stamps the write adds are bookkeeping — a fresh stamp
+ * alone is not a change). Lets the exception-apply path skip the write + op when an inbound
+ * modified-exception carries the same values the item already holds — the per-item analogue of the
+ * `routineExceptions` deep-equal guard in `syncRoutineExceptions`.
  */
-function isItemUpdateNoop(item: ItemInterface, setFields: Record<string, unknown>, unsetFields: Record<string, ''>): boolean {
-    if (Object.keys(unsetFields).length > 0) {
+function isItemUpdateNoop(item: ItemInterface, setFields: Partial<ItemInterface>, unsetFields: readonly (keyof ItemInterface)[]): boolean {
+    if (unsetFields.length > 0) {
         // An unset only happens when the item currently carries that key (guarded at the call site),
         // so any pending unset is by definition a real change.
         return false;
     }
-    // lastSyncedFromGCalTs is bookkeeping like updatedTs — a fresh stamp alone is not a change.
-    const { updatedTs: _ignored, lastSyncedFromGCalTs: _ignoredAnchor, ...meaningfulSetFields } = setFields;
-    return Object.entries(meaningfulSetFields).every(([key, value]) => stableStringify(item[key as keyof ItemInterface]) === stableStringify(value));
+    return Object.entries(setFields).every(([key, value]) => stableStringify(item[key as keyof ItemInterface]) === stableStringify(value));
 }
 
 async function applyModifiedExceptionToOne(item: ItemInterface, ex: GCalException, patch: ModifiedExceptionFieldPatch, ctx: SyncContext): Promise<void> {
@@ -5269,22 +5221,16 @@ async function applyModifiedExceptionToOne(item: ItemInterface, ex: GCalExceptio
     // exception for this occurrence hit the tier-1 id lookup instead of re-missing (the
     // duplicate-on-reapply bug: a date/instant fallback can't survive further moves; the id can).
     const backfillInstanceId = ex.googleEventId !== undefined && item.calendarInstanceEventId === undefined;
-    const setFields = {
+    const setFields: Omit<Partial<ItemInterface>, 'updatedTs'> = {
         ...patch.sharedFields,
         title,
-        lastSyncedFromGCalTs: ctx.now,
-        ...(backfillInstanceId ? { calendarInstanceEventId: ex.googleEventId } : {}),
-    } as Record<string, unknown>;
+        ...(backfillInstanceId && ex.googleEventId !== undefined ? { calendarInstanceEventId: ex.googleEventId } : {}),
+    };
     // GCal-owned keys carried by neither the exception nor the master (pre-computed by the caller)
     // are cleared so a "GCal removed all attendees" edit propagates. Keys absent on the exception
     // but present on the master are NOT here — they arrive via `sharedFields` with the master value,
     // which also heals items a prior version of this function wrongly stripped.
-    const unsetFields: Record<string, ''> = {};
-    for (const key of patch.absentGCalOwnedKeys) {
-        if (item[key] !== undefined) {
-            unsetFields[key] = '';
-        }
-    }
+    const unsetFields = patch.absentGCalOwnedKeys.filter((key) => item[key] !== undefined);
     // No-op guard: `getExceptions` is a time-range (not incremental) query, so every webhook fire
     // re-surfaces the same modified instances. Without this, each fire rewrote the matched item with
     // an identical snapshot (only `updatedTs` differs) and emitted a redundant `update` op — flooding
@@ -5293,18 +5239,18 @@ async function applyModifiedExceptionToOne(item: ItemInterface, ex: GCalExceptio
     if (isItemUpdateNoop(item, setFields, unsetFields)) {
         return;
     }
-    const update = Object.keys(unsetFields).length > 0 ? { $set: setFields, $unset: unsetFields } : { $set: setFields };
     // Conditional on `updatedTs` — a concurrent /sync/push edit landing between resolve and apply
-    // would change `updatedTs`; matchedCount === 0 means we lost the race and must not clobber.
-    const result = await updateItemRetryingWithoutBackfill({ _id: itemId, user: ctx.userId, updatedTs: item.updatedTs }, update, backfillInstanceId);
-    if (result.matchedCount === 0) {
-        console.log(`[gcal-sync] applyModifiedExceptionToOne: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
-        return;
-    }
-    // Re-read so the recorded op snapshot reflects the post-$unset state. Building it locally via
-    // `{ ...item, ...setFields }` would carry stale unset keys forward and confuse downstream sync.
-    const refreshed = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
+    // would change `updatedTs`; no row back means we lost the race and must not clobber.
+    const refreshed = await writeItemRetryingWithoutBackfill({
+        filter: { _id: itemId, user: ctx.userId, updatedTs: item.updatedTs },
+        set: setFields,
+        unset: unsetFields,
+        // The anchor and `updatedTs` must be the SAME instant — see the comment above `setFields`.
+        stampedWithUpdatedTs: ['lastSyncedFromGCalTs'],
+        clock: ctx.now,
+    });
     if (!refreshed) {
+        console.log(`[gcal-sync] applyModifiedExceptionToOne: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
         return;
     }
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: refreshed, opType: 'update', now: ctx.now }));
@@ -5318,20 +5264,16 @@ async function applyModifiedExceptionToOne(item: ItemInterface, ex: GCalExceptio
  * payload (the time move) still lands; only the id adoption is skipped until the squat is resolved
  * (dead-twin demote in `handleOrphanInsertDuplicate`, or the squatter's eventual purge).
  */
-async function updateItemRetryingWithoutBackfill(
-    guardFilter: { _id: string; user: string; updatedTs: string },
-    update: { $set: Record<string, unknown>; $unset?: Record<string, ''> },
-    backfilledInstanceId: boolean,
-) {
+async function writeItemRetryingWithoutBackfill(write: StampedWrite<ItemInterface>) {
     try {
-        return await itemsDAO.updateOne(guardFilter as never, update);
+        return await writeStamped(itemsDAO, write);
     } catch (err) {
-        if (!isDuplicateKeyError(err) || !backfilledInstanceId) {
+        const { calendarInstanceEventId: backfilledInstanceId, ...setWithoutBackfill } = write.set ?? {};
+        if (!isDuplicateKeyError(err) || backfilledInstanceId === undefined) {
             throw err;
         }
-        console.warn(`[gcal-sync] applyModifiedExceptionToOne: instance id already taken, applying move without backfill | itemId=${guardFilter._id}`);
-        const { calendarInstanceEventId: _dropped, ...setWithoutBackfill } = update.$set;
-        return await itemsDAO.updateOne(guardFilter as never, { ...update, $set: setWithoutBackfill });
+        console.warn('[gcal-sync] applyModifiedExceptionToOne: instance id already taken, applying move without backfill', { itemId: write.filter._id });
+        return await writeStamped(itemsDAO, { ...write, set: setWithoutBackfill });
     }
 }
 
@@ -5438,9 +5380,8 @@ async function demoteDeadTwinAndRetryInsert(conflicting: ItemInterface, pending:
     if (!conflictingId) {
         return;
     }
-    await itemsDAO.updateOne({ _id: conflictingId, user: ctx.userId } as never, { $unset: { calendarInstanceEventId: '' }, $set: { updatedTs: ctx.now } });
-    // Re-read so the recorded op carries the post-$unset snapshot; building locally would leak the stripped id back into the log.
-    const refreshed = await itemsDAO.findByOwnerAndId(conflictingId, ctx.userId);
+    // The op carries the row as stored; building it locally would leak the stripped id back into the log.
+    const refreshed = await writeStamped(itemsDAO, { filter: { _id: conflictingId, user: ctx.userId }, unset: ['calendarInstanceEventId'], clock: ctx.now });
     if (refreshed) {
         ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: conflictingId, snapshot: refreshed, opType: 'update', now: ctx.now }));
     }
@@ -5475,7 +5416,7 @@ async function applyExceptionAfterDuplicate(routine: RoutineInterface, ex: GCalE
         console.warn(`[gcal-sync] applyExceptionAfterDuplicate: index hit but re-resolve missed | routineId=${routine._id} eventId=${ex.googleEventId}`);
         return;
     }
-    await applyModifiedExceptionToMatches(target.matches, ex, buildModifiedExceptionPatch(routine, ex, ctx), ctx);
+    await applyModifiedExceptionToMatches(target.matches, ex, buildModifiedExceptionPatch(routine, ex), ctx);
 }
 
 /** Picks `timeStart`/`timeEnd` for an orphan-create from the exception's move times, falling back to the routine's regular schedule. */
@@ -5521,7 +5462,7 @@ async function revertItemToMasterTime(routine: RoutineInterface, date: string, c
     }
     // The bare exception carries no GCal-owned keys, so the patch re-asserts the master's values on
     // the item and unsets only keys the master itself lacks — restoring full master inheritance.
-    const patch = buildModifiedExceptionPatch(routine, bareException, ctx);
+    const patch = buildModifiedExceptionPatch(routine, bareException);
     await applyModifiedExceptionToMatches(matches, bareException, { ...patch, sharedFields: { ...patch.sharedFields, ...masterTimes } }, ctx);
 }
 
@@ -5614,46 +5555,45 @@ async function reviveTrashedRoutineItemInPlace(
     const { item, itemId } = pending;
     const { masterTimes, date } = revival;
     const instanceEventId = buildRevivedInstanceEventId(routine, date, ctx.timeZone ?? 'UTC');
-    const setFields: Record<string, unknown> = {
-        status: 'calendar',
-        timeStart: masterTimes.timeStart,
-        timeEnd: masterTimes.timeEnd,
-        ...(masterTimes.allDay === true ? { allDay: true } : {}),
-        ...(instanceEventId ? { calendarInstanceEventId: instanceEventId } : {}),
-        updatedTs: ctx.now,
-    };
-    // Clear the "Cancelled in Calendar" badge a GCal-driven trash may have stamped, and drop a stale
-    // all-day flag if the revived master time is timed, and a trashed done occurrence's completion
-    // record (only done rows may hold `statusBeforeDone`). `$set` alone can't remove keys.
-    const unsetFields: Record<string, ''> = {
-        ...(item.cancelledByGCal !== undefined ? { cancelledByGCal: '' as const } : {}),
-        ...(item.statusBeforeDone !== undefined ? { statusBeforeDone: '' as const } : {}),
-        ...(masterTimes.allDay !== true && item.allDay !== undefined ? { allDay: '' as const } : {}),
-    };
-    const update = Object.keys(unsetFields).length > 0 ? { $set: setFields, $unset: unsetFields } : { $set: setFields };
+    // Clears the "Cancelled in Calendar" badge a GCal-driven trash may have stamped, a stale all-day
+    // flag if the revived master time is timed, and a trashed done occurrence's completion record
+    // (only done rows may hold `statusBeforeDone`).
     // Conditional on `updatedTs` — a concurrent /sync/push edit between resolve and apply would change
-    // it; matchedCount === 0 means we lost the race and must not clobber. Next sync re-resolves.
-    let result: { matchedCount: number };
-    try {
-        result = await itemsDAO.updateOne({ _id: itemId, user: ctx.userId, updatedTs: item.updatedTs } as never, update);
-    } catch (err) {
-        if (isDuplicateKeyError(err) && instanceEventId) {
-            // A dead twin (trash/done row from a reconnect/split) still squats the re-minted instance id.
-            // The orphan-create path owns the full dead-twin demote machinery — delegate to it.
-            console.warn(
-                `[gcal-sync] reviveTrashedRoutineItemInPlace: re-mint hit E11000, delegating to orphan-create | itemId=${itemId} instanceId=${instanceEventId}`,
-            );
-            await createItemForOrphanedException(routine, { originalDate: date, type: 'modified', googleEventId: instanceEventId }, ctx);
-            return;
-        }
-        throw err;
-    }
-    if (result.matchedCount === 0) {
-        console.log(`[gcal-sync] reviveTrashedRoutineItemInPlace: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
+    // it; no row back means we lost the race and must not clobber. Next sync re-resolves.
+    const revive: StampedWrite<ItemInterface> = {
+        filter: { _id: itemId, user: ctx.userId, updatedTs: item.updatedTs },
+        set: {
+            status: 'calendar',
+            timeStart: masterTimes.timeStart,
+            timeEnd: masterTimes.timeEnd,
+            ...(masterTimes.allDay === true ? { allDay: true } : {}),
+            ...(instanceEventId ? { calendarInstanceEventId: instanceEventId } : {}),
+        },
+        unset: ['cancelledByGCal', 'statusBeforeDone', ...(masterTimes.allDay !== true ? (['allDay'] as const) : [])],
+        clock: ctx.now,
+    };
+    const outcome = await writeStamped(itemsDAO, revive).then(
+        (stored) => ({ stored }),
+        (err: unknown) => {
+            if (isDuplicateKeyError(err) && instanceEventId) {
+                return { instanceIdTaken: instanceEventId };
+            }
+            throw err;
+        },
+    );
+    if ('instanceIdTaken' in outcome) {
+        // A dead twin (trash/done row from a reconnect/split) still squats the re-minted instance id.
+        // The orphan-create path owns the full dead-twin demote machinery — delegate to it.
+        console.warn('[gcal-sync] reviveTrashedRoutineItemInPlace: re-mint hit E11000, delegating to orphan-create', {
+            itemId,
+            instanceId: outcome.instanceIdTaken,
+        });
+        await createItemForOrphanedException(routine, { originalDate: date, type: 'modified', googleEventId: outcome.instanceIdTaken }, ctx);
         return;
     }
-    const refreshed = await itemsDAO.findByOwnerAndId(itemId, ctx.userId);
+    const refreshed = outcome.stored;
     if (!refreshed) {
+        console.log(`[gcal-sync] reviveTrashedRoutineItemInPlace: skipped due to concurrent updatedTs bump | itemId=${itemId}`);
         return;
     }
     ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'item', entityId: itemId, snapshot: refreshed, opType: 'update', now: ctx.now }));
@@ -5826,14 +5766,72 @@ export async function reconcileAndApplyRoutineExceptions(routine: RoutineInterfa
         return;
     }
 
-    // Preserve `updatedTs`: exception writes are sync bookkeeping, not user/app edits. Bumping
-    // `updatedTs` here would corrupt the `structurallyNewer` comparison in `updateRoutineFromGCal`
-    // later in the same sync cycle (it would falsely look like local is newer than GCal). Clients
-    // still learn about the change via the operation log, which is keyed on op.ts (= ctx.now).
-    const updatedRoutine: RoutineInterface = { ...routine, routineExceptions: updatedExceptions };
-    await routinesDAO.replaceById(routine._id, updatedRoutine);
+    const updatedRoutine = await writeReconciledExceptions({ routine, reconciled: updatedExceptions }, ctx);
+    if (updatedRoutine) {
+        ctx.ops.push(
+            await recordOperation(ctx.userId, { entityType: 'routine', entityId: routine._id, snapshot: updatedRoutine, opType: 'update', now: ctx.now }),
+        );
+    }
+}
 
-    ctx.ops.push(await recordOperation(ctx.userId, { entityType: 'routine', entityId: routine._id, snapshot: updatedRoutine, opType: 'update', now: ctx.now }));
+/** A routine as the exception sync read it, and the exception list it reconciled from that read. */
+interface ReconciledExceptions {
+    routine: RoutineInterface;
+    reconciled: RoutineException[];
+}
+
+/** A writer landing between the read and the write is rare; three in a row means something is rewriting the routine in a loop. */
+const EXCEPTION_WRITE_ATTEMPTS = 3;
+
+/**
+ * Stores the reconciled exception list and returns the routine as stored — the snapshot for the op —
+ * or null when there was nothing to write.
+ *
+ * Writes ONLY `routineExceptions`. `routine` was read earlier in the run, so replacing the whole row
+ * from it erased any edit that landed in between and moved `updatedTs` back to the pre-edit value,
+ * which every device that had pulled the edit then rejected for good.
+ *
+ * `updatedTs` is deliberately left alone: exception writes are sync bookkeeping, not user/app edits,
+ * and `resolveInboundNotes` / the gone-master guard compare it with Google's time — a bump would
+ * make the routine look locally newer and reject newer notes from Google. Devices still receive
+ * the change: the op is delivered by its own `ts`, and a snapshot with an unchanged `updatedTs`
+ * ties with the device's row, which the incoming snapshot wins.
+ */
+async function writeReconciledExceptions(reconcile: ReconciledExceptions, ctx: SyncContext): Promise<RoutineInterface | null> {
+    for (const _attempt of Array.from({ length: EXCEPTION_WRITE_ATTEMPTS })) {
+        const attempt = await attemptExceptionWrite(reconcile, ctx);
+        if (attempt.isSettled) {
+            return attempt.written;
+        }
+    }
+    console.warn('[gcal-sync] routine exceptions not written — the routine kept changing under the sync; the next run reconciles again', {
+        routineId: reconcile.routine._id,
+    });
+    return null;
+}
+
+/** One try at the write: settled with the stored routine (or null: nothing to write), or not settled because the row changed under it. */
+type ExceptionWriteAttempt = { isSettled: true; written: RoutineInterface | null } | { isSettled: false };
+
+const NOTHING_TO_WRITE: ExceptionWriteAttempt = { isSettled: true, written: null };
+
+/** Reads the routine as stored, rebases the reconcile onto it, and writes only while the row is still the one just read. */
+async function attemptExceptionWrite({ routine, reconciled }: ReconciledExceptions, ctx: SyncContext): Promise<ExceptionWriteAttempt> {
+    const stored = await routinesDAO.findByOwnerAndId(routine._id, ctx.userId);
+    if (!stored) {
+        return NOTHING_TO_WRITE;
+    }
+    // The list may itself have changed since the read (the user skipped or moved an occurrence).
+    const next = rebaseRoutineExceptions({ read: routine.routineExceptions ?? [], reconciled, stored: stored.routineExceptions ?? [] });
+    if (stableStringify(next) === stableStringify(stored.routineExceptions ?? [])) {
+        return NOTHING_TO_WRITE;
+    }
+    // Only while the row still stands as just read, so the rebase above is never applied to a list it did not see.
+    const written = await routinesDAO.findOneAndUpdate(
+        { _id: routine._id, user: ctx.userId, updatedTs: stored.updatedTs, routineExceptions: stored.routineExceptions ?? { $exists: false } },
+        { $set: { routineExceptions: next } },
+    );
+    return written ? { isSettled: true, written } : { isSettled: false };
 }
 
 // ── RSVP endpoint (online fast-path) ─────────────────────────────────────────
@@ -5944,14 +5942,16 @@ calendarRoutes.post('/items/:itemId/rsvp', authenticateRequest, async (c) => {
         return c.json({ error: 'rsvp_push_failed', message }, 500);
     }
 
-    const updated: ItemInterface = {
-        ...item,
-        attendees: nextAttendees,
-        responseStatus: body.responseStatus,
-        lastPushedToGCalTs: now,
-        updatedTs: now,
-    };
-    await itemsDAO.replaceById(itemId, updated);
+    // Only the fields the RSVP changes: `item` was read before the Google call above, and an edit
+    // that landed meanwhile must not be overwritten — nor stamped under.
+    const updated = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: userId },
+        set: { attendees: nextAttendees, responseStatus: body.responseStatus, lastPushedToGCalTs: now },
+        clock: now,
+    });
+    if (!updated) {
+        return c.json({ error: 'Item not found' }, 404);
+    }
 
     await recordOperation(userId, {
         entityType: 'item',

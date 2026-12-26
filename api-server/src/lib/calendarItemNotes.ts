@@ -1,6 +1,7 @@
 import dayjs from 'dayjs';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { ItemInterface, OperationInterface } from '../types/entities.js';
+import { writeStamped } from './monotonicStamp.js';
 import { recordOperation } from './operationHelpers.js';
 
 /** Strips `notes` from an item (satisfies exactOptionalPropertyTypes — can't set `notes: undefined`). */
@@ -39,13 +40,14 @@ async function applyNotesToLiveItem(item: ItemInterface, notes: string | undefin
     if (!itemId) {
         return null;
     }
-    // `'' as const`: Mongo's UpdateFilter narrows $unset values to true | '' | 1, but the union with the
-    // $set branch widens the literal back to string — the const assertion keeps the driver typing intact.
-    const update = notes ? { $set: { notes, updatedTs: ts } } : { $set: { updatedTs: ts }, $unset: { notes: '' as const } };
-    const result = await itemsDAO.updateOne({ _id: itemId, user: userId, status: 'calendar' }, update);
-    if (result.modifiedCount === 0) {
+    // The op carries the row as stored: `item` was read before this write and may lack an edit made since.
+    const updated = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: userId, status: 'calendar' },
+        ...(notes ? { set: { notes } } : { unset: ['notes'] }),
+        clock: ts,
+    });
+    if (!updated) {
         return null;
     }
-    const updated: ItemInterface = notes ? { ...item, notes, updatedTs: ts } : omitItemNotes({ ...item, updatedTs: ts });
     return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot: updated, opType: 'update', now: ts });
 }

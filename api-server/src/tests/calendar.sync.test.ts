@@ -1899,8 +1899,8 @@ describe('POST /calendar/integrations/:id/sync', () => {
             // Echo back the supplied id so we can assert it's deterministic across calls below.
             return { eventId: options?.id ?? 'gcal-fallback' };
         });
-        // Force the first updateOne to fail mid-flight so the local link doesn't get written.
-        const updateOneSpy = vi.spyOn(itemsDAO, 'updateOne').mockRejectedValueOnce(new Error('mongo blip'));
+        // Force the link stamp's write to fail mid-flight so the local link doesn't get written.
+        const linkWriteSpy = vi.spyOn(itemsDAO, 'findOneAndUpdate').mockRejectedValueOnce(new Error('mongo blip'));
 
         const res1 = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
         expect(res1.status).toBe(200);
@@ -1915,9 +1915,9 @@ describe('POST /calendar/integrations/:id/sync', () => {
         const itemAfterFirst = await itemsDAO.findByOwnerAndId('item-idempotent-1', userId);
         expect(itemAfterFirst?.calendarEventId).toBeUndefined();
 
-        // Restore updateOne for the second pass; rig createEvent to throw 409 (the deterministic
+        // Restore the write for the second pass; rig createEvent to throw 409 (the deterministic
         // id is already on Google's side), simulating the expected GCal response on retry.
-        updateOneSpy.mockRestore();
+        linkWriteSpy.mockRestore();
         createSpy.mockReset();
         const conflictErr = Object.assign(new Error('Conflict'), { code: 409 });
         createSpy.mockRejectedValue(conflictErr);

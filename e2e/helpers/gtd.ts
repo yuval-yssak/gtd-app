@@ -336,7 +336,12 @@ const gtdImpl = {
     fetchBootstrap: (page: Page): Promise<{ items: StoredItem[]; routines: StoredRoutine[]; people: StoredPerson[]; workContexts: StoredWorkContext[] }> =>
         // Runs in the browser (the session cookie rides along), so the API URL is passed in.
         page.evaluate(async (apiUrl) => {
-            const res = await fetch(`${apiUrl}/sync/bootstrap`, { credentials: 'include' });
+            // A bootstrap must name the account it reads — here, whichever one the session cookie points at.
+            const session = (await (await fetch(`${apiUrl}/auth/get-session`, { credentials: 'include' })).json()) as { user: { id: string } };
+            const res = await fetch(`${apiUrl}/sync/bootstrap?expectUserId=${encodeURIComponent(session.user.id)}`, { credentials: 'include' });
+            if (!res.ok) {
+                throw new Error(`bootstrap failed: ${res.status}`);
+            }
             return res.json() as Promise<{
                 items: StoredItem[];
                 routines: StoredRoutine[];

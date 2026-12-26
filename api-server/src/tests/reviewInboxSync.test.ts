@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { auth, closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import { syncRoutes } from '../routes/sync.js';
 import { type DeviceSyncStateInterface, deviceSyncStateId, type EntityType, type OpType, type ReviewInboxInterface } from '../types/entities.js';
-import { authenticatedRequest, oauthLogin, SESSION_COOKIE } from './helpers.js';
+import { authenticatedRequest, bootstrapAsSessionAccount, oauthLogin, SESSION_COOKIE } from './helpers.js';
 
 const app = new Hono().on(['GET', 'POST'], '/auth/*', (c) => auth.handler(c.req.raw)).route('/sync', syncRoutes);
 
@@ -67,8 +67,8 @@ async function pull(sessionCookie: string, opts: { since?: string; deviceId?: st
     const params = new URLSearchParams();
     if (opts.since !== undefined) params.set('since', opts.since);
     if (opts.deviceId !== undefined) params.set('deviceId', opts.deviceId);
-    const query = params.toString() ? `?${params}` : '';
-    return authenticatedRequest(app, { method: 'GET', path: `/sync/pull${query}`, sessionCookie });
+    params.set('expectUserId', await getUserId(sessionCookie));
+    return authenticatedRequest(app, { method: 'GET', path: `/sync/pull?${params}`, sessionCookie });
 }
 
 async function registerDevice(deviceId: string, userId: string) {
@@ -181,12 +181,12 @@ describe('reviewInbox sync', () => {
         await push(aliceCookie, 'device-a', [makeClientOp('reviewInbox', 'ri-alice', 'create', makeReviewInboxSnapshot('ri-alice', dayjs().toISOString()))]);
 
         const bobCookie = await loginAsBob();
-        const bobRes = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=device-bob', sessionCookie: bobCookie });
+        const bobRes = await bootstrapAsSessionAccount(app, bobCookie, 'deviceId=device-bob');
         expect(bobRes.status).toBe(200);
         const bobBody = (await bobRes.json()) as { reviewInboxes: ReviewInboxInterface[] };
         expect(bobBody.reviewInboxes).toEqual([]);
 
-        const aliceRes = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=device-a2', sessionCookie: aliceCookie });
+        const aliceRes = await bootstrapAsSessionAccount(app, aliceCookie, 'deviceId=device-a2');
         const aliceBody = (await aliceRes.json()) as { reviewInboxes: ReviewInboxInterface[] };
         expect(aliceBody.reviewInboxes.map((row) => row._id)).toEqual(['ri-alice']);
     });
@@ -227,11 +227,10 @@ describe('reviewInbox sync', () => {
         expect(ops.filter((op) => op.entityType === 'reviewInbox').map((op) => op.opType)).toEqual(['create', 'delete']);
     });
 
-    // Pins CURRENT behaviour, not desired behaviour: replaceById upserts by _id alone, so a push
-    // from another user claiming an existing entityId flips the row's owner (the same pre-existing
-    // gap all entities share). When per-owner write scoping lands, this test should flip to assert
-    // the row stays with its original owner.
-    it("PARITY PIN: another user's push for an existing entityId currently overwrites the row", async () => {
+    // Flipped from a pin of the old gap (the apply upserted by _id alone, so this push took the row
+    // over): the apply is now owner-scoped and never upserts, so the row stays with its owner and
+    // the other account's op is quarantined.
+    it("another user's push for an existing entityId leaves the row with its owner", async () => {
         const aliceCookie = await loginAsAlice();
         const aliceId = await getUserId(aliceCookie);
         await registerDevice('device-a', aliceId);
@@ -251,8 +250,10 @@ describe('reviewInbox sync', () => {
         expect(res.status).toBe(200);
 
         const stored = await db.collection('reviewInboxes').findOne<ReviewInboxInterface>({ _id: 'ri-shared' } as never);
-        expect(stored?.user).toBe(bobId);
-        expect(stored?.name).toBe('Stolen');
+        expect(stored?.user).toBe(aliceId);
+        expect(stored?.name).not.toBe('Stolen');
+        const [bobsOp] = await db.collection('operations').find({ user: bobId, entityId: 'ri-shared' }).toArray();
+        expect(bobsOp).toMatchObject({ notApplied: true, failureReason: 'entity_conflict' });
     });
 
     it('strict validation 400s a snapshot with an unknown field', async () => {

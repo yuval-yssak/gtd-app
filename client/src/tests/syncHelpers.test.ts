@@ -242,8 +242,8 @@ function holdNextPushOpen() {
     // let: the executor is the only place the resolver is handed out (Promise.withResolvers is ES2024).
     let release: () => void = () => {};
     vi.mocked(pushSyncOps).mockReturnValueOnce(
-        new Promise<void>((resolve) => {
-            release = resolve;
+        new Promise((resolve) => {
+            release = () => resolve([]);
         }),
     );
     return () => release();
@@ -343,7 +343,7 @@ describe('queueSyncOp — collapse is keyed on (entityType, entityId), not entit
     });
     afterEach(async () => {
         await waitForPendingFlush().catch(() => {});
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
     });
     const queuedOpKinds = async () => {
         await waitForPendingFlush().catch(() => {});
@@ -758,7 +758,7 @@ describe('flushSyncQueue — batch cap', () => {
         for (const id of ids) {
             await seedQueuedUpdate(id);
         }
-        vi.mocked(pushSyncOps).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('POST /sync/push 503'));
+        vi.mocked(pushSyncOps).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('POST /sync/push 503'));
 
         await expect(flushSyncQueue(db)).rejects.toThrow('503');
 
@@ -1689,7 +1689,7 @@ describe('pullFromServer — itemBrief ops', () => {
     // would pull again to remove the resurrected row.
     it('a pulled create does not resurrect a brief whose delete was pushed but not yet echoed back', async () => {
         await queueLocalDelete('itemBrief', 'item-9');
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
         await flushSyncQueue(db);
         expect(await db.count('syncOperations')).toBe(0);
         vi.mocked(fetchSyncOps).mockResolvedValueOnce({
@@ -1705,7 +1705,7 @@ describe('pullFromServer — itemBrief ops', () => {
 
     it('once the server echoes the delete back, a later re-create of the entity applies', async () => {
         await queueLocalDelete('itemBrief', 'item-10');
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
         await flushSyncQueue(db);
         vi.mocked(fetchSyncOps).mockResolvedValueOnce({
             ops: [
@@ -1726,7 +1726,7 @@ describe('pullFromServer — itemBrief ops', () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         try {
             await queueLocalDelete('itemBrief', 'item-11');
-            vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+            vi.mocked(pushSyncOps).mockResolvedValue([]);
             await flushSyncQueue(db);
             vi.setSystemTime(dayjs().add(10, 'minute').valueOf());
             vi.mocked(fetchSyncOps).mockResolvedValueOnce({

@@ -6,8 +6,7 @@ import { buildCalendarProvider } from '../lib/buildCalendarProvider.js';
 import { maybePushToGCal, retryRoutineOp } from '../lib/calendarPushback.js';
 import { entityDisplayName } from '../lib/entityDisplayName.js';
 import { notifyChanges } from '../lib/notifyChange.js';
-import { RETRYABLE_FAILURE_REASONS } from '../lib/opFailure.js';
-import { allocateOpIdentity } from '../lib/opIdentity.js';
+import { clearOpFailure, RETRYABLE_FAILURE_REASONS, restoreOpFailure } from '../lib/opFailure.js';
 import { replayRsvpOp } from '../lib/rsvpReplay.js';
 import { hasAtLeastOne } from '../lib/typeUtils.js';
 import type { AuthVariables } from '../types/authTypes.js';
@@ -95,6 +94,17 @@ async function withLiveItemTitles(userId: string, rows: IssueRow[]): Promise<Iss
     });
 }
 
+/** Re-runs the Google side-effect of an op whose retry was just claimed. Awaited so the response can report the outcome to the panel. */
+async function replayClaimedOp(userId: string, op: OperationInterface): Promise<void> {
+    if (op.opType === 'rsvp') {
+        await replayRsvpOp(userId, op, buildCalendarProvider);
+        return;
+    }
+    // A retried create stamps the Google link server-side; fan that op out so every device learns it.
+    const recordedOps = op.entityType === 'routine' ? await retryRoutineOp(op, buildCalendarProvider) : await maybePushToGCal(op, buildCalendarProvider);
+    await notifyChanges(recordedOps, { suppressGCalPushback: true });
+}
+
 export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
     // ---------------------------------------------------------------------------
     // GET /sync/issues — list failed ops surfaced in the SyncIssuesPanel
@@ -114,15 +124,17 @@ export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
     // POST /sync/issues/:opId/dismiss — clear an entry from the panel
     // ---------------------------------------------------------------------------
     // For terminal failures, the responseStatus has already been reverted server-side (rsvpReplay).
-    // For retryable failures, dismissing means "I don't care about this anymore" — the op row
-    // disappears from /sync/issues and the user accepts the GCal-side state drift.
+    // For retryable failures, dismissing means "I don't care about this anymore" — the op leaves
+    // /sync/issues and the user accepts the GCal-side state drift.
+    //
+    // Only the failure markers go. The op stays in the log: it is how every device that has not
+    // pulled it yet learns of the change, and deleting it here left those devices behind for good.
     .post('/:opId/dismiss', authenticateRequest, async (c) => {
         const { user } = c.get('session');
-        const opId = c.req.param('opId');
-        // Owner-scoped delete: deleteOne with `{ _id, user }` so a forged opId for another user's
-        // op is a silent no-op rather than a cross-tenant write. matchedCount drives the 404.
-        const result = await operationsDAO.deleteOne(opId, user.id);
-        if (!result.deletedCount) {
+        // Owner-scoped: a forged opId for another user's op matches nothing — a 404, never a
+        // cross-tenant write. So does an op that is not (or no longer) an issue.
+        const wasDismissed = await clearOpFailure(c.req.param('opId'), user.id);
+        if (!wasDismissed) {
             return c.json({ error: 'Issue not found' }, 404);
         }
         return c.json({ ok: true });
@@ -132,8 +144,13 @@ export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
     // POST /sync/issues/:opId/retry — re-run a retryable op's GCal-side effect
     // ---------------------------------------------------------------------------
     // Loads the persisted op, validates it's still retryable, clears its failure markers, and
-    // re-runs the appropriate replay path. On success the op row is deleted (panel entry clears);
+    // re-runs the appropriate replay path. On success the markers stay cleared (panel entry clears);
     // on failure the same replay path re-marks `syncFailed` and the row re-appears on next fetch.
+    //
+    // The op itself is never deleted, moved or copied. Devices are sent an op once, by its
+    // `(ts, _id)` position: one whose cursor is past it already has it, one still behind will get
+    // it. Retry used to republish the op under a fresh identity and delete the original — and, on
+    // success, the republished row as well — so a device still behind never received the change.
     .post('/:opId/retry', authenticateRequest, async (c) => {
         const { user } = c.get('session');
         const opId = c.req.param('opId');
@@ -149,38 +166,28 @@ export const syncIssuesRoutes = new Hono<{ Variables: AuthVariables }>()
             return c.json({ error: 'Op is not retryable' }, 400);
         }
 
-        // Republish the op under a FRESH (ts, _id) instead of bumping `ts` in place: the id's
-        // ms-prefix participates in the `(ts, _id)` sort, so an in-place `ts` bump leaves the op
-        // sorted at the bottom of its new millisecond — below cursors that already passed it —
-        // and it may never reach other devices (the stale-run-clock skip through another door).
-        // Insert the clean fresh row first, then delete the old one: a crash between the two
-        // leaves a duplicate (idempotent on devices), never a lost op. The fresh row starts with
-        // failure markers cleared so the replay path's `markOpFailed` lands on a clean slate.
-        const identity = allocateOpIdentity();
-        const { syncFailed: _sf, failureReason: _fr, failureDetail: _fd, failedTs: _ft, ...cleanOp } = op;
-        const retried: OperationInterface = { ...cleanOp, _id: identity.id, ts: identity.ts };
-        await operationsDAO.insertOne(retried);
-        await operationsDAO.deleteOne(opId, user.id);
-
-        if (retried.opType === 'rsvp') {
-            await replayRsvpOp(user.id, retried, buildCalendarProvider);
-        } else if (retried.entityType === 'routine') {
-            const recordedOps = await retryRoutineOp(retried, buildCalendarProvider);
-            await notifyChanges(recordedOps, { suppressGCalPushback: true });
-        } else {
-            // update / create on a calendar entity — re-fire the generic pushback. Awaited (not
-            // fire-and-forget) so the response can report success/failure to the panel. A retried
-            // create stamps the Google link server-side; fan that op out so every device learns it.
-            const recordedOps = await maybePushToGCal(retried, buildCalendarProvider);
-            await notifyChanges(recordedOps, { suppressGCalPushback: true });
+        // Clearing the markers is also the claim on this retry: of two requests racing for one
+        // issue only one clears them, so Google is pushed once. The replay path's `markOpFailed`
+        // then lands on a clean slate.
+        const isClaimed = await clearOpFailure(opId, user.id);
+        if (!isClaimed) {
+            return c.json({ error: 'Op is not in failed state' }, 400);
         }
+        const { syncFailed: _sf, failureReason: _fr, failureDetail: _fd, failedTs: _ft, ...retried } = op;
 
-        // Re-read the post-replay op. If `syncFailed` is back, the retry failed again — leave the
-        // row in place so the panel re-surfaces it (under its new id). Otherwise delete it (success).
+        // A Google failure is recorded on the op by the replay itself. Anything thrown here is the
+        // replay breaking before it reached a verdict (a database error, a bug): put the issue
+        // back, or the claim above would leave it cleared with nothing pushed.
+        await replayClaimedOp(user.id, retried).catch(async (err) => {
+            await restoreOpFailure(op);
+            throw err;
+        });
+
+        // Re-read the post-replay op. If `syncFailed` is back, the retry failed again and the
+        // panel re-surfaces the same op.
         const postReplay = await operationsDAO.findOne({ _id: retried._id, user: user.id });
         if (postReplay?.syncFailed) {
             return c.json({ ok: false, failureReason: postReplay.failureReason }, 200);
         }
-        await operationsDAO.deleteOne(retried._id, user.id);
         return c.json({ ok: true });
     });

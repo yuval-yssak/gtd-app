@@ -23,8 +23,9 @@ import { applyDoneMarker, DONE_COLOR_ID } from './doneMarker.js';
 import { categorizeGCalError } from './gcalErrorCategorization.js';
 import { markdownToHtml } from './markdownHtml.js';
 import { isDuplicateKeyError } from './mongoErrors.js';
+import { writeManyStamped, writeStamped } from './monotonicStamp.js';
 import { recordOperation } from './operationHelpers.js';
-import { markOpFailed, RETRYABLE_FAILURE_REASONS } from './opFailure.js';
+import { clearOpFailure, markOpFailed, RETRYABLE_FAILURE_REASONS } from './opFailure.js';
 import { type PushedResume, releaseOccurrencesLiveInGoogle } from './resumeInstanceRelease.js';
 import { isGoogleInvisibleRoutineChange } from './routineGoogleInvisibleChange.js';
 import {
@@ -104,7 +105,7 @@ export async function maybePushToGCal(op: OperationInterface, buildProvider: Pro
     // the entityType check guarantees the snapshot shape.
     console.log(`[gcal-pushback] op=${op.opType} entityType=${op.entityType} entityId=${op.entityId} opId=${op._id} ts=${op.ts}`);
     const sendUpdates = op.gcalMeta?.sendUpdates ?? 'none';
-    // Item-delete ops travel snapshot:null over the wire. `hydrateDeleteSnapshots` fills the
+    // Item-delete ops travel snapshot:null over the wire. `applyOpToStoredRow` fills the
     // snapshot from the pre-delete row before this fires, so we can read calendarEventId /
     // routineId here. We must NOT route delete ops through `handleItemPush` — that branches on
     // `snapshot.status`, which for a hydrated delete is whatever the item's status was *before*
@@ -167,7 +168,7 @@ function leavesGoogleUntouched(op: OperationInterface) {
  * The ops a push recorded on the server's behalf — today the link stamp after a Google create
  * (`stampItemCalendarLink` / the routine equivalent). The caller must fan them out to every
  * device, the originating one included: until it pulls the link, its next edit of the entity
- * ships a snapshot without it (see `hydrateItemCarryForwards` for the server-side guard).
+ * ships a snapshot without it (see `carryForwardOntoItemOp` for the server-side guard).
  */
 export function recordedOpsOf(outcome: PushOutcome | undefined): OperationInterface[] {
     return [outcome?.recordedOp, outcome?.followUpOp].filter((op): op is OperationInterface => op !== undefined);
@@ -801,11 +802,11 @@ async function removeEventOfRowDetachedDuringCreate(row: ItemInterface, userId: 
     }
     await withAuthFailureHandling(ctx.integration._id, () => ctx.provider.deleteEvent(ctx.config.calendarId, row.calendarEventId as string));
     const now = dayjs().toISOString();
-    await itemsDAO.updateOne(
-        { _id: row._id, user: userId },
-        { $set: { updatedTs: now }, $unset: { calendarEventId: '', calendarIntegrationId: '', calendarSyncConfigId: '', htmlLink: '' } },
-    );
-    const unlinked = await itemsDAO.findByOwnerAndId(row._id, userId);
+    const unlinked = await writeStamped(itemsDAO, {
+        filter: { _id: row._id, user: userId },
+        unset: ['calendarEventId', 'calendarIntegrationId', 'calendarSyncConfigId', 'htmlLink'],
+        clock: now,
+    });
     const recordedOp = unlinked
         ? await recordOperation(userId, { entityType: 'item', entityId: row._id, snapshot: unlinked, opType: 'update', now })
         : undefined;
@@ -849,26 +850,25 @@ export interface ItemCalendarLink {
  * Writes the Google link onto the item after a successful create and records the op other devices
  * learn it from. The server-stamped `updatedTs` makes the link win last-write-wins on every device
  * that has not edited the item since; a device that HAS keeps its newer row, which is why the apply
- * pipeline carries these fields forward (`hydrateItemCarryForwards`) and the client merges
+ * pipeline carries these fields forward (`carryForwardOntoItemOp`) and the client merges
  * them into a newer local row. Exported for the dev seam that stands in for a Google create in e2e.
  * Returns the recorded op, or undefined when the item vanished between the create and the stamp.
  */
 export async function stampItemCalendarLink(target: LinkStampTarget, link: ItemCalendarLink): Promise<OperationInterface | undefined> {
     const now = dayjs().toISOString();
-    await itemsDAO.updateOne(
-        { _id: target.itemId, user: target.userId },
-        {
-            $set: {
-                // `htmlLink` rides in the same write (and the same recorded op) as the link ids, so the
-                // "Open in Google Calendar" affordance costs no extra op or GCal round-trip.
-                ...link,
-                lastPushedToGCalTs: now,
-                updatedTs: now,
-                ...(target.lastSyncedNotes !== undefined ? { lastSyncedNotes: target.lastSyncedNotes } : {}),
-            },
+    const updated = await writeStamped(itemsDAO, {
+        filter: { _id: target.itemId, user: target.userId },
+        set: {
+            // `htmlLink` rides in the same write (and the same recorded op) as the link ids, so the
+            // "Open in Google Calendar" affordance costs no extra op or GCal round-trip.
+            ...link,
+            // The push time itself, not the stamp: an edit made while the create was in flight leaves
+            // `updatedTs` ahead of this anchor, so the missed-push sweep still sees it as unpushed.
+            lastPushedToGCalTs: now,
+            ...(target.lastSyncedNotes !== undefined ? { lastSyncedNotes: target.lastSyncedNotes } : {}),
         },
-    );
-    const updated = await itemsDAO.findByOwnerAndId(target.itemId, target.userId);
+        clock: now,
+    });
     if (!updated) {
         return undefined;
     }
@@ -1227,24 +1227,30 @@ async function trashGeneratedCalendarItems(routineId: string, userId: string): P
     // Free calendarInstanceEventId on trash so a re-import of this series (the GCal master deletion is
     // best-effort and may fail, leaving the series live) can regenerate occurrences without colliding
     // on the presence-partial (user, calendarInstanceEventId) unique index.
-    await itemsDAO.updateMany(
-        { user: userId, routineId, status: 'calendar' },
-        { $set: { status: 'trash', updatedTs: now }, $unset: { calendarInstanceEventId: '' } },
+    await writeManyStamped(itemsDAO, {
+        filter: { user: userId, routineId, status: 'calendar' },
+        set: { status: 'trash' },
+        unset: ['calendarInstanceEventId'],
+        clock: now,
+    });
+    await recordTrashOps(
+        userId,
+        withId.map((item) => item._id),
+        now,
     );
-    // Build the post-update snapshot locally rather than re-reading — saves a round trip and the local
-    // merge is equivalent since we control the mutation. Drop calendarInstanceEventId so the op snapshot
-    // matches the freed DB state (apply replaceById's the full snapshot on other devices).
+}
+
+/**
+ * Records one op per trashed row, from the rows as stored. A snapshot built from the pre-write read
+ * would drop an edit that landed in between and carry a stamp the stored row may have moved past.
+ * Rows another writer took out of the trash meanwhile are theirs to publish.
+ */
+async function recordTrashOps(userId: string, itemIds: string[], now: string): Promise<void> {
+    const trashed = await itemsDAO.findArray({ _id: { $in: itemIds }, user: userId, status: 'trash' });
     await Promise.all(
-        withId.map((item) => {
-            const { calendarInstanceEventId: _freed, ...rest } = item;
-            return recordOperation(userId, {
-                entityType: 'item',
-                entityId: item._id,
-                snapshot: { ...rest, status: 'trash', updatedTs: now },
-                opType: 'update',
-                now,
-            });
-        }),
+        trashed.flatMap((item) =>
+            item._id ? [recordOperation(userId, { entityType: 'item', entityId: item._id, snapshot: item, opType: 'update', now })] : [],
+        ),
     );
 }
 
@@ -1264,17 +1270,15 @@ async function trashGeneratedOpenNextActionItems(routineId: string, userId: stri
         return;
     }
     const now = dayjs().toISOString();
-    await itemsDAO.updateMany({ user: userId, routineId, status: { $nin: ['done', 'trash', 'calendar'] } }, { $set: { status: 'trash', updatedTs: now } });
-    await Promise.all(
-        withId.map((item) =>
-            recordOperation(userId, {
-                entityType: 'item',
-                entityId: item._id,
-                snapshot: { ...item, status: 'trash', updatedTs: now },
-                opType: 'update',
-                now,
-            }),
-        ),
+    await writeManyStamped(itemsDAO, {
+        filter: { user: userId, routineId, status: { $nin: ['done', 'trash', 'calendar'] } },
+        set: { status: 'trash' },
+        clock: now,
+    });
+    await recordTrashOps(
+        userId,
+        withId.map((item) => item._id),
+        now,
     );
 }
 
@@ -1368,22 +1372,19 @@ export async function pushRoutineToGCalWithContext(snapshot: RoutineInterface, c
             deterministicId,
         );
         const now = dayjs().toISOString();
-        await routinesDAO.updateOne(
-            { _id: snapshot._id, user: userId },
-            {
-                $set: {
-                    calendarEventId,
-                    // Stamp the integration link too — backfill targets routines that don't have it yet.
-                    calendarIntegrationId: ctx.integration._id,
-                    calendarSyncConfigId: ctx.config._id,
-                    lastPushedToGCalTs: now,
-                    updatedTs: now,
-                    ...(snapshot.template.notes !== undefined ? { lastSyncedNotes: markdownToHtml(snapshot.template.notes) } : {}),
-                },
+        const updated = await writeStamped(routinesDAO, {
+            filter: { _id: snapshot._id, user: userId },
+            set: {
+                calendarEventId,
+                // Stamp the integration link too — backfill targets routines that don't have it yet.
+                calendarIntegrationId: ctx.integration._id,
+                calendarSyncConfigId: ctx.config._id,
+                lastPushedToGCalTs: now,
+                ...(snapshot.template.notes !== undefined ? { lastSyncedNotes: markdownToHtml(snapshot.template.notes) } : {}),
             },
-        );
+            clock: now,
+        });
         // Record an operation so other devices sync the newly-linked calendar event ID.
-        const updated = await routinesDAO.findByOwnerAndId(snapshot._id, userId);
         const recordedOp = updated
             ? await recordOperation(userId, { entityType: 'routine', entityId: snapshot._id, snapshot: updated, opType: 'update', now })
             : undefined;
@@ -1764,9 +1765,7 @@ async function markOpsFailed(ops: OperationInterface[], reason: OpFailureReason,
 }
 
 async function clearOpFailures(ops: OperationInterface[]): Promise<void> {
-    await Promise.all(
-        ops.map((op) => operationsDAO.updateOne({ _id: op._id }, { $unset: { syncFailed: '', failureReason: '', failureDetail: '', failedTs: '' } })),
-    );
+    await Promise.all(ops.map((op) => clearOpFailure(op._id, op.user)));
 }
 
 /**

@@ -16,6 +16,7 @@ import { resolveDeviceAccount } from '../lib/deviceAccount.js';
 import { cutToLimit, isCursorAfter, nextPullCursor, parsePullLimit, shouldCarryRestOfWindow, withRestOfWindow } from '../lib/pullPaging.js';
 import { computePurgeFloor, STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
 import { type ReassignParams, reassignEntity } from '../lib/reassignEntity.js';
+import { restampedRows } from '../lib/restampedRows.js';
 import { addSseConnection, notifyUserViaSse, removeSseConnection } from '../lib/sseConnections.js';
 import { reapStaleDevices } from '../lib/staleDevices.js';
 import { hasAtLeastOne } from '../lib/typeUtils.js';
@@ -145,17 +146,18 @@ function cursorHoldbackBoundary(): { ts: string; id: string } {
 /** Error code a guarded sync request answers when the session belongs to another account. */
 const SESSION_USER_MISMATCH = 'session_user_mismatch';
 
+/** Body of the 400 a pull or bootstrap answers when it names no account. */
+const EXPECT_USER_ID_REQUIRED = { error: 'expectUserId is required' };
+
 /**
- * A bootstrap names the account it is syncing (`expectUserId`). On a multi-account device another pass
- * can switch the session cookie mid-sync, and the request would be answered as that other account.
- * `/pull` goes further and serves the named account (`resolveDeviceAccount`).
- * Old clients name none and are served as before. An empty value is malformed — answering it 412
- * would loop the caller forever. A mismatch is an expected outcome, not an error: no log.
+ * A pull and a bootstrap must name the account they sync (`expectUserId`). On a multi-account device
+ * another pass can switch the session cookie mid-sync, and a request that names no account would be
+ * answered as that other account — its rows written into this account's replica. Every client since
+ * 9a3767c names one (confirmed against 30 days of production logs, 2026-11-26 to 2026-12-26).
+ * A missing or empty value is malformed (400) — answering it 412 would loop the caller forever.
  */
-function checkExpectedUser(expectUserId: string | undefined, sessionUserId: string): 'ok' | 'malformed' | 'mismatch' {
-    if (expectUserId === undefined) return 'ok';
-    if (expectUserId === '') return 'malformed';
-    return expectUserId === sessionUserId ? 'ok' : 'mismatch';
+function namedAccount(expectUserId: string | undefined): string | null {
+    return expectUserId ? expectUserId : null;
 }
 
 /**
@@ -256,6 +258,49 @@ function appVersionReportFields(appVersion: string | undefined): Partial<DeviceS
     return appVersion && COMMIT_HASH_PATTERN.test(appVersion) ? { appVersion } : {};
 }
 
+/** A push the batch itself makes impossible: retrying it unchanged can never succeed, so it is a 400, not a server fault. */
+type PushRejection = OperationValidationError | (Error & { code: 11000 });
+
+function isExpectedPushRejection(err: unknown): err is PushRejection {
+    return err instanceof OperationValidationError || isDuplicateKeyError(err);
+}
+
+/** Which batch was rejected — identifiers only, for the log line. */
+interface RejectedPush {
+    deviceId: string;
+    opCount: number;
+}
+
+/** The index fields of an E11000, never their values: `keyValue` and the message quote the colliding value (an event id, an external id). */
+function duplicateKeyFields(rejection: Error): string[] {
+    const { keyPattern } = rejection as { keyPattern?: unknown };
+    return typeof keyPattern === 'object' && keyPattern !== null ? Object.keys(keyPattern) : [];
+}
+
+function pushRejectionResponse(c: Context, rejection: PushRejection, rejected: RejectedPush) {
+    // Strict-mode validation: a malformed op aborts the entire batch with a structured 400.
+    // No partial application — the client retries the whole batch after fixing the offender.
+    if (rejection instanceof OperationValidationError) {
+        const { failure } = rejection;
+        return c.json(
+            {
+                error: failure.message,
+                code: failure.code,
+                ...(failure.path?.length ? { path: failure.path } : {}),
+                ...(failure.extra ? { extra: failure.extra } : {}),
+            },
+            400,
+        );
+    }
+    // A unique-index violation is a permanent property of THIS batch, not a transient
+    // server fault. Returning 500 makes the client retry the identical batch forever
+    // (the 2026-08-03 stuck-sync incident: sync dead until the op was hand-deleted).
+    // 400 routes it into the client's sync-recovery flow (push-vs-discard) instead.
+    // An expected, permanent 4xx — recorded with console.log, not as a warning.
+    console.log('[sync-push] duplicate-key rejection answered 400', { ...rejected, keyFields: duplicateKeyFields(rejection) });
+    return c.json({ error: 'A snapshot in this batch claims a unique key owned by another entity.', code: 'duplicate_key' }, 400);
+}
+
 export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
     // ---------------------------------------------------------------------------
     // GET /sync/bootstrap  — full entity snapshot for new/re-syncing devices
@@ -268,11 +313,13 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
         const { user } = c.get('session');
         // Before any sync read or write: a mismatched bootstrap must neither ship the other account's
         // snapshot nor register this device under it.
-        const expectedUser = checkExpectedUser(c.req.query('expectUserId'), user.id);
-        if (expectedUser === 'malformed') {
-            return c.json({ error: 'expectUserId must not be empty' }, 400);
+        const expectUserId = namedAccount(c.req.query('expectUserId'));
+        if (!expectUserId) {
+            return c.json(EXPECT_USER_ID_REQUIRED, 400);
         }
-        if (expectedUser === 'mismatch') {
+        // Strict: `/pull` goes further and serves any account signed in on the device. A mismatch is
+        // an expected outcome, not an error: no log.
+        if (expectUserId !== user.id) {
             return c.json({ error: SESSION_USER_MISMATCH }, 412);
         }
         const deviceId = c.req.query('deviceId');
@@ -349,7 +396,7 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
         const { deviceId, ops: pushedOps } = await c.req.json<{ deviceId: string; ops: ClientOp[] }>();
         const ops = dropServerWrittenOps(pushedOps, deviceId);
         if (!ops.length) {
-            return c.json({ ok: true }, 200);
+            return c.json({ ok: true, restamped: [] }, 200);
         }
 
         // Misroute guard: the contract is "ops in this batch belong to the active session".
@@ -402,31 +449,14 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             };
         });
 
-        // Strict-mode validation: a malformed op aborts the entire batch with a structured 400.
-        // No partial application — the client retries the whole batch after fixing the offender.
-        try {
-            await applyAndPublishOperations(user.id, rawOps, { deviceId, now, strict: true });
-        } catch (err) {
-            if (err instanceof OperationValidationError) {
-                return c.json(
-                    {
-                        error: err.failure.message,
-                        code: err.failure.code,
-                        ...(err.failure.path?.length ? { path: err.failure.path } : {}),
-                        ...(err.failure.extra ? { extra: err.failure.extra } : {}),
-                    },
-                    400,
-                );
-            }
-            // A unique-index violation is a permanent property of THIS batch, not a transient
-            // server fault. Returning 500 makes the client retry the identical batch forever
-            // (the 2026-08-03 stuck-sync incident: sync dead until the op was hand-deleted).
-            // 400 routes it into the client's sync-recovery flow (push-vs-discard) instead.
-            if (isDuplicateKeyError(err)) {
-                console.warn('[sync-push] duplicate-key rejection mapped to 400', err);
-                return c.json({ error: 'A snapshot in this batch claims a unique key owned by another entity.', code: 'duplicate_key' }, 400);
+        const applied = await applyAndPublishOperations(user.id, rawOps, { deviceId, now, strict: true }).catch((err: unknown) => {
+            if (isExpectedPushRejection(err)) {
+                return err;
             }
             throw err;
+        });
+        if (applied instanceof Error) {
+            return pushRejectionResponse(c, applied, { deviceId, opCount: rawOps.length });
         }
 
         console.log(`[sync-push] applied ops via shared pipeline`);
@@ -447,7 +477,9 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             { upsert: false },
         );
 
-        return c.json({ ok: true }, 200);
+        // `restamped` is additive: a client that predates it ignores the field, and the current
+        // client treats its absence (a server that predates it) as "nothing was clamped".
+        return c.json({ ok: true, restamped: restampedRows(rawOps, applied) }, 200);
     })
 
     // ---------------------------------------------------------------------------
@@ -455,9 +487,9 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
     // ---------------------------------------------------------------------------
     .get('/pull', authenticateRequest, async (c) => {
         const { user } = c.get('session');
-        const expectUserId = c.req.query('expectUserId');
-        if (expectUserId === '') {
-            return c.json({ error: 'expectUserId must not be empty' }, 400);
+        const expectUserId = namedAccount(c.req.query('expectUserId'));
+        if (!expectUserId) {
+            return c.json(EXPECT_USER_ID_REQUIRED, 400);
         }
         // Served for the account the client names, whichever one the cookie points at: a device then
         // refreshes all its accounts at once. Resolved before any sync read or write — a pull must

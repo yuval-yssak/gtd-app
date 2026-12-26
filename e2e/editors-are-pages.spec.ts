@@ -78,7 +78,8 @@ test.describe('Editors are pages', () => {
         await withOneLoggedInDevice(browser, `pages-settings-${uniqueStamp()}@example.com`, async (page) => {
             await page.goto('/settings');
             await expect(page.getByText('Routine indicator')).toBeVisible();
-            await expect(page.getByText('Item editor')).toHaveCount(0);
+            // exact: the keyboard-shortcuts reference on this page has a section titled "In the item editor".
+            await expect(page.getByText('Item editor', { exact: true })).toHaveCount(0);
             await expect(page.getByText('Expand inline')).toHaveCount(0);
         });
     });

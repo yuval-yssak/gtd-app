@@ -100,6 +100,10 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
         return super.replaceByOwner(entityId, ownerId, markBriefStaleOnDocument(doc));
     }
 
+    override async replaceWhere(filter: Parameters<AbstractDAO<ItemInterface>['replaceWhere']>[0], doc: ItemInterface): Promise<boolean> {
+        return super.replaceWhere(filter, markBriefStaleOnDocument(doc));
+    }
+
     /**
      * Replaces the row only while it still stands as `read` — same owner, status and `updatedTs` —
      * and never upserts. For server writes built from an earlier read (the resume's revive of a
@@ -126,6 +130,10 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
         updateOptions?: Parameters<Collection<ItemInterface>['updateMany']>[2],
     ) {
         return super.updateMany(filter, withBriefStaleMark(update) as never, updateOptions);
+    }
+
+    override async findOneAndUpdate(filter: Parameters<AbstractDAO<ItemInterface>['findOneAndUpdate']>[0], update: UpdateFilter<ItemInterface> | Document[]) {
+        return super.findOneAndUpdate(filter, withBriefStaleMark(update) as never);
     }
 
     /**

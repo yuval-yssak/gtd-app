@@ -2,6 +2,7 @@ import { API_SERVER } from '../constants/globals';
 import type { EntityType, OpType, SyncOperation } from '../types/MyDB';
 import { BootstrapRequiredError } from './bootstrapRequiredError';
 import { fetchWithHeadersDeadline } from './deadlineSignal';
+import { parseRestampedRows, type RestampedRow } from './restampedRows';
 import { SessionUserMismatchError } from './sessionUserMismatchError';
 import { SyncAuthError } from './syncAuthError';
 import { PUSH_TIMEOUT_MS } from './syncPushLimits';
@@ -152,7 +153,26 @@ async function fetchIdempotent({ route, url, init }: IdempotentRequest, deadline
     }
 }
 
-export async function pushSyncOps(deviceId: string, ops: SyncOperation[]): Promise<void> {
+/**
+ * The body of a 200 push answer, or null when it cannot be read. The push is applied whatever the
+ * body says, so an unreadable one must not fail it — the same ops would be pushed again. It is
+ * worth a warning though: if it named restamped rows, they keep a timestamp the server did not store.
+ */
+async function readPushAnswer(res: Response, opCount: number): Promise<unknown> {
+    try {
+        return await res.json();
+    } catch {
+        // The parse error is not logged: it quotes the body.
+        console.warn('[sync-push] 200 answer was unreadable; any restamped rows in it were not adopted', { opCount });
+        return null;
+    }
+}
+
+/**
+ * Pushes a batch and returns the rows the server stored under another `updatedTs` than the one
+ * sent (see `RestampedRow`) — none from a server that predates the field.
+ */
+export async function pushSyncOps(deviceId: string, ops: SyncOperation[]): Promise<RestampedRow[]> {
     const res = await fetch(`${API_SERVER}/sync/push`, {
         method: 'POST',
         credentials: 'include',
@@ -163,6 +183,7 @@ export async function pushSyncOps(deviceId: string, ops: SyncOperation[]): Promi
         throw isTimeoutAbort(err) ? new Error(`POST /sync/push timed out after ${PUSH_TIMEOUT_MS}ms`) : err;
     });
     if (!res.ok) throwForStatus(res, 'POST /sync/push');
+    return parseRestampedRows(await readPushAnswer(res, ops.length));
 }
 
 /** `AbortSignal.timeout` rejects the fetch with a DOMException named TimeoutError; the message above names the cause for the sync logs. */

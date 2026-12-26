@@ -630,7 +630,7 @@ Snapshot restrictions:
 
 - **Scope:** the route computes the union of scopes the ops need (per `scopeForOp` in `api-server/src/routes/v1/operations.ts`) and rejects with `403 forbidden_scope` *before any write* if any are missing. The response includes `requiredScope` (the first missing) and `allRequiredScopes`.
 - **Validation:** every op is validated up-front (Zod + status×field matrix). If any fails, the batch rejects with `400` and the corresponding code (`invalid_operation` / `status_field_violation`) — no partial writes.
-- **NOT atomic against mid-flight Mongo failures.** Once validation passes, ops are persisted in parallel; a Mongo outage between two ops can leave the batch half-applied. This is the same caveat that has always existed on `/sync/push` (the same pipeline backs both surfaces).
+- **NOT atomic against mid-flight Mongo failures.** Once validation passes, ops for different entities are persisted in parallel, and ops for the same entity one after another in the order sent; a Mongo outage between two ops can leave the batch half-applied. This is the same caveat that has always existed on `/sync/push` (the same pipeline backs both surfaces).
 
 **Limits.** 500 ops per request (returns `400 too_many_ops` over). Batch counts as a single write against the per-token rate limit.
 

@@ -1262,7 +1262,9 @@ describe('POST /sync/reassign', () => {
 
             // Excluded from pull — other alice devices never replay it (no client-side resurrection).
             const pullRes = await app.fetch(
-                new Request(`http://localhost:4000/sync/pull?since=${encodeURIComponent(dayjs(0).toISOString())}`, { headers: { Cookie: aliceCookie } }),
+                new Request(`http://localhost:4000/sync/pull?since=${encodeURIComponent(dayjs(0).toISOString())}&expectUserId=${alice.userId}`, {
+                    headers: { Cookie: aliceCookie },
+                }),
             );
             const pulled = (await pullRes.json()) as { ops: Array<{ _id: string }> };
             expect(pulled.ops.some((op) => op._id === quarantined._id)).toBe(false);

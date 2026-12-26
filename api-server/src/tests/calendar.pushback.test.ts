@@ -1285,7 +1285,7 @@ describe('calendar push-back — routines', () => {
             calendarSyncConfigId: 'sync-config-1',
         });
         // Routine is NOT inserted into the DB: the caller (sync.ts) captures the snapshot pre-delete
-        // and then applyEntityOp hard-deletes the doc. By the time maybePushToGCal runs, the routine
+        // and then applyOpToStoredRow hard-deletes the doc. By the time maybePushToGCal runs, the routine
         // is already gone — the push-back must work off the snapshot alone.
 
         const now = dayjs().toISOString();

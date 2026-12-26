@@ -19,17 +19,17 @@ type CarriedField = (typeof CALENDAR_LINK_FIELDS)[number] | (typeof CALENDAR_SYN
 
 /**
  * Merges the server-owned calendar fields of the stored row into an incoming item snapshot that
- * lacks them. The whole-snapshot `replaceById` apply otherwise erases them whenever a client edits
+ * lacks them. The whole-snapshot apply otherwise erases them whenever a client edits
  * (or completes, or trashes) a calendar item before its pull delivered the link the server stamped
  * after the Google create — the 2026-09-27 production incident: the ✓ done marker never reached
  * Google and the event was orphaned for good. Pure; run by the apply pipeline through
- * `hydrateItemCarryForwards` (`lib/itemCarryForward.ts`). The client mirrors
+ * `carryForwardOntoItemOp` (`lib/itemCarryForward.ts`). The client mirrors
  * these rules in `client/src/db/calendarLinkMerge.ts` (field lists pinned by a parity case in
  * both test files) — change both together.
  *
  * Carry rules:
  *  - never for a detach status (inbox/nextAction/waitingFor/somedayMaybe) — there the client strips
- *    the link on purpose and `hydrateCalendarDetachSnapshots` removes the Google event;
+ *    the link on purpose and `calendarRowDetachedBy` removes the Google event;
  *  - nothing when the snapshot names ANOTHER event or integration (a re-targeted item): the stored
  *    link and its anchors all describe the old event;
  *  - otherwise the link group when the stored row has one, and the anchors field by field.

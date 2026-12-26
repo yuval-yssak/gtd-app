@@ -163,6 +163,16 @@ phase is committed once its checks pass and the reviewers approve.
    `max(now, stored updatedTs + 1 ms)`. Where the same write also sets `lastSyncedFromGCalTs` to the run's
    time, both get the **same** value: `isMissedPush` reads a later `updatedTs` as an unsent local edit and
    would push Google's own change back. Anchors holding Google's `event.updated` stay as they are.
+
+   *As implemented* (`api-server/src/lib/monotonicStamp.ts`): the stamp is
+   `stored <= clock ? clock : stored + 1 ms`, where `clock` is the run's start, computed inside the Mongo
+   update from the row as stored. A row **level with the clock keeps the clock** instead of moving 1 ms
+   past it. Why: a run writes some rows twice, and its first write stamped `lastSyncedFromGCalTs` to
+   that same instant; lifting the second write by 1 ms would leave `updatedTs` ahead of the anchor,
+   which `isMissedPush` reads as an unsent edit. The price is that two writes of one run can leave a
+   row with the same `updatedTs` and different content. Devices still converge, because a tie goes to
+   the incoming op, but an `(id, updatedTs)` fingerprint cannot see the second write — see the
+   Phase 1 prerequisites.
 2. **Exceptions write** (`calendar.ts` ~5775): it replaces the whole routine from an earlier read.
    Change it to set only `routineExceptions`, then record the op from the re-read row. It keeps leaving
    `updatedTs` alone: `resolveInboundNotes` compares it with Google's time, so a bump would reject newer
@@ -172,7 +182,11 @@ phase is committed once its checks pass and the reviewers approve.
    [cba00962-a542-4a0f-bf69-66b1ab015744](https://getting-things-done.app/item/cba00962-a542-4a0f-bf69-66b1ab015744).
    Phase 3 makes the deletion harmless.
 4. **`expectUserId` becomes required** on pull and bootstrap. First confirm from the logs that no live
-   client omits it. Until someone with production log access has confirmed that, this item waits.
+   client omits it. Confirmed on 2026-12-26 against the full 30-day log retention (2026-11-26 to
+   2026-12-26): 49,231 pulls and 25 bootstraps on production, every one with `expectUserId`, none missing
+   or empty. The logs cannot show a device that made no request in those 30 days; such a device, if it
+   still runs a build older than 9a3767c, gets a 400 on pull or bootstrap until it reloads into the
+   current build. Its queued edits are pushed before the pull and are not lost.
 5. **Fast clocks (R7).** When the server clamps a pushed `updatedTs`, the push answer names the row and the
    stored value. The device adopts it if the row still carries the timestamp it pushed. The field is
    additive, so old clients and servers keep working.
@@ -190,6 +204,18 @@ Two prerequisites, before the healer exists:
   apart, so the first release keeps the replaced local row for 30 days (§7).
 - **Exception writes bump `updatedTs`.** The fingerprint cannot see a change that leaves it alone. First
   give inbound notes their own anchor instead of `updatedTs`.
+- **Every content change moves `updatedTs`.** Three server writes change a row and are invisible to an
+  `(id, updatedTs)` fingerprint; each must be closed before the healer trusts it:
+  - *Strict stamps.* Phase 0 keeps a row level with the run's clock at the clock (item 1). Change the
+    stamp to `max(clock, stored + 1 ms)`, and move any anchor that is level with `updatedTs`
+    (`lastSyncedFromGCalTs` stamped to the run's time) in the same update, so the row does not start
+    to look like a missed push.
+  - *RSVP writes* (`lib/rsvpReplay.ts`) change the item's attendees and stamp it, but record no
+    snapshot op, so no device ever receives the row the server now holds. They must record an op from
+    the stored row like every other write; until then the healer would report every RSVP as drift.
+  - *The anchor-only write* in `updateExistingCalendarItem` (`routes/calendar.ts` ~4795, the content
+    no-op branch) sets `lastSyncedFromGCalTs` alone. Devices hold that field, so either it stops being
+    part of the replicated row or the write is stamped and recorded.
 
 1. `GET /sync/digest`, `POST /sync/digest/rows` (ids and versions for given buckets) and
    `POST /sync/rows` (current rows by id). All require `expectUserId`.
@@ -211,6 +237,12 @@ Two prerequisites, before the healer exists:
 each heals without a reload. In production, all devices report clean after their first repair.
 
 **From here on you should not see lasting drift, even before the causes are gone.**
+
+*Known gap until this phase ships:* a device's pull can land while its own push is still waiting for
+the answer. If the server clamped that push (fast clock, Phase 0 item 5), the device still holds its
+future `updatedTs` during that pull, so an edit made elsewhere in between is rejected by last-write-wins;
+the cursor moves past it and the adoption that follows does not bring it back. The row stays stale on
+that device until it is edited again or the healer repairs it.
 
 ### Phase 2: one door for server writes (large, mostly mechanical)
 
@@ -299,6 +331,13 @@ set; a longer run is available on demand. The six findings in §2 and §3 are it
 - **Calendar reconciler** (`plan/gcal-sync-reconciler`): complementary. That plan fixes Done ↔ Google;
   this one fixes server ↔ devices. Do phases 0 to 2 here before its phase 3, so its outbox and
   reconciler write through the door from the start.
+  Two known issues in `routes/calendar.ts` are left to that plan, found while reviewing Phase 0 here:
+  - *Inbound-update echo.* An inbound update stores Google's `event.updated` in `lastSyncedFromGCalTs`
+    and stamps `updatedTs` with the run's time, which is later. `isMissedPush` then reads the row as an
+    unsent local edit, and the next missed-push sweep pushes Google's own change back to Google.
+  - *Unguarded same-field merge.* The inbound merge writes the fields the sync changed onto the stored
+    row. When the user changed the **same** field between the sync's read and its write, the sync's
+    value replaces the user's with no comparison; only edits to other fields survive.
 - **Scalable bootstrap:** §4.2 replaces its paging work. If devices later hold only a recent window of
   rows, the fingerprint must cover that same window.
 

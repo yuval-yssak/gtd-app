@@ -169,6 +169,24 @@ export async function authenticatedRequest(app: FetchApp, { method, path, sessio
     );
 }
 
+/** The user id of the account a session cookie belongs to. */
+export async function sessionUserId(app: FetchApp, sessionCookie: string): Promise<string> {
+    const res = await authenticatedRequest(app, { method: 'GET', path: '/auth/get-session', sessionCookie });
+    const { user } = (await res.json()) as { user: { id: string } };
+    return user.id;
+}
+
+/** `path` with `expectUserId` naming `userId` — /sync/pull and /sync/bootstrap refuse a request that names no account. */
+export function namingAccount(path: string, userId: string): string {
+    return `${path}${path.includes('?') ? '&' : '?'}expectUserId=${encodeURIComponent(userId)}`;
+}
+
+/** GET /sync/bootstrap as the session's own account, the way the client asks. `query` is the rest of the query string. */
+export async function bootstrapAsSessionAccount(app: FetchApp, sessionCookie: string, query = ''): Promise<Response> {
+    const path = namingAccount(`/sync/bootstrap${query ? `?${query}` : ''}`, await sessionUserId(app, sessionCookie));
+    return authenticatedRequest(app, { method: 'GET', path, sessionCookie });
+}
+
 /** Google's OAuth token-revocation endpoint, re-exported under the test-side name. */
 export const GOOGLE_REVOKE_URL = GOOGLE_TOKEN_REVOKE_URL;
 

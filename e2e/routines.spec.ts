@@ -143,12 +143,16 @@ test.describe('routines', () => {
             await gtd.updateItem(page, { ...first, calendarInstanceEventId: `gcal-master_${uniqueStamp()}` });
             await gtd.flush(page);
 
+            // Offline while the queue is read: every queued op fires its own flush, and on a quick
+            // machine that flush has already pushed (and removed) the first trash op by then.
+            await page.context().setOffline(true);
             await gtd.pauseRoutine(page, routine._id);
 
             const pauseOp = (await gtd.queuedOps(page)).find((op) => op.entityType === 'item' && op.entityId === first._id);
             if (!pauseOp) throw new Error('expected the pause to queue a trash op');
             expect(pauseOp.gcalMeta).toEqual({ sendUpdates: 'none', keepGoogleEvent: true, seriesCapped: true });
             expect(await gtd.getItem(page, first._id)).not.toHaveProperty('calendarInstanceEventId');
+            await page.context().setOffline(false);
             await gtd.flush(page);
             const onServer = (await gtd.fetchBootstrap(page)).items.find((i) => i._id === first._id);
             if (!onServer) throw new Error('expected the trashed occurrence on the server');

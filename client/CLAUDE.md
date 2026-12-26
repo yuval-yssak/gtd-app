@@ -136,7 +136,7 @@ Before flushing, `flushSyncQueue()` collapses redundant ops per entity:
 | create → delete | both dropped — only while no push has carried the create; once one has (acknowledged or not), the create stays and the delete goes out behind it |
 | update → delete | single delete |
 
-`POST /sync/push` sends the collapsed ops. Ops are removed from IDB only on a successful response. A server-side 400 on any op in the batch jams the queue permanently — see the op-schema warning in the root `CLAUDE.md`.
+`POST /sync/push` sends the collapsed ops. Ops are removed from IDB only on a successful response. That response names the rows the server stored under another `updatedTs` than the one pushed (`restamped` — a pushed timestamp ahead of the server's clock is clamped); `settleAcknowledgedPush` adopts the stored value in the **same transaction** that removes the sent ops, and only on a row that still carries the pushed timestamp, and only downwards (the server clamps; a higher value is ignored) — a row edited since keeps its own, and its queued op gets its own answer. Keep it one transaction: ops removed without the adoption leave a future timestamp no later push will ever correct. A server-side 400 on any op in the batch jams the queue permanently — see the op-schema warning in the root `CLAUDE.md`.
 
 `flushSyncQueue()` is called:
 - In `_authenticated.tsx` on mount and on every `online` event

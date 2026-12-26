@@ -326,7 +326,7 @@ export const v1RoutinesRoutes = new Hono<{ Variables: BearerVariables }>()
 
     // ── DELETE /v1/routines/:id ─────────────────────────────────────────────
     // The shared apply pipeline hydrates the pre-delete snapshot from DB so the GCal cascade
-    // (handled by `applyEntityOp` + `notifyChange`) has the calendar series id it needs to
+    // (handled by `applyOpToStoredRow` + `notifyChange`) has the calendar series id it needs to
     // tear down the master event. Idempotent: deleting a missing routine returns 200.
     .delete('/routines/:id', requireScope('routines.write'), async (c) => {
         const { userId, tokenId } = c.var.apiAuth;

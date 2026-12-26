@@ -512,7 +512,8 @@ describe('item-delete cascades to GCal via maybePushToGCal', () => {
     });
 
     it('no-ops when the row was already gone (concurrent delete from another device)', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        // An expected outcome, so it is recorded with console.log, not a warning.
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
         const deleteEvent = vi.fn();
         const buildProvider = () => fakeProviderWithDelete(deleteEvent);
 
@@ -522,7 +523,7 @@ describe('item-delete cascades to GCal via maybePushToGCal', () => {
             { deviceId: 'api:tok-1' },
         );
         expect(op.snapshot).toBeNull();
-        expect(warn).toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('delete of a row already gone'), { entityType: 'item', entityId: 'item-already-gone' });
         await calendarPushback.maybePushToGCal(op, buildProvider);
         expect(deleteEvent).not.toHaveBeenCalled();
     });

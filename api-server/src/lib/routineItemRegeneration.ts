@@ -7,6 +7,7 @@ import itemsDAO from '../dataAccess/itemsDAO.js';
 import { GCAL_OWNED_ROUTINE_KEYS, type ItemInterface, type OperationInterface, type RoutineInterface } from '../types/entities.js';
 import { toInstant } from './isoInstant.js';
 import { isDuplicateKeyError } from './mongoErrors.js';
+import { type StampedChange, writeManyStamped, writeStamped } from './monotonicStamp.js';
 import { recordOperation } from './operationHelpers.js';
 import { hasAtLeastOne } from './typeUtils.js';
 
@@ -257,12 +258,24 @@ export async function propagateRoutineTitleToItems(routine: RoutineInterface, us
             if (!itemId) {
                 return null;
             }
-            const updated: ItemInterface = { ...item, title: routine.title, updatedTs: now };
-            await itemsDAO.replaceById(itemId, updated);
+            const updated = await writeContentToLiveItem(itemId, userId, { set: { title: routine.title }, clock: now });
+            if (!updated) {
+                return null;
+            }
             return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot: updated, opType: 'update', now });
         }),
     );
     return ops.filter((op): op is OperationInterface => op !== null);
+}
+
+/**
+ * Writes propagated routine content onto one occurrence and returns the row as stored, or null when
+ * it is no longer a live calendar item. Field-scoped — the item was read before this write, and
+ * replacing the whole row from that read erased any edit made since (and resurrected a row trashed
+ * meanwhile).
+ */
+function writeContentToLiveItem(itemId: string, userId: string, content: StampedChange<ItemInterface>) {
+    return writeStamped(itemsDAO, { filter: { _id: itemId, user: userId, status: 'calendar' }, ...content });
 }
 
 /**
@@ -297,9 +310,14 @@ export async function propagateRoutineContentToItems(routine: RoutineInterface, 
             if (item.title === nextTitle && (item.notes ?? undefined) === (nextNotes ?? undefined)) {
                 return null;
             }
-            const { notes: _stale, ...rest } = item;
-            const updated: ItemInterface = { ...rest, title: nextTitle, ...(nextNotes ? { notes: nextNotes } : {}), updatedTs: now };
-            await itemsDAO.replaceById(itemId, updated);
+            const updated = await writeContentToLiveItem(itemId, userId, {
+                set: { title: nextTitle, ...(nextNotes ? { notes: nextNotes } : {}) },
+                unset: nextNotes ? [] : ['notes'],
+                clock: now,
+            });
+            if (!updated) {
+                return null;
+            }
             return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot: updated, opType: 'update', now });
         }),
     );
@@ -491,24 +509,16 @@ async function trashOrphanedItems(
     // disconnect→reconnect re-import) from regenerating that same occurrence. Clearing it here releases
     // the id so the live routine can claim it. `insertFreshOccurrence` swallows the collision silently,
     // so without this the occurrence would vanish from the app with no error.
-    await itemsDAO.updateMany({ _id: { $in: orphanIds }, user: userId } as never, {
-        $set: { status: 'trash', updatedTs: now },
-        $unset: { calendarInstanceEventId: '' },
-    });
-    const ops = await Promise.all(
-        orphans.map(async (item) => {
-            const itemId = item._id;
-            if (!itemId) {
-                return null;
-            }
-            // Drop calendarInstanceEventId from the op snapshot too so other devices converge to the
-            // freed state and don't keep the id reserved locally.
-            const { calendarInstanceEventId: _freed, ...rest } = item;
-            const snapshot: ItemInterface = { ...rest, status: 'trash', updatedTs: now };
-            return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot, opType: 'update', now });
-        }),
+    const orphanFilter = { _id: { $in: orphanIds }, user: userId };
+    await writeManyStamped(itemsDAO, { filter: orphanFilter, set: { status: 'trash' }, unset: ['calendarInstanceEventId'], clock: now });
+    // Ops carry the rows as stored (freed id included), so every device converges on exactly what
+    // the server holds — including an edit that landed after `orphans` was read.
+    const trashed = await itemsDAO.findArray(orphanFilter);
+    return Promise.all(
+        trashed.flatMap((item) =>
+            item._id ? [recordOperation(userId, { entityType: 'item', entityId: item._id, snapshot: item, opType: 'update', now })] : [],
+        ),
     );
-    return ops.filter((op): op is OperationInterface => op !== null);
 }
 
 /**

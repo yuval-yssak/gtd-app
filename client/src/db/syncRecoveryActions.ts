@@ -1,7 +1,8 @@
 import type { IDBPDatabase } from 'idb';
 import { SYNC_RECOVERY_IDLE, setSyncRecoveryState } from '../contexts/syncRecoveryStore';
 import { triggerAppResourceRefresh } from '../data/appResource';
-import type { EntityType, MyDB } from '../types/MyDB';
+import { ENTITY_STORE_BY_TYPE } from '../lib/entityStores';
+import type { MyDB } from '../types/MyDB';
 import { withAccountSession } from './multiUserSync';
 import { bootstrapFromServerUnguarded, flushSyncQueue } from './syncHelpers';
 import { describeQueuedOp, errorMessageOf, readQueuedOpsForUser } from './syncRecovery';
@@ -79,16 +80,6 @@ async function runBootstrapPhase(db: IDBPDatabase<MyDB>, userId: string, task: (
         setSyncRecoveryState({ phase: 'bootstrapFailed', userId, errorMessage: errorMessageOf(err) });
     }
 }
-
-const ENTITY_STORE_BY_TYPE: Record<EntityType, 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks'> = {
-    item: 'items',
-    routine: 'routines',
-    person: 'people',
-    workContext: 'workContexts',
-    reviewInbox: 'reviewInboxes',
-    itemBrief: 'itemBriefs',
-    claudeAsk: 'claudeAsks',
-};
 
 async function deleteQueuedOpsForUser(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
     const ops = await readQueuedOpsForUser(db, userId);

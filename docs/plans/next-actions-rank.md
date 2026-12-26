@@ -48,8 +48,8 @@ This file is self-contained. Nothing below depends on the conversation that prod
   input order is IndexedDB's `userId` index order, i.e. by `_id`, not insertion time). The Weekly
   Review walks the same comparator (`reviewFlowState.ts` → `stageEligibleItems`, case
   `nextActions`). No manual ordering exists anywhere and no drag library is installed.
-- Sync facts the design leans on. Server apply is a whole-document `replaceById`
-  (`api-server/src/lib/applyEntityOp.ts`); LWW is `existing.updatedTs <= incoming.updatedTs`
+- Sync facts the design leans on. Server apply is a whole-document replace
+  (`api-server/src/lib/applyOpToStoredRow.ts`); LWW is `existing.updatedTs <= incoming.updatedTs`
   (ties go to the incoming snapshot, same on the client in `client/src/db/syncHelpers.ts`). Every
   server write path — `/sync/push`, v1 PATCH, `/v1/operations/batch`, routine generation,
   `ownerMove` — funnels through `stampSnapshot` in `api-server/src/lib/applyOperation.ts`.

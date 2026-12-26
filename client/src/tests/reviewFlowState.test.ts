@@ -400,13 +400,56 @@ describe('stage queue', () => {
         expect(currentQueueItemId(requeued)).toBe('a');
     });
 
-    it('requeueReadiness gates the deferred requeue: wait for the restored write, abort on a vanished row', () => {
-        const restoredTs = '2026-08-24T10:00:00.000Z';
-        const stale = makeItem({ _id: 'x', status: 'done', updatedTs: '2026-08-24T09:59:59.999Z' });
-        expect(requeueReadiness(stale, restoredTs)).toBe('wait');
-        expect(requeueReadiness({ ...stale, updatedTs: restoredTs }, restoredTs)).toBe('requeue');
-        expect(requeueReadiness({ ...stale, updatedTs: '2026-08-24T10:00:01.000Z' }, restoredTs)).toBe('requeue');
-        expect(requeueReadiness(undefined, restoredTs)).toBe('abort');
+    describe('requeueReadiness — when a snapshot undo may requeue', () => {
+        const decided = makeItem({ _id: 'x', status: 'done', updatedTs: '2026-08-24T09:59:59.999Z' });
+        const restored = makeItem({ _id: 'x', status: 'nextAction', updatedTs: '2026-08-24T10:00:00.000Z' });
+        const undone = { decided, restored };
+
+        it('waits while the shared snapshot still shows the row the decision left', () => {
+            expect(requeueReadiness({ ...decided }, undone)).toBe('wait');
+        });
+
+        it('requeues once the snapshot shows the restored row', () => {
+            expect(requeueReadiness({ ...restored }, undone)).toBe('requeue');
+        });
+
+        // The restore is pushed at once, and a device whose clock runs fast then adopts the server's
+        // LOWER timestamp. Waiting for "updatedTs has reached the restore's" never ended there.
+        it('requeues when the restored row then took a lower timestamp than the restore wrote', () => {
+            const adopted = { ...restored, updatedTs: '2026-08-24T09:57:00.000Z' };
+
+            expect(requeueReadiness(adopted, undone)).toBe('requeue');
+        });
+
+        it('requeues when the restored row carries a timestamp even lower than the decided row’s', () => {
+            const adopted = { ...restored, updatedTs: '2026-08-24T09:00:00.000Z' };
+
+            expect(requeueReadiness(adopted, undone)).toBe('requeue');
+        });
+
+        it('requeues when another change replaced the row since, whatever its timestamp', () => {
+            const pulled = { ...restored, title: 'Edited elsewhere', updatedTs: '2026-08-24T09:58:00.000Z' };
+
+            expect(requeueReadiness(pulled, undone)).toBe('requeue');
+        });
+
+        it('does not depend on the order of the row’s fields', () => {
+            const { _id, ...rest } = decided;
+
+            expect(requeueReadiness({ ...rest, _id }, undone)).toBe('wait');
+        });
+
+        it('requeues at once when the restore changed nothing: there is no later snapshot to wait for', () => {
+            expect(requeueReadiness({ ...decided }, { decided, restored: { ...decided } })).toBe('requeue');
+        });
+
+        it('requeues when the snapshot never showed the decided row', () => {
+            expect(requeueReadiness({ ...restored }, { decided: undefined, restored })).toBe('requeue');
+        });
+
+        it('aborts when the row vanished', () => {
+            expect(requeueReadiness(undefined, undone)).toBe('abort');
+        });
     });
 
     it('skip on a single-item queue walks straight to the end; skip on empty is a no-op', () => {

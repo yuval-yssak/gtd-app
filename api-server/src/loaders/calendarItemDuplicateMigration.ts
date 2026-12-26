@@ -48,7 +48,7 @@ interface DuplicateGroup {
  * different item is harmless.
  *
  * Items have no `active` flag, so losers are set to `status: 'trash'` (not demoted) — matching every
- * other GCal-driven removal in `calendar.ts` (`trashItem`, `updateItemsAndRecordOps`). Idempotent:
+ * other GCal-driven removal in `calendar.ts` (`trashItem`, `trashItemsAndRecordOps`). Idempotent:
  * trashing a loser moves it out of the `status: 'calendar'` match, so a re-run finds no groups.
  * Direct DB write (no operation logged): connected devices reconcile the trash on their next item pull
  * via `updatedTs`, which we bump here.

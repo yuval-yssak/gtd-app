@@ -11,8 +11,8 @@ export const RANK_CARRIED_FIELDS = ['rank'] as const;
 
 /**
  * Keeps the stored row's `rank` on an incoming item snapshot that lacks one. Pure; the apply
- * pipeline runs it through `hydrateItemCarryForwards` so the row, the op log and every device see
- * the merged snapshot. Without it the whole-document `replaceById` apply would erase a rank the
+ * pipeline runs it through `carryForwardOntoItemOp` so the row, the op log and every device see
+ * the merged snapshot. Without it the whole-document apply would erase a rank the
  * moment any device edited the row before pulling it (after the backfill, after another device's
  * drag).
  */

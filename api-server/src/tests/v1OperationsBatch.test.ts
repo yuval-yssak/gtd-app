@@ -260,17 +260,12 @@ describe('POST /v1/operations/batch', () => {
         expect(((await res.json()) as { requiredScope: string }).requiredScope).toBe('items.write');
     });
 
-    // Pre-existing tenant-isolation hole: `replaceById` is keyed by `_id` only, so a `create` op
-    // submitted with another user's UUID currently overwrites that row. The pipeline re-stamps
-    // `snapshot.user` to the calling user, but the row is already owned by Bob — the result is
-    // a tenant-clobber + theft. This test pins TODAY'S behavior (the create succeeds and Bob's
-    // row is overwritten) so a Phase 3 fix to `replaceById` (scope by user) can flip the
-    // assertion deliberately rather than discovering the regression in production. Per memory
-    // `feedback_tenant_isolation_test_gap.md`.
-    it('TODO Phase 3: documents the replaceById tenant-isolation hole on /operations/batch', async () => {
+    // Flipped from a pin of the old tenant-isolation hole (the apply replaced by `_id` alone, so a
+    // `create` with another user's id took that row over). The apply is owner-scoped and never
+    // upserts: the other account's row is untouched and the op reports that it did not land.
+    it('a create with an id another account owns leaves that account’s row alone and reports it as not applied', async () => {
         const aliceId = await login();
         const aliceToken = await tokenWith(aliceId, ['items.capture']);
-        // Bob owns it-bob; Alice tries to "create" with the same _id.
         await itemsDAO.insertOne({ _id: 'it-bob', user: 'bob-id', status: 'inbox', title: 'bobs', createdTs: NOW, updatedTs: NOW });
         const ops = [{ entityType: 'item', opType: 'create', entityId: 'it-bob', snapshot: itemSnapshot(aliceId, 'it-bob') }];
         const res = await app.fetch(
@@ -280,15 +275,12 @@ describe('POST /v1/operations/batch', () => {
                 body: JSON.stringify({ ops }),
             }),
         );
-        // CURRENT BEHAVIOR — succeeds and clobbers Bob's row.
+
         expect(res.status).toBe(200);
-        const stillBobs = await itemsDAO.findByOwnerAndId('it-bob', 'bob-id');
-        const nowAlice = await itemsDAO.findByOwnerAndId('it-bob', aliceId);
-        expect(stillBobs).toBeNull();
-        expect(nowAlice?.user).toBe(aliceId);
-        // PHASE-3 FIX: this test should be updated to expect a 4xx and Bob's row preserved when
-        // `replaceById` becomes user-scoped. Until then, the batch endpoint inherits the same
-        // hole that exists on /sync/push and the per-entity write routes.
+        const { results } = (await res.json()) as { results: { applyStatus: string }[] };
+        expect(results.map((result) => result.applyStatus)).toEqual(['skipped_duplicate_key']);
+        expect(await itemsDAO.findByOwnerAndId('it-bob', 'bob-id')).toMatchObject({ user: 'bob-id', title: 'bobs' });
+        expect(await itemsDAO.findByOwnerAndId('it-bob', aliceId)).toBeNull();
     });
 
     it('server-stamps updatedTs: an update echoing a stale updatedTs still lands and reads back as server time', async () => {

@@ -1,5 +1,6 @@
 import { compareByRank, compareNextActions } from '../../lib/compareNextActions';
 import type { MoveDirection } from '../../lib/nextActionPosition';
+import { hasSameContent } from '../../lib/sameContent';
 import { isTicklerHidden, participatesInTickler } from '../../lib/ticklerVisibility';
 import { compareWaitingForByExpectedBy } from '../../lib/waitingForGroups';
 import type { StoredItem, StoredRoutine } from '../../types/MyDB';
@@ -461,16 +462,32 @@ export function shouldResumeRevisit(resume: RevisitResume | null, liveQueue: Sta
     return resume !== null && resume.itemId === currentQueueItemId(liveQueue);
 }
 
+/** The two states of a row around a snapshot undo's restore write. */
+export interface UndoneRestore {
+    /** The row as the shared items snapshot showed it when Undo was clicked — the state the decision left. Absent if the snapshot did not hold the row. */
+    decided: StoredItem | undefined;
+    /** The row the restore wrote. */
+    restored: StoredItem;
+}
+
 /**
- * Whether a snapshot undo's deferred phase-2 requeue may run: `wait` until the shared items
- * snapshot shows the restored write, `abort` if the row vanished entirely (hard-deleted
- * mid-restore — waiting would never resolve). ISO-string comparison is valid for `updatedTs`.
+ * Whether a snapshot undo's deferred phase-2 requeue may run: `wait` while the shared items
+ * snapshot still shows the row the decision left, `abort` if the row vanished entirely
+ * (hard-deleted mid-restore — waiting would never resolve).
+ *
+ * "The restore is visible" is read as "the snapshot no longer shows the decided row" — by content,
+ * never by comparing `updatedTs` order. A local `updatedTs` can go DOWN: the restore is pushed at
+ * once, and when the server stored it under an earlier timestamp (this device's clock runs fast)
+ * the row adopts that one. Waiting for the timestamp to reach the restore's then never ended.
+ * Every snapshot read after the restore write differs from the decided row, so any difference is
+ * the signal — unless the restore itself changed nothing, in which case there is nothing to wait for.
  */
-export function requeueReadiness(row: StoredItem | undefined, restoredTs: string): 'wait' | 'requeue' | 'abort' {
+export function requeueReadiness(row: StoredItem | undefined, { decided, restored }: UndoneRestore): 'wait' | 'requeue' | 'abort' {
     if (!row) {
         return 'abort';
     }
-    return row.updatedTs < restoredTs ? 'wait' : 'requeue';
+    const isRestoreIndistinguishable = hasSameContent(decided, restored);
+    return !isRestoreIndistinguishable && hasSameContent(row, decided) ? 'wait' : 'requeue';
 }
 
 /**

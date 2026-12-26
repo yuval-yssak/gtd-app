@@ -39,6 +39,52 @@ function requestedUrl(fetchSpy: ReturnType<typeof vi.fn>): URL {
 afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+});
+
+describe('pushSyncOps — the rows the server restamped', () => {
+    const restampedRow = { entityType: 'item', entityId: 'item-1', pushedUpdatedTs: '2030-01-01T00:03:00.000Z', updatedTs: '2030-01-01T00:00:00.000Z' };
+
+    it('returns the rows the answer names', async () => {
+        mockFetchResponse(200, { ok: true, restamped: [restampedRow] });
+
+        expect(await pushSyncOps('device-1', [])).toEqual([restampedRow]);
+    });
+
+    it('returns none from a server that predates the field', async () => {
+        mockFetchResponse(200, { ok: true });
+
+        expect(await pushSyncOps('device-1', [])).toEqual([]);
+    });
+
+    it('still succeeds when the body cannot be read — the server already applied the push', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected end of JSON input')) }),
+        );
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        expect(await pushSyncOps('device-1', [])).toEqual([]);
+    });
+
+    it('warns, naming no content, when a 200 answer cannot be read: a restamp may have gone unheard', async () => {
+        const unreadable = () => Promise.reject(new SyntaxError('Unexpected token < in JSON: <html>secret</html>'));
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200, json: unreadable }));
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        await pushSyncOps('device-1', []);
+
+        expect(warn).toHaveBeenCalledExactlyOnceWith('[sync-push] 200 answer was unreadable; any restamped rows in it were not adopted', { opCount: 0 });
+    });
+
+    it('does not warn for a readable answer, with or without the field', async () => {
+        mockFetchResponse(200, { ok: true });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        await pushSyncOps('device-1', []);
+
+        expect(warn).not.toHaveBeenCalled();
+    });
 });
 
 describe('syncClient — 401 handling', () => {

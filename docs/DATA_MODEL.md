@@ -158,6 +158,16 @@ All entities carry `updatedTs`. When two devices make conflicting changes to the
 
 One field-level exception: the server-owned calendar fields of an item (`calendarEventId`, `calendarIntegrationId`, `calendarSyncConfigId`, `htmlLink`, `calendarInstanceEventId`, `lastPushedToGCalTs`, `lastSyncedNotes`, `lastSyncedFromGCalTs`) are never erased by a client snapshot that lacks them. The server merges them from the stored row before applying an item op in `calendar`/`done`/`trash` (`api-server/src/lib/calendarLinkCarryForward.ts`), and a device merges them from an older pulled snapshot into a newer local row (`client/src/db/calendarLinkMerge.ts`). A client only ever lacks them because it has not pulled the server's link stamp yet; the one intentional removal — clarifying a calendar item to an active non-calendar status — is excluded on both sides.
 
+### `updatedTs` never goes backwards
+
+Devices keep whichever snapshot carries the later `updatedTs`, and each op is delivered once — so a server write that stamps a row with a time *earlier* than the one it already holds produces an op every up-to-date device discards, permanently. Two rules prevent that:
+
+- **Server-side writers of a synced row stamp through `lib/monotonicStamp.ts`.** `writeStamped` / `writeManyStamped` set `updatedTs` to the caller's clock when the stored value is not later, and to the stored value + 1 ms otherwise (`nextUpdatedTs`), in the same Mongo update that changes the row — a concurrent write between a read and the update cannot push the stamp backwards. They change only the named fields (so an edit made meanwhile to other fields survives), never upsert, and return the stored row, which is what the recorded op carries. The calendar sync's clock is the run start (`ctx.now`): rows no one touched meanwhile still get exactly that value, which keeps `updatedTs` equal to the anchors stamped with it.
+- **The apply pipeline replaces a row only as it read it.** A pushed or API op is decided against one read of the stored row and written with a compare-and-set on `updatedTs` and the server-written fields that change without a stamp (`lib/applyOpToStoredRow.ts`); when another writer changed the row in between, the op is re-read, the server-owned fields are carried forward again and last-write-wins is re-decided. Ops for one row in one batch are applied in the order sent, so the later one always sees the earlier one's result.
+- **A write that must not look like an edit does not touch `updatedTs` at all.** The inbound `routineExceptions` reconciliation writes that one field, conditional on the row it read, and rebases onto a concurrent change (`lib/routineExceptionRebase.ts`).
+
+A device can still hold a *future* `updatedTs` of its own making: the server clamps a pushed timestamp that is ahead of its clock. `POST /sync/push` therefore answers `{ ok: true, restamped: [{ entityType, entityId, pushedUpdatedTs, updatedTs }] }`, naming each row it stored under another timestamp than the one pushed (applied ops only — a skipped op names nothing). The client replaces the local row's `updatedTs` with the stored one in the same IndexedDB transaction that removes the sent ops, and only while the row still carries `pushedUpdatedTs` and the stored value is the earlier of the two (`settleAcknowledgedPush` in `client/src/db/syncHelpers.ts`). A local `updatedTs` can therefore go **down** on the device that wrote it; nothing on the client may wait for, or order by, a row's `updatedTs` reaching a value it wrote. The field is additive: an older client ignores it, and a client treats its absence as an empty list.
+
 ### Device sync state
 
 Each device registers itself in `DeviceSyncStateInterface` with a stable UUID generated on first launch. The server tracks:
@@ -198,7 +208,7 @@ Completing a linked item does **not** delete the event: Google keeps it with a `
 `calendarIntegrations.status` is `active` (absent counts as active) → `suspended` on the first `invalid_grant` (the client-driven sync endpoint and other user-driven routes still call Google; webhook deliveries, the renew cron and outbound pushback skip) → `revoked` on the next `invalid_grant` seen at least 24 h after `suspendedAt` (everything skips, sync endpoint returns 410; any Google call outside pushback — the sync endpoint, calendar listing, routine linking — can trigger it). Reconnecting resets it to `active`; dropped pushes are replayed only by the outbound backfill + missed-push sweep inside `POST /calendar/integrations/:id/sync`, which the client runs on its next sync cycle.
 
 ### Pushback failures on the op
-A push whose GCal side-effect throws is recorded on the originating `operations` row (`syncFailed`, `failureReason`, `failureDetail`, `failedTs`) and listed by `GET /sync/issues` for the SyncIssuesPanel. `transient_exhausted`, `scope_missing`, `edit_conflict` and `calendar_missing` rows offer Retry and Dismiss; `terminal`, `entity_missing` and `entity_conflict` rows offer Dismiss only (Dismiss deletes the op row). The panel has no Reconnect button — for `scope_missing` the user reconnects in Settings first, then retries.
+A push whose GCal side-effect throws is recorded on the originating `operations` row (`syncFailed`, `failureReason`, `failureDetail`, `failedTs`) and listed by `GET /sync/issues` for the SyncIssuesPanel. `transient_exhausted`, `scope_missing`, `edit_conflict` and `calendar_missing` rows offer Retry and Dismiss; `terminal`, `entity_missing` and `entity_conflict` rows offer Dismiss only. Dismiss and Retry clear the four markers **in place** — the op keeps its place in the log, because a device that has not pulled it yet would otherwise never receive that change; Retry replays the same op, and a failed retry re-marks it. A quarantined op (`notApplied`) stays out of `/sync/pull` after a dismiss. The panel has no Reconnect button — for `scope_missing` the user reconnects in Settings first, then retries.
 
 ### Routine-level sync
 A routine can be linked to a Google Calendar recurring event series (see [Routines](#routines-recurring-tasks) above).
@@ -524,11 +534,12 @@ interface OperationInterface {
 
     // ── GCal-coupled sidecars (persisted with the op) ──
     gcalMeta?: { sendUpdates: 'all' | 'none' }; // client-written SendUpdatesDialog choice; absent ⇒ creates/updates send 'none'
-    detachedCalendar?: ItemInterface; // server-hydrated by hydrateCalendarDetachSnapshots (before applyEntityOp): the pre-update row of a calendar item moving to an active
+    detachedCalendar?: ItemInterface; // server-hydrated by calendarRowDetachedBy (in applyOpToStoredRow, before the replace): the pre-update row of a calendar item moving to an active
                                       // non-calendar status — the client strips link fields off the new snapshot, so this is what pushback deletes by
 
     // ── Server-written outcome markers ──
-    syncFailed?: boolean;            // GCal side-effect threw (no retry loop in pushback), or target row missing at apply — listed by GET /sync/issues
+    syncFailed?: boolean;            // GCal side-effect threw (no retry loop in pushback), or target row missing at apply — listed by GET /sync/issues.
+                                     // Dismiss/Retry $unset the four markers; the op itself is never deleted or re-inserted by them
     failureReason?: 'transient_exhausted' | 'scope_missing' | 'calendar_missing' | 'edit_conflict' | 'terminal' | 'entity_missing' | 'entity_conflict';
     failureDetail?: string;          // ≤ 200 chars
     failedTs?: string;

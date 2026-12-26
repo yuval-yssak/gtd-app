@@ -14,7 +14,7 @@ import {
     type OperationInterface,
     type OpType,
 } from '../types/entities.js';
-import { authenticatedRequest, oauthLogin, SESSION_COOKIE } from './helpers.js';
+import { authenticatedRequest, bootstrapAsSessionAccount, oauthLogin, SESSION_COOKIE, sessionUserId } from './helpers.js';
 
 const app = new Hono().on(['GET', 'POST'], '/auth/*', (c) => auth.handler(c.req.raw)).route('/sync', syncRoutes);
 
@@ -81,7 +81,7 @@ async function push(sessionCookie: string, deviceId: string, ops: ReturnType<typ
 }
 
 async function pullOps(sessionCookie: string, deviceId: string) {
-    const params = new URLSearchParams({ since: dayjs(0).toISOString(), deviceId });
+    const params = new URLSearchParams({ since: dayjs(0).toISOString(), deviceId, expectUserId: await sessionUserId(app, sessionCookie) });
     const res = await authenticatedRequest(app, { method: 'GET', path: `/sync/pull?${params}`, sessionCookie });
     expect(res.status).toBe(200);
     const { ops } = (await res.json()) as { ops: Array<{ entityType: string; entityId: string; opType: string }> };
@@ -249,12 +249,12 @@ describe('itemBrief sync', () => {
         const { cookie: aliceCookie, itemId } = await seedAliceWithBriefedItem('item-alice');
 
         const bobCookie = await loginAsBob();
-        const bobRes = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=device-bob', sessionCookie: bobCookie });
+        const bobRes = await bootstrapAsSessionAccount(app, bobCookie, 'deviceId=device-bob');
         expect(bobRes.status).toBe(200);
         const bobBody = (await bobRes.json()) as { itemBriefs: ItemBriefInterface[] };
         expect(bobBody.itemBriefs).toEqual([]);
 
-        const aliceRes = await authenticatedRequest(app, { method: 'GET', path: '/sync/bootstrap?deviceId=device-a2', sessionCookie: aliceCookie });
+        const aliceRes = await bootstrapAsSessionAccount(app, aliceCookie, 'deviceId=device-a2');
         const aliceBody = (await aliceRes.json()) as { itemBriefs: ItemBriefInterface[] };
         expect(aliceBody.itemBriefs.map((row) => row._id)).toEqual([itemId]);
     });

@@ -5,6 +5,7 @@ import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { CalendarIntegrationInterface, GCalResponseStatus, ItemInterface, OperationInterface, RsvpOpPayload } from '../types/entities.js';
 import { categorizeGCalError } from './gcalErrorCategorization.js';
 import { retryWithBackoff } from './gcalRetry.js';
+import { writeStamped } from './monotonicStamp.js';
 import { FAILURE_DETAIL_MAX_LEN, markOpFailed } from './opFailure.js';
 import { applyRsvpToAttendees, resolveSyncConfigForItem } from './rsvpHelpers.js';
 
@@ -117,21 +118,22 @@ async function pushRsvpToGCal(args: PushArgs): Promise<void> {
     }
 }
 
-/** Persists the post-push item state. Mirrors the online-fast-path endpoint's replaceById call. */
+/**
+ * Persists the post-push item state. Mirrors the online-fast-path endpoint: only the RSVP's own
+ * fields are written, because `item` was read before the Google call and an edit made meanwhile
+ * must be neither overwritten nor stamped under.
+ */
 async function commitRsvpLocally(item: ItemInterface, attendees: ItemInterface['attendees'], responseStatus: GCalResponseStatus, now: string): Promise<void> {
     if (!item._id) {
         return;
     }
     // lastPushedToGCalTs lets the inbound webhook skip echoing this attendee patch back as an
     // external change (see calendar.ts ECHO_WINDOW_SECONDS guard).
-    const updated: ItemInterface = {
-        ...item,
-        ...(attendees !== undefined ? { attendees } : {}),
-        responseStatus,
-        lastPushedToGCalTs: now,
-        updatedTs: now,
-    };
-    await itemsDAO.replaceById(item._id, updated);
+    await writeStamped(itemsDAO, {
+        filter: { _id: item._id, user: item.user },
+        set: { ...(attendees !== undefined ? { attendees } : {}), responseStatus, lastPushedToGCalTs: now },
+        clock: now,
+    });
 }
 
 /**
@@ -160,9 +162,9 @@ async function revertLocalResponseStatus(
         return;
     }
     const now = dayjs().toISOString();
-    if (priorResponseStatus === undefined) {
-        await itemsDAO.updateOne({ _id: itemId, user: userId }, { $unset: { responseStatus: '' }, $set: { updatedTs: now } });
-        return;
-    }
-    await itemsDAO.updateOne({ _id: itemId, user: userId }, { $set: { responseStatus: priorResponseStatus, updatedTs: now } });
+    await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: userId },
+        ...(priorResponseStatus === undefined ? { unset: ['responseStatus'] } : { set: { responseStatus: priorResponseStatus } }),
+        clock: now,
+    });
 }

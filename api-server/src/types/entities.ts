@@ -734,7 +734,7 @@ export interface OperationInterface {
      * non-calendar status (inbox/nextAction/waitingFor/somedayMaybe). Clients strip the GCal
      * linkage fields off such snapshots before pushing, so by the time pushback runs the op
      * itself no longer knows which GCal event to remove — this sidecar (hydrated server-side
-     * before `applyEntityOp` overwrites the row) carries that evidence. Absent otherwise.
+     * before `applyOpToStoredRow` overwrites the row) carries that evidence. Absent otherwise.
      *
      * Intentionally persisted with the op (not stripped before insert): detach ops are rare, the
      * duplicate snapshot is small relative to op-log volume, and keeping it makes the persisted
@@ -742,7 +742,7 @@ export interface OperationInterface {
      */
     detachedCalendar?: ItemInterface;
     /**
-     * Server-set (`hydrateItemCarryForwards`) on an item trash update that lands on a row ALREADY in
+     * Server-set (`carryForwardOntoItemOp`) on an item trash update that lands on a row ALREADY in
      * trash — an edit of a trashed item. Pushback removes nothing from Google for it: only the move
      * into trash deletes the event or cancels the occurrence, so a later edit cannot cancel a missed
      * occurrence that Google deliberately kept. Persisted so a Retry replays the same decision.
@@ -754,7 +754,7 @@ export interface OperationInterface {
     rsvp?: RsvpOpPayload;
     /**
      * Set true when the op's GCal side-effect threw (pushback has no retry loop; only the RSVP replay
-     * does), or — with `failureReason: 'entity_missing'` — when `applyEntityOp` found no target row.
+     * does), or — with `failureReason: 'entity_missing'` — when `applyOpToStoredRow` found no target row.
      * Surfaced via SyncIssuesPanel. Never set for a push skipped on a suspended/revoked integration.
      */
     syncFailed?: boolean;
@@ -762,7 +762,7 @@ export interface OperationInterface {
     failureDetail?: string;
     failedTs?: string;
     /**
-     * Set true when `applyEntityOp` skipped this op because its target row no longer exists
+     * Set true when `applyOpToStoredRow` skipped this op because its target row no longer exists
      * (deleted or reassigned away) or because the snapshot claims a unique key another row owns.
      * Quarantine marker: `/sync/pull` excludes `notApplied` ops so other devices never replay a
      * change the server's collections never saw — replaying an update for a moved entity would

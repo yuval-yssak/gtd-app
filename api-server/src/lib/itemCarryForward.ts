@@ -1,4 +1,3 @@
-import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { ItemInterface, OperationInterface } from '../types/entities.js';
 import { carryForwardCalendarLink } from './calendarLinkCarryForward.js';
 import { carryForwardRank } from './rankCarryForward.js';
@@ -16,50 +15,18 @@ type ItemSnapshotOp = OperationInterface & { snapshot: ItemInterface };
  * device has not pulled them yet: the Google link + sync anchors (`carryForwardCalendarLink`, which
  * itself declines detach statuses), the priority `rank` (`carryForwardRank`, every status) and the
  * done item's `statusBeforeDone` (`stampStatusBeforeDone`, which also stamps it on completion). The
- * same stored-row read marks an edit of an already-trashed row (`op.rowAlreadyTrash`) for pushback.
- * One stored-row read per item op serves all of them. Rewrites `op.snapshot` in place and MUST run before
- * `applyEntityOp` overwrites the row. Not gated on last-write-wins: a stale op is not applied
- * anyway, and a merged stale snapshot is harmless to replay. The read here and the `replaceById`
- * in `applyEntityOp` are not atomic — a link stamp landing in between is still overwritten; that
- * millisecond window is closed from the other side by `pushStateReachedDuringCreate` in
- * calendarPushback.ts, which re-pushes the row's state after the stamp.
+ * same stored row marks an edit of an already-trashed row (`op.rowAlreadyTrash`) for pushback.
+ *
+ * Pure over `existing` — the row `applyOpToStoredRow` read and will make its write conditional on —
+ * so what is carried and what is replaced are the same version of the row: a link stamped after
+ * the read makes the write miss, and the retry carries the stamped link. Rewrites `op.snapshot`
+ * in place. Not gated on last-write-wins: a stale op is not applied anyway, and a merged stale
+ * snapshot is harmless to replay.
  */
-export async function hydrateItemCarryForwards(userId: string, ops: OperationInterface[], opts: ItemCarryForwardOptions = {}): Promise<void> {
-    const targets = ops.filter(isItemSnapshotOp);
-    if (!targets.length) {
+export function carryForwardOntoItemOp(existing: ItemInterface | null, op: OperationInterface, opts: ItemCarryForwardOptions = {}): void {
+    if (!isItemSnapshotOp(op)) {
         return;
     }
-    await Promise.all(targets.map((op) => carryForwardOne(userId, op, opts)));
-    markRepeatTrashWithinBatch(targets);
-}
-
-/**
- * Every op above compared against the row as it stood BEFORE the batch, so an edit queued behind
- * a trash of the same item (an offline "missed", then a notes fix) still looks like the move into
- * trash. Within the batch the previous same-item op is the row the later one lands on: queue order.
- */
-function markRepeatTrashWithinBatch(ops: ReadonlyArray<ItemSnapshotOp>): void {
-    ops.forEach((op, index) => {
-        const previous = ops.slice(0, index).findLast((earlier) => earlier.entityId === op.entityId);
-        if (previous?.snapshot.status === 'trash' && op.snapshot.status === 'trash') {
-            op.rowAlreadyTrash = true;
-        }
-    });
-}
-
-/** An edit of an already-trashed row: see `OperationInterface.rowAlreadyTrash`. */
-function markRepeatTrash(existing: ItemInterface, op: ItemSnapshotOp): void {
-    if (existing.status === 'trash' && op.snapshot.status === 'trash') {
-        op.rowAlreadyTrash = true;
-    }
-}
-
-function isItemSnapshotOp(op: OperationInterface): op is ItemSnapshotOp {
-    return op.entityType === 'item' && (op.opType === 'create' || op.opType === 'update') && op.snapshot !== null;
-}
-
-async function carryForwardOne(userId: string, op: ItemSnapshotOp, opts: ItemCarryForwardOptions): Promise<void> {
-    const existing = await itemsDAO.findByOwnerAndId(op.entityId, userId);
     if (!existing) {
         // A create (or an update of a missing row) still must not plant a completion record on an open item.
         op.snapshot = dropStatusBeforeDoneIfOpen(op.snapshot);
@@ -69,6 +36,21 @@ async function carryForwardOne(userId: string, op: ItemSnapshotOp, opts: ItemCar
     const withRank = stampStatusBeforeDone(existing, carryForwardRank(existing, op.snapshot));
     const hydrated = opts.skipCalendarLink ? withRank : carryForwardCalendarLink(existing, withRank);
     op.snapshot = isLeftToSeriesCap(op) ? withoutInstanceId(hydrated) : hydrated;
+}
+
+/**
+ * An edit of an already-trashed row: see `OperationInterface.rowAlreadyTrash`. Ops of one batch
+ * for one row are applied in batch order, so for an edit queued behind a trash of the same item
+ * (an offline "missed", then a notes fix) `existing` is the row that trash left.
+ */
+function markRepeatTrash(existing: ItemInterface, op: ItemSnapshotOp): void {
+    if (existing.status === 'trash' && op.snapshot.status === 'trash') {
+        op.rowAlreadyTrash = true;
+    }
+}
+
+function isItemSnapshotOp(op: OperationInterface): op is ItemSnapshotOp {
+    return op.entityType === 'item' && (op.opType === 'create' || op.opType === 'update') && op.snapshot !== null;
 }
 
 /** A pause's trash of a routine occurrence — see `GCalOpMeta.seriesCapped`. */

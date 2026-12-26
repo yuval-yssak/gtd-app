@@ -3,6 +3,7 @@ import itemsDAO from '../dataAccess/itemsDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import type { ItemInterface, OperationInterface, RoutineInterface } from '../types/entities.js';
 import { isDuplicateKeyError } from './mongoErrors.js';
+import { writeStamped } from './monotonicStamp.js';
 import { recordOperation } from './operationHelpers.js';
 import { regenerateFutureRoutineItems } from './routineItemRegeneration.js';
 import { extractUntilFromRrule } from './rruleHelpers.js';
@@ -35,14 +36,16 @@ function keeperFirst<T extends { _id?: string; updatedTs: string }>(a: T, b: T):
     return tsDelta !== 0 ? tsDelta : (b._id ?? '').localeCompare(a._id ?? '');
 }
 
-/** Trashes a single item, recording the update op. Returns the op, or null if the item has no id. */
+/** Trashes a single item, recording the update op. Returns the op, or null if the item has no id or is gone. */
 async function trashItemRecordingOp(item: ItemInterface, userId: string, now: string): Promise<OperationInterface | null> {
     const itemId = item._id;
     if (!itemId) {
         return null;
     }
-    const snapshot: ItemInterface = { ...item, status: 'trash', updatedTs: now };
-    await itemsDAO.replaceById(itemId, snapshot);
+    const snapshot = await writeStamped(itemsDAO, { filter: { _id: itemId, user: userId }, set: { status: 'trash' }, clock: now });
+    if (!snapshot) {
+        return null;
+    }
     return recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot, opType: 'update', now });
 }
 
@@ -83,8 +86,14 @@ function isStuckRoutine(routine: RoutineInterface, now: string): boolean {
 
 /** Reactivates one stuck routine: strips the past UNTIL, sets active, records the op, regenerates items. */
 async function reviveRoutine(routine: RoutineInterface, userId: string, now: string): Promise<OperationInterface[]> {
-    const revived: RoutineInterface = { ...routine, rrule: stripUntil(routine.rrule), active: true, updatedTs: now };
-    await routinesDAO.replaceById(routine._id, revived);
+    const revived = await writeStamped(routinesDAO, {
+        filter: { _id: routine._id, user: userId },
+        set: { rrule: stripUntil(routine.rrule), active: true },
+        clock: now,
+    });
+    if (!revived) {
+        return [];
+    }
     const updateOp = await recordOperation(userId, { entityType: 'routine', entityId: routine._id, snapshot: revived, opType: 'update', now });
     const itemOps = await regenerateFutureRoutineItems(revived, userId, now);
     return [updateOp, ...itemOps];
@@ -147,22 +156,22 @@ function isStrandedSuccessor(routine: RoutineInterface): boolean {
  * linking it to the capped parent if not already linked. Records the op + regenerates future items.
  */
 async function reviveSuccessor(successor: RoutineInterface, parentId: string | undefined, userId: string, now: string): Promise<OperationInterface[]> {
-    const revived: RoutineInterface = {
-        ...successor,
-        active: true,
-        ...(parentId && !successor.splitFromRoutineId ? { splitFromRoutineId: parentId } : {}),
-        updatedTs: now,
+    const revival = {
+        filter: { _id: successor._id, user: userId },
+        set: { active: true, ...(parentId && !successor.splitFromRoutineId ? { splitFromRoutineId: parentId } : {}) },
+        clock: now,
     };
-    try {
-        await routinesDAO.replaceById(successor._id, revived);
-    } catch (err) {
+    const revived = await writeStamped(routinesDAO, revival).catch((err: unknown) => {
         // A concurrent heal run for the same user could have already activated a sibling on this series,
         // making this write violate uniq_active_routine_per_gcal_series. Treat the race loser as a no-op
         // (the series is already healed) rather than 500ing the request. Mirrors createRoutineFromGCal.
         if (isDuplicateKeyError(err)) {
-            return [];
+            return null;
         }
         throw err;
+    });
+    if (!revived) {
+        return [];
     }
     const updateOp = await recordOperation(userId, { entityType: 'routine', entityId: successor._id, snapshot: revived, opType: 'update', now });
     const itemOps = await regenerateFutureRoutineItems(revived, userId, now);
