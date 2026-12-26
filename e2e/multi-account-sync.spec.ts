@@ -64,34 +64,34 @@ test.describe('multi-account sync', () => {
             browser,
             [`boot-fail-a-${stamp}@example.com`, `boot-fail-b-${stamp}@example.com`],
             async (page, { active, secondary }) => {
-                const syncFetches = { failed: 0, succeeded: 0 };
-                // The reloaded page's first sync requests fail (one per account), later ones go through.
-                const FAILED_BOOT_FETCHES = 2;
+                const server = { isFailing: true };
                 await page.route(/\/sync\/(pull|bootstrap)/, async (route) => {
-                    if (syncFetches.failed < FAILED_BOOT_FETCHES) {
-                        syncFetches.failed += 1;
+                    if (server.isFailing) {
                         await route.fulfill({ status: 500, body: '{}' });
                         return;
                     }
-                    syncFetches.succeeded += 1;
                     await route.continue();
                 });
-
-                // Only the full sync lists calendar integrations (a catch-up pull never does): seeing it
-                // after the failed attempts proves the full sync itself was retried, not just a catch-up.
+                // Only a full sync that succeeded goes on to sync calendars.
                 const calendarListings = { count: 0 };
                 page.on('request', (request) => {
-                    if (new URL(request.url()).pathname === '/calendar/integrations' && syncFetches.failed === FAILED_BOOT_FETCHES) {
+                    const url = new URL(request.url());
+                    if (url.pathname === '/calendar/integrations' && url.searchParams.has('expectUserId')) {
                         calendarListings.count += 1;
                     }
                 });
 
+                // The quick refresh is refused as well; only this line proves the full sync itself was.
+                const fullSyncFailed = page.waitForEvent('console', (message) => message.text().includes('full sync failed'));
+
                 await page.reload();
 
+                await fullSyncFailed;
                 await expect.poll(() => gtd.sseChannelUserIds(page), { timeout: 15_000 }).toEqual(expect.arrayContaining([active.userId, secondary.userId]));
-                await expect.poll(() => syncFetches.succeeded, { timeout: 30_000 }).toBeGreaterThan(0);
+                expect(calendarListings.count).toBe(0);
+
+                server.isFailing = false;
                 await expect.poll(() => calendarListings.count, { timeout: 30_000 }).toBeGreaterThan(0);
-                expect(syncFetches.failed).toBe(FAILED_BOOT_FETCHES);
             },
             // page.route cannot intercept requests the service worker makes once it controls the page.
             { serviceWorkers: 'block' },

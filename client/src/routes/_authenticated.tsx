@@ -11,6 +11,7 @@ import { KeyboardShortcutsDialog } from '../components/KeyboardShortcutsDialog';
 import { NavigationProgress } from '../components/NavigationProgress';
 import { NotificationNudge } from '../components/NotificationNudge';
 import { QuickCaptureFab } from '../components/quickCapture/QuickCaptureFab';
+import { RefreshStatusLabel } from '../components/RefreshStatusLabel';
 import { RouteFallback } from '../components/RouteFallback';
 import { SyncRecoveryDialog } from '../components/SyncRecoveryDialog';
 import { UndoToast } from '../components/UndoToast';
@@ -50,6 +51,7 @@ export function AuthenticatedLayout() {
                 <Text variant="titleSm" as="span" className={styles.appBarTitle} data-testid="appBrand">
                     {APP_NAME}
                 </Text>
+                <RefreshStatusLabel />
                 <AccountSwitcher db={db} />
             </header>
 

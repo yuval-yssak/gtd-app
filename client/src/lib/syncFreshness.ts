@@ -6,8 +6,8 @@
  * page session, and stops counting when the browser goes offline. On a hanging network ("lie-fi")
  * no pull ever lands, so the account simply stays unverified while every screen still renders.
  *
- * Per-context module state: a Service Worker pull marks nothing here, but it messages the tab,
- * whose own sync then marks the account.
+ * Per-context module state: a Service Worker pull marks nothing here; the tab re-reads what it stored,
+ * and the tab's own next pull marks the account.
  */
 
 import { isBrowserOffline } from './onlineStatus';

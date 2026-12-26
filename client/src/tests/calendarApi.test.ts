@@ -6,7 +6,7 @@
  * Mirrors the structure of `pushApi.test.ts` — global fetch is replaced per-test, then restored.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { deleteIntegration, initiateGoogleCalendarAuth, relinkCalendarMarkers, rsvpOnline, type UnlinkAction } from '../api/calendarApi';
+import { deleteIntegration, initiateGoogleCalendarAuth, relinkCalendarMarkers, rsvpOnline, syncAccountCalendars, type UnlinkAction } from '../api/calendarApi';
 import { authClient } from '../lib/authClient';
 import type { StoredItem } from '../types/MyDB';
 
@@ -331,5 +331,30 @@ describe('UnlinkAction type', () => {
         // No runtime check — the assertion is the type itself; the test fails to compile if the
         // type drifts. The expect call below silences the unused-variable check.
         expect([a, b]).toHaveLength(2);
+    });
+});
+
+describe('syncAccountCalendars', () => {
+    it('syncs every integration of the named account, one failure not stopping the others', async () => {
+        fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+            recordFetchCall(input, init);
+            if (init?.method !== 'POST') {
+                return makeJsonResponse([{ _id: 'int-1' }, { _id: 'int-2' }]);
+            }
+            return String(input).includes('int-1') ? makeJsonResponse({}, 503) : makeJsonResponse({ ok: true });
+        });
+
+        await syncAccountCalendars('user-b', 'background');
+
+        expect(fetchCalls.map(({ url }) => url)).toEqual([
+            `${API_SERVER}/calendar/integrations?expectUserId=user-b`,
+            `${API_SERVER}/calendar/integrations/int-1/sync?expectUserId=user-b&trigger=background`,
+            `${API_SERVER}/calendar/integrations/int-2/sync?expectUserId=user-b&trigger=background`,
+        ]);
+    });
+
+    it('resolves when the integrations cannot be listed', async () => {
+        fetchSpy.mockRejectedValue(new TypeError('Failed to fetch'));
+        await expect(syncAccountCalendars('user-b', 'user')).resolves.toBeUndefined();
     });
 });

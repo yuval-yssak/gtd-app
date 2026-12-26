@@ -1,0 +1,21 @@
+/* Grows between the app name and the account button, so it appears and leaves without moving either. */
+.root {
+    display: inline-flex;
+    flex-grow: 1;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-1-5);
+    white-space: nowrap;
+    color: var(--color-text-secondary);
+
+    /* A refresh usually lands within a moment; only one that takes longer is worth announcing. */
+    &[data-updating] {
+        animation: appear var(--duration-fast) ease-out var(--duration-slow) backwards;
+    }
+}
+
+@keyframes appear {
+    from {
+        opacity: 0;
+    }
+}

@@ -63,7 +63,7 @@ export interface PullPageRequest {
     deviceId: string;
     /** Most ops to return in this page. */
     limit: number;
-    /** The account being synced; the server refuses a session that resolved to another one. */
+    /** The account being synced; the server answers for it, or refuses one not signed in on this device. */
     expectUserId: string;
 }
 

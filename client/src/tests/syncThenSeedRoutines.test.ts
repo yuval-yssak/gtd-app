@@ -94,19 +94,9 @@ describe('syncThenSeedRoutines', () => {
         });
         // Passes run in account order: the active account's pull is rejected, the other's succeeds.
         vi.mocked(fetchSyncOps).mockRejectedValueOnce(new SyncAuthError('401'));
-        const onUserSynced = vi.fn<(userId: string) => Promise<void>>(async () => undefined);
 
-        await syncThenSeedRoutines(db, USER_ID, onUserSynced);
+        await syncThenSeedRoutines(db, USER_ID);
 
-        expect(onUserSynced).toHaveBeenCalledExactlyOnceWith(OTHER_USER_ID);
         expect(await routineItemCount(routine._id)).toBe(0);
-    });
-
-    it('forwards each synced account to onUserSynced', async () => {
-        const onUserSynced = vi.fn<(userId: string) => Promise<void>>(async () => undefined);
-
-        await syncThenSeedRoutines(db, USER_ID, onUserSynced);
-
-        expect(onUserSynced).toHaveBeenCalledExactlyOnceWith(USER_ID);
     });
 });

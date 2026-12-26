@@ -37,7 +37,7 @@ import {
     syncSingleUser,
     withAccountSession,
 } from '../db/multiUserSync';
-import { DEFAULT_SESSION_GATE_TIMEOUT_MS, readSettledActiveAccount, setSessionGateTimeoutMs } from '../db/syncHelpers';
+import { DEFAULT_SESSION_GATE_TIMEOUT_MS, pullFromServer, readSettledActiveAccount, setSessionGateTimeoutMs } from '../db/syncHelpers';
 import { performLocalAccountSwitch } from '../hooks/useAccounts';
 import { authClient } from '../lib/authClient';
 import type { MyDB } from '../types/MyDB';
@@ -77,6 +77,27 @@ afterEach(() => {
     resetAccountReauthStore(); // reauth-flag tests must not leak flags into later cases
     resetAccountChoicesForTests(); // a recorded switch would steer later passes' restores
     db.close();
+});
+
+describe('syncAllLoggedInUsers — beside another pull', () => {
+    // The other pull may have read the server before this pass pushed, and so lack what the push caused.
+    it('pulls again after its own push instead of settling for a pull that was already reading', async () => {
+        await seedAccount(db, 'user-a', 'a@example.com');
+        await db.put('activeAccount', { userId: 'user-a' }, 'active');
+        const early = deferred<Awaited<ReturnType<typeof fetchSyncOps>>>();
+        vi.mocked(fetchSyncOps).mockClear();
+        vi.mocked(fetchSyncOps).mockImplementationOnce(() => early.promise);
+        const earlyPull = pullFromServer(db, 'user-a');
+        await vi.waitFor(() => expect(fetchSyncOps).toHaveBeenCalledTimes(1));
+
+        const pass = syncAllLoggedInUsers(db);
+        await vi.waitFor(() => expect(fetchUserStatus).toHaveBeenCalled());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        early.resolve({ ops: [], serverTs: '2025-01-02T00:00:00.000Z', serverId: '' });
+        await Promise.all([earlyPull, pass]);
+
+        expect(fetchSyncOps).toHaveBeenCalledTimes(2);
+    });
 });
 
 describe('syncAllLoggedInUsers — tombstone check', () => {

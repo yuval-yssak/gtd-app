@@ -101,12 +101,8 @@ async function fetchServerEntity(collection: 'items' | 'people', entityId: strin
 async function reloadInbox(page: Page): Promise<void> {
     await page.goto(INBOX_URL);
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
-    // We deliberately do NOT wait for cursor settlement here. These tests run under
-    // `withTwoAccountsOnOneDevice`, where the boot orchestrator pivots between users; an SSE event
-    // arriving on an inactive channel can populate `pullInFlight[user]` and cause the next
-    // orchestrator pass to deadlock when its gated `pullFromServerUnguarded` returns the
-    // gate-pending promise. The test asserts against server state directly via dev endpoints, so a
-    // settled client cursor is not required for correctness.
+    // No wait for the sync cursors to settle: the tests assert against server state through the dev
+    // endpoints, so correctness does not depend on what this device has pulled.
 }
 
 test.describe('reassign — Step 5', () => {

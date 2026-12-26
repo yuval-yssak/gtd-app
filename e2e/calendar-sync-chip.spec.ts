@@ -42,7 +42,7 @@ test.describe('calendar sync chip', () => {
             await gtd.collect(page, 'Has a calendar');
 
             // Throttle the per-integration sync so the in-flight window is observable.
-            await page.route('**/calendar/integrations/*/sync', async (route) => {
+            await page.route('**/calendar/integrations/*/sync?*', async (route) => {
                 await new Promise((r) => setTimeout(r, 1500));
                 await route.continue();
             });
@@ -68,7 +68,7 @@ test.describe('calendar sync chip', () => {
 
             // Fail the integration sync after a short delay — the chip must still clear (the toggle
             // is in a finally, so a throwing/erroring calendar pass resets isCalendarSyncing).
-            await page.route('**/calendar/integrations/*/sync', async (route) => {
+            await page.route('**/calendar/integrations/*/sync?*', async (route) => {
                 await new Promise((r) => setTimeout(r, 800));
                 await route.fulfill({ status: 500, body: 'boom' });
             });
@@ -87,7 +87,7 @@ test.describe('calendar sync chip', () => {
             await seedIntegration(userId);
             await gtd.pull(page);
 
-            await page.route('**/calendar/integrations/*/sync', async (route) => {
+            await page.route('**/calendar/integrations/*/sync?*', async (route) => {
                 await new Promise((r) => setTimeout(r, 1500));
                 await route.continue();
             });

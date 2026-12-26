@@ -132,17 +132,18 @@ export function areAccountsCaughtUp(userIds: readonly string[], { isVerified, ne
 }
 
 interface SyncState {
-    /** A full sync (flush, pull, calendar, routines) is running. */
+    /** A full sync (flush, pull, routines) is running. */
     isSyncing: boolean;
     /** A catch-up pull pass is running. */
     isCatchingUp: boolean;
+    /** The latest full sync succeeded; false from the moment one starts. */
     hasFullSyncSucceeded: boolean;
     isCaughtUp: boolean;
 }
 
 /**
- * What the supervisor starts next. The full sync runs until one succeeds (it alone runs the calendar
- * sync and routine seeding), then catch-up pulls while behind. Nothing starts while a pass runs: two
+ * What the supervisor starts next. The full sync runs until the latest one succeeded (it
+ * alone pushes every queue, seeds routines and starts the calendar sync), then catch-up pulls while behind. Nothing starts while a pass runs: two
  * orchestrators at once overlap past the session gate's timeout on a slow link — a second bootstrap,
  * cookie pivots under the first pass — and the next repair covers whatever the running one misses.
  */

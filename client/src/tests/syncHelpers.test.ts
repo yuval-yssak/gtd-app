@@ -26,7 +26,6 @@ import {
     flushSyncQueue,
     PULL_PAGE_SIZE,
     pullFromServer,
-    pullFromServerUnguarded,
     queueDeleteThenRemove,
     queueSyncOp,
     setFlushLockWaitMs,
@@ -39,7 +38,7 @@ import { _resetSyncFreshnessForTests, isVerifiedWithNetwork, subscribeToSyncFres
 // StoredPerson/Routine/WorkContext are still needed for the db.put() casts below
 import type { MyDB, StoredItem, StoredItemBrief, StoredPerson, StoredRoutine, StoredWorkContext, SyncOperation } from '../types/MyDB';
 import { deferred } from './deferred';
-import { openTestDB } from './openTestDB';
+import { openTestDB, seedAccountOnDevice } from './openTestDB';
 
 const USER_ID = 'user-1';
 
@@ -1394,11 +1393,17 @@ describe('pullFromServer — item ops', () => {
         await expect(bootstrapFromServer(db, 'user-not-active')).rejects.toThrow(/active Better Auth session is/);
     });
 
-    it('rejects when the active Better Auth session does not match the requested userId', async () => {
-        // The IDB active account is USER_ID, but we ask for a pull on user-b. The guard must
-        // refuse — pulling under the wrong session would attribute USER_ID's data to user-b.
+    // The request names its account and the server answers for that one or refuses, so a pull needs
+    // neither the active account nor the session cookie to point at it.
+    it('pulls for a signed-in account that is not the active one', async () => {
+        await seedAccountOnDevice(db, 'user-b');
         await db.put('syncCursors', { userId: 'user-b', lastSyncedTs: '1970-01-01T00:00:00.000Z', lastSyncedId: '' });
-        await expect(pullFromServer(db, 'user-b')).rejects.toThrow(/active Better Auth session is/);
+        vi.mocked(fetchSyncOps).mockResolvedValueOnce({ ops: [], serverTs: '2025-09-01T12:00:00.000Z', serverId: '' });
+
+        await pullFromServer(db, 'user-b');
+
+        expect(vi.mocked(fetchSyncOps)).toHaveBeenCalledWith(expect.objectContaining({ expectUserId: 'user-b' }));
+        expect((await db.get('syncCursors', 'user-b'))?.lastSyncedTs).toBe('2025-09-01T12:00:00.000Z');
     });
 
     it('boundary-op regression: a pull for user B picks up an op at ts=T even if user A’s cursor was already at T', async () => {
@@ -2108,72 +2113,17 @@ describe('pullFromServer — a request made while a pull is in flight', () => {
         expect(fetchSyncOps).toHaveBeenCalledTimes(1);
     });
 
-    it("lets the orchestrator's unguarded pull join a pull that is reading", async () => {
-        const first = holdFirstFetch();
+    // The gate is held for whole sync passes (seconds, on a slow link much longer); a pull must not wait.
+    it('does not wait for a sync pass that holds the session gate', async () => {
+        vi.mocked(fetchSyncOps).mockResolvedValue(emptyResponse);
+        const pass = deferred<void>();
+        const holdingGate = withSessionGate(() => pass.promise);
 
-        const initial = pullFromServer(db, USER_ID);
-        await firstFetchSent();
-        const orchestrated = pullFromServerUnguarded(db, USER_ID);
-        first.resolve();
-        await Promise.all([initial, orchestrated]);
+        await pullFromServer(db, USER_ID);
 
         expect(fetchSyncOps).toHaveBeenCalledTimes(1);
-    });
-
-    it("gives a request made during the orchestrator's reading pull a follow-up", async () => {
-        const first = holdFirstFetch();
-
-        const orchestrated = pullFromServerUnguarded(db, USER_ID);
-        await firstFetchSent();
-        const followUp = pullFromServer(db, USER_ID);
-        first.resolve();
-        await Promise.all([orchestrated, followUp]);
-
-        expect(fetchSyncOps).toHaveBeenCalledTimes(2);
-    });
-
-    // A pass that outlives the gate's hard timeout releases the gate while its unguarded pull still
-    // runs. A gated pull queued behind it then enters the gate — it must wait for that pull, not run a
-    // second doPull for the same user alongside it (racing cursor writes, clobbering the bookkeeping).
-    it('makes a gated pull that enters the gate early wait for the still-running orchestrator pull', async () => {
-        setSessionGateTimeoutMs(50);
-        const first = holdFirstFetch();
-        const orchestratorPass = withSessionGate(async () => {
-            await db.get('syncCursors', USER_ID);
-            return pullFromServerUnguarded(db, USER_ID);
-        });
-        const queuedBehindPass = pullFromServer(db, USER_ID);
-        await firstFetchSent();
-
-        // Past the gate timeout: the queued pull has entered the gate by now.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        expect(fetchSyncOps).toHaveBeenCalledTimes(1);
-
-        first.resolve();
-        await Promise.all([orchestratorPass, queuedBehindPass]);
-        expect(fetchSyncOps).toHaveBeenCalledTimes(2);
-    });
-
-    // The follow-up waits for the session gate. The orchestrator, queued for that gate behind the
-    // reading pull, must not join a pull that itself waits for the gate the orchestrator holds — it
-    // would stall until the gate's hard timeout, then race the follow-up through its pivots.
-    it('never makes the orchestrator wait on a follow-up that is still queued for the gate', async () => {
-        setSessionGateTimeoutMs(5_000);
-        const first = holdFirstFetch();
-
-        const initial = pullFromServer(db, USER_ID);
-        await firstFetchSent();
-        // Like the real pass, it reads IndexedDB (accounts, cursor) before it pulls.
-        const orchestratorPass = withSessionGate(async () => {
-            await db.get('syncCursors', USER_ID);
-            return pullFromServerUnguarded(db, USER_ID);
-        });
-        const followUp = pullFromServer(db, USER_ID);
-        first.resolve();
-        const stalled = new Promise<'stalled'>((resolve) => setTimeout(() => resolve('stalled'), 1_000));
-
-        await expect(Promise.race([orchestratorPass.then(() => 'settled' as const), stalled])).resolves.toBe('settled');
-        await Promise.all([initial, followUp]);
+        pass.resolve();
+        await holdingGate;
     });
 });
 
@@ -2268,20 +2218,19 @@ describe('pullFromServer — paging', () => {
         expect(isVerifiedWithNetwork(USER_ID)).toBe(false);
     });
 
-    // A slow multi-page pull can outlive the session gate's hard timeout; a queued pass may then
-    // switch the active session, and the next page would go out under another account's cookie.
-    it('stops before the next page when the active session changed mid-pull, leaving the account unverified', async () => {
-        await db.put('accounts', { id: 'user-2', email: 'u2@example.com', name: 'U2', image: null, provider: 'google', addedAt: 2 });
-        // Only one response queued: a second request (under user-2's session) would get none and fail.
-        vi.mocked(fetchSyncOps).mockImplementationOnce(async () => {
-            await db.put('activeAccount', { userId: 'user-2' }, 'active');
-            return page(['item-p1'], FIRST_PAGE_END, true);
-        });
+    it('pages on when the active account changes mid-pull — every page names its account', async () => {
+        await seedAccountOnDevice(db, 'user-2');
+        vi.mocked(fetchSyncOps)
+            .mockImplementationOnce(async () => {
+                await db.put('activeAccount', { userId: 'user-2' }, 'active');
+                return page(['item-p1'], FIRST_PAGE_END, true);
+            })
+            .mockResolvedValueOnce(page(['item-p2'], { ts: '2025-06-02T00:00:00.000Z', id: 'op-9' }, false));
 
         await pullFromServer(db, USER_ID);
 
-        expect(vi.mocked(fetchSyncOps)).toHaveBeenCalledTimes(1);
-        expect(isVerifiedWithNetwork(USER_ID)).toBe(false);
+        expect((await db.get('items', 'item-p2'))?.userId).toBe(USER_ID);
+        expect(isVerifiedWithNetwork(USER_ID)).toBe(true);
     });
 
     it('stops when a page says more remain but did not move the cursor, rather than asking for it forever', async () => {
