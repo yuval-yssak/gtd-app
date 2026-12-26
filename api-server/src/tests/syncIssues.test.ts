@@ -334,6 +334,35 @@ describe('GET /sync/issues', () => {
         expect(rowById.get(snapshotOp._id)?.failedTs).toBe(snapshotOp.failedTs);
     });
 
+    // One push that reached the server twice (its first answer was lost) logs two failed ops with
+    // one snapshot; the panel folds them into one row by this field.
+    it('names the updatedTs of the snapshot each op carries, and leaves it out for an op without a snapshot', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const snapshot: ItemInterface = {
+            _id: 'item-twice',
+            user: userId,
+            status: 'inbox',
+            title: 'Pushed twice',
+            createdTs: '2026-01-01T00:00:00.000Z',
+            updatedTs: '2026-01-02T00:00:00.000Z',
+        };
+        await operationsDAO.insertMany([
+            makeFailedOp(userId, { entityId: 'item-twice', opType: 'update', snapshot, failureReason: 'entity_missing' }),
+            makeFailedOp(userId, { entityId: 'item-twice', opType: 'update', snapshot, failureReason: 'entity_missing' }),
+            makeFailedOp(userId, { entityId: 'item-gone', opType: 'delete', snapshot: null, failureReason: 'terminal' }),
+        ]);
+
+        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/issues', sessionCookie: cookie });
+
+        const { issues } = (await res.json()) as { issues: Array<{ entityId: string; snapshotUpdatedTs?: string }> };
+        expect(issues.filter((issue) => issue.entityId === 'item-twice').map((issue) => issue.snapshotUpdatedTs)).toEqual([
+            snapshot.updatedTs,
+            snapshot.updatedTs,
+        ]);
+        expect(issues.find((issue) => issue.entityId === 'item-gone')).not.toHaveProperty('snapshotUpdatedTs');
+    });
+
     it("does not leak another user's item title into the live-title fallback (tenant isolation)", async () => {
         const aliceCookie = await loginAsAlice();
         const bobCookie = await loginAsBob();
@@ -554,9 +583,10 @@ describe('POST /sync/issues/:opId/retry', () => {
     });
 
     it.each([
-        { outcome: 'succeeds', patch: () => Promise.resolve(undefined) },
-        { outcome: 'fails again', patch: () => Promise.reject(new Error('invalid_grant')) },
-    ])('a retry that $outcome leaves the op at its place in the log: no device loses it and none is sent it twice', async ({ patch }) => {
+        // A response Google accepted changes the item, and that row follows as an ordinary snapshot op.
+        { outcome: 'succeeds', patch: () => Promise.resolve(undefined), opsAfterTheRetriedOp: ['update'] },
+        { outcome: 'fails again', patch: () => Promise.reject(new Error('invalid_grant')), opsAfterTheRetriedOp: [] },
+    ])('a retry that $outcome leaves the op at its place in the log: no device loses it and none is sent it twice', async ({ patch, opsAfterTheRetriedOp }) => {
         // An op is delivered by its (ts, _id) position. Retry used to republish it under a fresh
         // identity and delete the original — and, on success, the republished row too — so a device
         // that had not pulled it yet never received the change.
@@ -571,9 +601,9 @@ describe('POST /sync/issues/:opId/retry', () => {
         const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
         expect(res.status).toBe(200);
 
-        const behind = await operationsDAO.findOpsAfter(userId, cursorBehindTheOp);
+        const behind = (await operationsDAO.findOpsAfter(userId, cursorBehindTheOp)).filter((pullable) => pullable.opType === 'rsvp');
         expect(behind.map((pullable) => ({ _id: pullable._id, ts: pullable.ts }))).toEqual([{ _id: op._id, ts: op.ts }]);
-        expect(await operationsDAO.findOpsAfter(userId, cursorPastTheOp)).toEqual([]);
+        expect((await operationsDAO.findOpsAfter(userId, cursorPastTheOp)).map((pullable) => pullable.opType)).toEqual(opsAfterTheRetriedOp);
     });
 
     it('a second retry of an issue that the first one cleared is refused and pushes nothing more', async () => {

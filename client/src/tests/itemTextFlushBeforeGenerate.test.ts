@@ -14,8 +14,9 @@ vi.mock('../db/multiUserSync', () => ({
 
 import { pushSyncOps } from '#api/syncClient';
 import { dispatchOpFlush } from '../db/dispatchOpFlush';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
 import { syncSingleUser } from '../db/multiUserSync';
-import { queueSyncOp, waitForPendingFlush } from '../db/syncHelpers';
+import { waitForPendingFlush } from '../db/syncHelpers';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 

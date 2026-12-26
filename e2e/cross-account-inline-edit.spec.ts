@@ -9,7 +9,7 @@ import { uniqueStamp } from './helpers/uniqueStamp';
 
 // Regression: editing an item owned by a non-active Better Auth account through the regular
 // inline-edit path (not the cross-account reassign flow) used to fail with `POST /sync/push 400`
-// because `queueSyncOp` fired its immediate flush under the active session. The server's misroute
+// because the local write fired its immediate flush under the active session. The server's misroute
 // guard (`api-server/src/routes/sync.ts` ≈196) compares `snapshot.userId` to `session.user.id`
 // and rejects the batch when they disagree. The fix routes the immediate flush through
 // `syncSingleUser`, which pivots the cookie via `multiSession.setActive` before the push.
@@ -55,7 +55,7 @@ async function fetchServerItem(entityId: string): Promise<ServerItem | null> {
 /**
  * Records every `POST /sync/push` response so the test can assert no 400 was returned during
  * the inline edit. Pre-fix, the bad request happened during the fire-and-forget flush kicked
- * off by `queueSyncOp`, so it never surfaced as a thrown error in the test — but the server
+ * off by the local write, so it never surfaced as a thrown error in the test — but the server
  * silently dropped the op and the user saw a stale UI until the next mount-time orchestrator pass.
  */
 function captureSyncPushResponses(page: Page): { responses: number[] } {
@@ -105,7 +105,7 @@ test.describe('Cross-account inline edit dispatches through syncSingleUser', () 
 
             // Read the row directly from IDB. `gtd.listItems` filters by the *active* user — that's
             // alice here, so it would never see bob's row. We need bob's full StoredItem to drive
-            // `updateItem` with the snapshot the queueSyncOp dispatch will tag with `userId=bob`.
+            // `updateItem` with the snapshot the local write will tag with `userId=bob`.
             // The native indexedDB API is callback-based; wrap it in a Promise inline so the
             // helper stays self-contained (no extra fixture or harness method to maintain).
             const bobItem = await page.evaluate<StoredItem | undefined, string>(
@@ -140,7 +140,7 @@ test.describe('Cross-account inline edit dispatches through syncSingleUser', () 
 
             // Don't call `gtd.flush` — its harness implementation runs an unscoped flushSyncQueue
             // which would itself hit the misroute guard for the same reason this spec is regressing
-            // against. Instead, rely on the dispatch fired by `queueSyncOp` to drive the round-trip:
+            // against. Instead, rely on the dispatch fired by the local write to drive the round-trip:
             // it routes through `syncSingleUser`, which pivots the cookie to bob, pushes scoped to
             // bob's userId, and restores alice's session before resolving.
 

@@ -1,6 +1,6 @@
 import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
 vi.mock('../lib/calendarHorizon', () => ({
@@ -12,7 +12,7 @@ import { clarifyToRoutine, undoClarifyToRoutine } from '../db/routineClarifyMuta
 import { createRoutineWithFirstItems } from '../db/routineMutations';
 import { waitForPendingFlush } from '../db/syncHelpers';
 import { resetGhostStore } from '../lib/listGhosts';
-import type { MyDB } from '../types/MyDB';
+import type { MyDB, SyncOperation } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
 const USER_ID = 'user-1';
@@ -161,6 +161,25 @@ describe('undoClarifyToRoutine', () => {
         const ops = await db.getAll('syncOperations');
         const kinds = ops.map((op) => `${op.entityType}:${op.opType}`).sort();
         expect(kinds).toEqual(['item:delete', 'item:update', 'routine:delete']);
+    });
+
+    it('removes nothing when the item cannot be restored: the deletes and the restore are one write', async () => {
+        const item = await collectItem(db, USER_ID, { title: 'Water plants' });
+        const { routine } = await clarifyToRoutine(db, item, { title: item.title, routineType: 'nextAction', rrule: 'FREQ=DAILY;INTERVAL=1', template: {} });
+        await db.clear('syncOperations');
+        const add = IDBObjectStore.prototype.add;
+        const refusing = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value: SyncOperation, key?: IDBValidKey) {
+            if (value.entityId === item._id) {
+                throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+            }
+            return add.call(this, value, key);
+        });
+        onTestFinished(() => refusing.mockRestore());
+
+        await expect(undoClarifyToRoutine(db, routine, item)).rejects.toThrow(/quota/i);
+
+        expect(await db.get('routines', routine._id)).toBeDefined();
+        expect(await db.getAll('syncOperations')).toEqual([]);
     });
 
     it('collapses an unflushed clarify + undo to zero routine ops (offline round-trip)', async () => {

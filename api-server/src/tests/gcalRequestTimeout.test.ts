@@ -1,5 +1,6 @@
-// A Google request that never answers is cut off by the HTTP client itself, so the request is torn
-// down (it cannot land later) and the push fails the ordinary way: a retryable Sync issue.
+// A Google request that never answers is cut off by the HTTP client itself, and the push fails the
+// ordinary way: a retryable Sync issue. The abort ends our side only — a request Google had already
+// accepted can still be applied there, which is why a cut-off create is relinked by its id.
 import dayjs from 'dayjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GoogleCalendarProvider } from '../calendarProviders/GoogleCalendarProvider.js';
@@ -25,7 +26,7 @@ const rejectionOf = (promise: Promise<unknown>) =>
 
 describe('a Google request that never answers', () => {
     it('is aborted after the request timeout the provider was built with', async () => {
-        const google = hangGoogleRequests(30);
+        const google = hangGoogleRequests({ requestTimeoutMs: 20_000, cutOffAfterMs: 30 });
         const provider = new GoogleCalendarProvider(integration(), undefined, { requestTimeoutMs: 20_000 });
 
         const err = await rejectionOf(provider.updateEvent('primary', 'evt-1', { title: 'Edited' }, 'UTC'));
@@ -38,7 +39,7 @@ describe('a Google request that never answers', () => {
     });
 
     it('fails as a retryable sync issue', async () => {
-        hangGoogleRequests(30);
+        hangGoogleRequests({ requestTimeoutMs: 20_000, cutOffAfterMs: 30 });
         const provider = new GoogleCalendarProvider(integration(), undefined, { requestTimeoutMs: 20_000 });
 
         const err = await rejectionOf(provider.updateEvent('primary', 'evt-1', { title: 'Edited' }, 'UTC'));
@@ -47,7 +48,7 @@ describe('a Google request that never answers', () => {
     });
 
     it('is aborted while still refreshing an expired token', async () => {
-        const google = hangGoogleRequests(30);
+        const google = hangGoogleRequests({ requestTimeoutMs: 20_000, cutOffAfterMs: 30 });
         const expired = makeIntegration('user-timeout', { tokenExpiry: dayjs().subtract(1, 'hour').toISOString() });
         const provider = new GoogleCalendarProvider(expired, undefined, { requestTimeoutMs: 20_000 });
 

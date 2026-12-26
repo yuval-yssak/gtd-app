@@ -406,8 +406,10 @@ function optionalField<K extends string, V>(key: K, value: V | undefined): Recor
 export interface GoogleProviderOptions {
     /**
      * Cuts off each HTTP request to Google after this long. The HTTP client aborts the request
-     * itself (the connection is torn down), unlike a timer around the call, which would leave the
-     * request running and free to land later. One provider call can still take a multiple of it:
+     * itself, so the call fails and nothing of ours keeps running — a timer around the call would
+     * leave the request open. The abort does not undo a request Google had already accepted: that
+     * one can still be applied, and the caller must treat a timed-out write as possibly done (a
+     * cut-off create is found again through its deterministic id). One provider call can take a multiple of it:
      * the client retries an idempotent request (GET, DELETE) that timed out, up to three times.
      * Unset: no limit.
      */

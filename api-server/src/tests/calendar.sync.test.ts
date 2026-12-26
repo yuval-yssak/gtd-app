@@ -1937,6 +1937,53 @@ describe('POST /calendar/integrations/:id/sync', () => {
         expect(linked?.htmlLink).toBeUndefined();
     });
 
+    it('a relinked event whose catch-up push failed: the next sync neither takes the old Google state nor leaves it there', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        const earlierAttempt = dayjs().subtract(2, 'minute').toISOString();
+        const editedSince = dayjs().subtract(1, 'minute').toISOString();
+        const start = dayjs().add(1, 'day').toISOString();
+        await itemsDAO.insertOne({
+            _id: 'item-relinked',
+            user: userId,
+            status: 'calendar',
+            title: 'Edited since',
+            timeStart: start,
+            timeEnd: start,
+            createdTs: earlierAttempt,
+            updatedTs: editedSince,
+        });
+        const eventId = buildDeterministicGCalId('item-relinked', 'int-1');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({ events: [], nextSyncToken: 'tok-1' });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockRejectedValue(Object.assign(new Error('Conflict'), { code: 409 }));
+        const updateSpy = vi
+            .spyOn(GoogleCalendarProvider.prototype, 'updateEvent')
+            .mockRejectedValueOnce(Object.assign(new Error('Rate Limit Exceeded'), { code: 429 }))
+            .mockResolvedValue(undefined);
+
+        const sync = () => authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
+        expect((await sync()).status).toBe(200);
+        expect((await itemsDAO.findByOwnerAndId('item-relinked', userId))?.calendarEventId).toBe(eventId);
+        expect(updateSpy).toHaveBeenCalledOnce();
+
+        // The next run is told about the event as the earlier attempt left it.
+        const eventOfEarlierAttempt: GCalEvent = {
+            id: eventId,
+            title: 'Created',
+            timeStart: start,
+            timeEnd: start,
+            updated: earlierAttempt,
+            status: 'confirmed',
+        };
+        vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsIncremental').mockResolvedValue({ events: [eventOfEarlierAttempt], nextSyncToken: 'tok-2' });
+        expect((await sync()).status).toBe(200);
+
+        expect((await itemsDAO.findByOwnerAndId('item-relinked', userId))?.title).toBe('Edited since');
+        expect(updateSpy).toHaveBeenCalledTimes(2);
+        expect(updateSpy.mock.lastCall?.[2]).toMatchObject({ title: 'Edited since' });
+    });
+
     // ── Idempotent backfill: relink naked routines onto real twins instead of cloning ──────────
     // These exercise runOutboundBackfill's relink-first path (matchExistingMasterForRoutine). To
     // reproduce the production bug (the real master is NOT in the incremental delta but IS on the

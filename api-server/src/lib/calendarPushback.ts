@@ -791,6 +791,20 @@ async function pushStateReachedDuringCreate(
 }
 
 /**
+ * The follow-up of a create op that finds its row linked already (a duplicate create, or a Sync
+ * issues Retry). Besides a row that moved on from the op's snapshot, it catches a row Google never
+ * caught up with: a relinked event whose catch-up push failed has the same content as the retried
+ * snapshot, and only its anchors say that nothing reached Google.
+ */
+async function pushStateBehindOnGoogle(pushed: ItemInterface, linkedRow: ItemInterface, userId: string, ctx: PushContext, sendUpdates: 'all' | 'none') {
+    if (!rowMovedOnDuringCreate(pushed, linkedRow) && !isMissedPush(linkedRow)) {
+        return undefined;
+    }
+    console.log('[gcal-pushback] linked row is ahead of its Google event — pushing current state', { itemId: linkedRow._id, status: linkedRow.status });
+    return await pushCurrentStateOfJustLinkedRow(linkedRow, userId, ctx, sendUpdates);
+}
+
+/**
  * A create that collided with its own deterministic id (409) found an event an EARLIER attempt
  * left on Google — one whose answer never arrived (timed out, connection lost) or whose link stamp
  * failed. That event holds what the row said then, and the snapshot of this push never reached
@@ -861,11 +875,31 @@ function withFollowUp(created: PushOutcome, followUp: PushOutcome | undefined): 
     };
 }
 
-/** The item whose link is being stamped, plus the notes HTML that just went to Google (echo baseline). */
+/** What a link stamp may claim about Google: the push that just created the event, or nothing newer than `rowAsOf`. */
+type GoogleEventState = { pushedNotes?: string } | { rowAsOf: string };
+
+/** The item whose link is being stamped, and what its Google event is known to hold. */
 interface LinkStampTarget {
     userId: string;
     itemId: string;
-    lastSyncedNotes?: string;
+    /** Absent: this push created the event, without notes. */
+    googleHolds?: GoogleEventState;
+}
+
+/**
+ * The sync anchors a link stamp writes. A fresh create pushed the row a moment ago: the push time
+ * and the notes that went out. A relinked event holds what some EARLIER attempt sent, so the stamp
+ * claims no push — only that Google is no newer than the row was before this stamp, which leaves
+ * `updatedTs` ahead of the anchor until the catch-up push lands. If that push fails, the Retry
+ * (`isBehindOnGoogle`) and the missed-push sweep both still see a row Google has not caught up with.
+ */
+function anchorsOfLinkStamp(googleHolds: GoogleEventState | undefined, now: string) {
+    if (googleHolds && 'rowAsOf' in googleHolds) {
+        // Both anchors: the inbound sync takes any event newer than `lastSyncedFromGCalTs`, and without
+        // it would write the earlier attempt's state back over the edits made since.
+        return { lastPushedToGCalTs: googleHolds.rowAsOf, lastSyncedFromGCalTs: googleHolds.rowAsOf };
+    }
+    return { lastPushedToGCalTs: now, ...(googleHolds?.pushedNotes !== undefined ? { lastSyncedNotes: googleHolds.pushedNotes } : {}) };
 }
 
 /** The Google event an item is now linked to — the three ids plus the deep link when the insert returned one. */
@@ -894,8 +928,7 @@ export async function stampItemCalendarLink(target: LinkStampTarget, link: ItemC
             ...link,
             // The push time itself, not the stamp: an edit made while the create was in flight leaves
             // `updatedTs` ahead of this anchor, so the missed-push sweep still sees it as unpushed.
-            lastPushedToGCalTs: now,
-            ...(target.lastSyncedNotes !== undefined ? { lastSyncedNotes: target.lastSyncedNotes } : {}),
+            ...anchorsOfLinkStamp(target.googleHolds, now),
         },
         clock: now,
     });
@@ -979,7 +1012,7 @@ export async function pushItemToGCalWithContext(
             console.log(`[gcal-pushback] item ${snapshot._id} already linked to GCal event ${current.calendarEventId} — skipping create`);
             // A retried create (SyncIssues Retry after a failed follow-up) lands here with a row that
             // moved on since; the follow-up below is what brings Google up to date.
-            const followUp = await pushStateReachedDuringCreate(snapshot, current, userId, ctx, options?.sendUpdates ?? 'none');
+            const followUp = await pushStateBehindOnGoogle(snapshot, current, userId, ctx, options?.sendUpdates ?? 'none');
             return withFollowUp({ status: 'already-linked', eventId: current.calendarEventId }, followUp);
         }
 
@@ -1015,8 +1048,11 @@ export async function pushItemToGCalWithContext(
         const { eventId: calendarEventId, htmlLink } = createdEvent;
         const isRelink = createdEvent === eventLeftByEarlierCreate;
 
+        const googleHolds: GoogleEventState = isRelink
+            ? { rowAsOf: current?.updatedTs ?? snapshot.updatedTs }
+            : { ...(snapshot.notes !== undefined ? { pushedNotes: markdownToHtml(snapshot.notes) } : {}) };
         const recordedOp = await stampItemCalendarLink(
-            { userId, itemId: snapshot._id, ...(snapshot.notes !== undefined ? { lastSyncedNotes: markdownToHtml(snapshot.notes) } : {}) },
+            { userId, itemId: snapshot._id, googleHolds },
             { calendarEventId, calendarIntegrationId: integration._id, calendarSyncConfigId: config._id, ...(htmlLink ? { htmlLink } : {}) },
         );
         const created: PushOutcome = { status: 'created', eventId: calendarEventId, ...(recordedOp ? { recordedOp } : {}) };
@@ -1531,6 +1567,9 @@ async function tryHealStaleLink(
  * write would let a heal that races a concurrent offline client edit silently lock that edit out on
  * replay (existing.updatedTs would be artificially newer than the legitimate client snapshot.updatedTs).
  * The recorded op carries the entity's unchanged `updatedTs`, so cross-device LWW stays correct.
+ * The cost: an `(id, updatedTs)` comparison cannot see a device that missed that op. Its stale ids
+ * are harmless — the next push from it is healed again — and the write is listed as an unstamped
+ * replicated write in tests/syncedRowWrites.test.ts.
  */
 async function persistHealedLink(
     heal: HealContext,
@@ -2035,8 +2074,7 @@ async function withInstanceEventId(item: ItemInterface, ref: RoutineInstanceRef,
         return item;
     }
     try {
-        // Silent server-side stamp (no op recorded) — push bookkeeping, same as stampItemLastPushed.
-        await itemsDAO.updateOne({ _id: itemId, user: userId }, { $set: { calendarInstanceEventId: instanceEventId } });
+        return (await storeInstanceEventId({ userId, itemId }, instanceEventId)) ?? item;
     } catch (err) {
         // Lost the (user, calendarInstanceEventId) unique-index race to a concurrent inbound
         // orphan-create — fall back to the date-window push path rather than failing the sweep.
@@ -2045,7 +2083,21 @@ async function withInstanceEventId(item: ItemInterface, ref: RoutineInstanceRef,
         }
         throw err;
     }
-    return { ...item, calendarInstanceEventId: instanceEventId };
+}
+
+/**
+ * Writes the id and logs the stored row, so devices learn it on their next pull. `updatedTs` stays:
+ * the sweep runs on rows last edited long ago, and a stamp here would reject an offline edit made
+ * since — at an unchanged `updatedTs` a device takes the op only if it holds nothing newer. No
+ * fan-out: nothing the user sees changed. Listed as an unstamped replicated write in
+ * tests/syncedRowWrites.test.ts. Null when the row is gone.
+ */
+async function storeInstanceEventId({ userId, itemId }: { userId: string; itemId: string }, calendarInstanceEventId: string): Promise<ItemInterface | null> {
+    const stored = await itemsDAO.findOneAndUpdate({ _id: itemId, user: userId }, { $set: { calendarInstanceEventId } });
+    if (stored) {
+        await recordOperation(userId, { entityType: 'item', entityId: itemId, snapshot: stored, opType: 'update', now: stored.updatedTs });
+    }
+    return stored;
 }
 
 /** Timezone of the routine's sync config — needed to reconstruct the instance-id suffix. */

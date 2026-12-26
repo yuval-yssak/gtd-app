@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import itemsDAO from '../dataAccess/itemsDAO.js';
+import peopleDAO from '../dataAccess/peopleDAO.js';
+import { isMissedPush } from '../lib/calendarPushback.js';
 import { nextUpdatedTs, rowChangeBetween, writeManyStamped, writeStamped } from '../lib/monotonicStamp.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import type { ItemInterface } from '../types/entities.js';
@@ -8,6 +10,9 @@ const USER = 'user-1';
 const RUN_START = '2026-12-23T17:46:26.408Z';
 const EDITED_MID_RUN = '2026-12-23T17:46:31.600Z';
 const JUST_AFTER_EDIT = '2026-12-23T17:46:31.601Z';
+const JUST_AFTER_RUN_START = '2026-12-23T17:46:26.409Z';
+/** `makeItem`'s `updatedTs`: a stamped write pins the notes anchor of a row without one there. */
+const LAST_WRITTEN = '2026-12-20T08:00:00.000Z';
 
 // `briefStale` is stamped by ItemsDAO on every insert and pipeline update; naming it keeps whole-row equality exact.
 function makeItem(overrides: Partial<ItemInterface> = {}): ItemInterface {
@@ -37,11 +42,9 @@ async function storedItem(itemId = 'item-1'): Promise<ItemInterface> {
 const STAMP_CASES: ReadonlyArray<{ name: string; stored: string | undefined; expected: string }> = [
     { name: 'a row last written before the run gets the run clock', stored: '2026-12-20T08:00:00.000Z', expected: RUN_START },
     { name: 'a row written after the run started gets one millisecond past its own stamp', stored: EDITED_MID_RUN, expected: JUST_AFTER_EDIT },
-    {
-        name: 'a row this run already stamped keeps the run clock, level with a sync anchor stamped beside it',
-        stored: RUN_START,
-        expected: RUN_START,
-    },
+    // Strict: a second write of the same run changes the row, so its version must change too —
+    // an `(id, updatedTs)` fingerprint cannot see a change that leaves the stamp alone.
+    { name: 'a row this run already stamped moves one millisecond past the run clock', stored: RUN_START, expected: JUST_AFTER_RUN_START },
     { name: 'a row with no timestamp gets the run clock', stored: undefined, expected: RUN_START },
     { name: 'the millisecond carries over a second, a day and a year', stored: '2026-12-31T23:59:59.999Z', expected: '2027-01-01T00:00:00.000Z' },
     { name: 'a later stamp without milliseconds is read as .000', stored: '2026-12-24T00:00:00Z', expected: '2026-12-24T00:00:00.001Z' },
@@ -133,7 +136,7 @@ describe('writeStamped (real Mongo)', () => {
 
         const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { status: 'trash' }, clock: RUN_START });
 
-        expect(written).toEqual({ ...makeItem(), status: 'trash', updatedTs: RUN_START });
+        expect(written).toEqual({ ...makeItem(), status: 'trash', updatedTs: RUN_START, notesEditedTs: LAST_WRITTEN });
         expect(await storedItem()).toEqual(written);
     });
 
@@ -161,6 +164,99 @@ describe('writeStamped (real Mongo)', () => {
 
         expect(written?.updatedTs).toBe(JUST_AFTER_EDIT);
         expect(written?.lastSyncedFromGCalTs).toBe(JUST_AFTER_EDIT);
+    });
+
+    it('moves a sync anchor level with the timestamp along with it on a second write of the same run', async () => {
+        // The run's first write stamped both to its clock; a second write must not leave the row
+        // looking like an unsent local edit (`isMissedPush`: updatedTs past every anchor).
+        await itemsDAO.insertOne(makeItem({ updatedTs: RUN_START, lastSyncedFromGCalTs: RUN_START, lastPushedToGCalTs: '2026-12-20T08:00:00.000Z' }));
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'Second write' }, clock: RUN_START });
+
+        expect(written?.updatedTs).toBe(JUST_AFTER_RUN_START);
+        expect(written?.lastSyncedFromGCalTs).toBe(JUST_AFTER_RUN_START);
+        expect(written?.lastPushedToGCalTs).toBe('2026-12-20T08:00:00.000Z');
+        expect(written && isMissedPush(written)).toBe(false);
+    });
+
+    it('moves a level push anchor too, and a level anchor on a row already past the clock', async () => {
+        await itemsDAO.insertOne(makeItem({ updatedTs: EDITED_MID_RUN, lastPushedToGCalTs: EDITED_MID_RUN }));
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'x' }, clock: RUN_START });
+
+        expect(written?.updatedTs).toBe(JUST_AFTER_EDIT);
+        expect(written?.lastPushedToGCalTs).toBe(JUST_AFTER_EDIT);
+    });
+
+    it('leaves a level anchor behind when the write is at a later clock: that write is an edit Google has not seen', async () => {
+        const levelBefore = '2026-12-20T08:00:00.000Z';
+        await itemsDAO.insertOne(makeItem({ updatedTs: levelBefore, lastSyncedFromGCalTs: levelBefore }));
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'Edited later' }, clock: RUN_START });
+
+        expect(written?.updatedTs).toBe(RUN_START);
+        expect(written?.lastSyncedFromGCalTs).toBe(levelBefore);
+        expect(written && isMissedPush(written)).toBe(true);
+    });
+
+    it('creates no sync anchor on a row that has none', async () => {
+        await itemsDAO.insertOne(makeItem({ updatedTs: RUN_START }));
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'x' }, clock: RUN_START });
+
+        expect(written).toEqual({ ...makeItem(), title: 'x', updatedTs: JUST_AFTER_RUN_START, notesEditedTs: RUN_START });
+    });
+
+    it('keeps an anchor the same write sets or removes explicitly', async () => {
+        await itemsDAO.insertOne(makeItem({ updatedTs: RUN_START, lastSyncedFromGCalTs: RUN_START, lastPushedToGCalTs: RUN_START }));
+
+        const written = await writeStamped(itemsDAO, {
+            filter: { _id: 'item-1', user: USER },
+            set: { lastSyncedFromGCalTs: '2026-12-23T17:00:00.000Z' },
+            unset: ['lastPushedToGCalTs'],
+            clock: RUN_START,
+        });
+
+        expect(written?.lastSyncedFromGCalTs).toBe('2026-12-23T17:00:00.000Z');
+        expect(written).not.toHaveProperty('lastPushedToGCalTs');
+    });
+
+    it('pins the notes anchor at the timestamp the row held, so the write does not make its notes look newer than Google', async () => {
+        await itemsDAO.insertOne(makeItem());
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'x' }, clock: RUN_START });
+
+        expect(written?.updatedTs).toBe(RUN_START);
+        expect(written?.notesEditedTs).toBe(LAST_WRITTEN);
+    });
+
+    it('keeps a notes anchor the row already has', async () => {
+        await itemsDAO.insertOne(makeItem({ notesEditedTs: '2026-12-02T00:00:00.000Z' }));
+
+        const written = await writeStamped(itemsDAO, { filter: { _id: 'item-1', user: USER }, set: { title: 'x' }, clock: RUN_START });
+
+        expect(written?.notesEditedTs).toBe('2026-12-02T00:00:00.000Z');
+    });
+
+    it('moves the notes anchor with the stamp for a writer that edits the notes itself', async () => {
+        await itemsDAO.insertOne(makeItem({ notesEditedTs: '2026-12-02T00:00:00.000Z' }));
+
+        const written = await writeStamped(itemsDAO, {
+            filter: { _id: 'item-1', user: USER },
+            set: { notes: 'edited in the app' },
+            stampedWithUpdatedTs: ['notesEditedTs'],
+            clock: RUN_START,
+        });
+
+        expect(written?.notesEditedTs).toBe(RUN_START);
+    });
+
+    it('gives a collection without Google-written notes no anchor', async () => {
+        await peopleDAO.insertOne({ _id: 'person-1', user: USER, name: 'Jane', createdTs: '2026-12-01T00:00:00.000Z', updatedTs: '2026-12-20T08:00:00.000Z' });
+
+        const written = await writeStamped(peopleDAO, { filter: { _id: 'person-1', user: USER }, set: { name: 'Jane D' }, clock: RUN_START });
+
+        expect(written).toEqual({ _id: 'person-1', user: USER, name: 'Jane D', createdTs: '2026-12-01T00:00:00.000Z', updatedTs: RUN_START });
     });
 
     it('stores values that look like Mongo expressions literally', async () => {
@@ -200,7 +296,7 @@ describe('writeStamped (real Mongo)', () => {
             clock: RUN_START,
         });
 
-        expect(written).toEqual({ ...makeItem({ notes: 'n' }), updatedTs: RUN_START });
+        expect(written).toEqual({ ...makeItem({ notes: 'n' }), updatedTs: RUN_START, notesEditedTs: LAST_WRITTEN });
     });
 
     it('moves a renamed field and leaves the target alone on a row without the source', async () => {
@@ -212,7 +308,11 @@ describe('writeStamped (real Mongo)', () => {
             clock: RUN_START,
         });
 
-        expect(written).toEqual({ ...makeItem({ lastKnownCalendarEventId: 'evt-1', lastKnownCalendarIntegrationId: 'kept' }), updatedTs: RUN_START });
+        expect(written).toEqual({
+            ...makeItem({ lastKnownCalendarEventId: 'evt-1', lastKnownCalendarIntegrationId: 'kept' }),
+            updatedTs: RUN_START,
+            notesEditedTs: LAST_WRITTEN,
+        });
     });
 
     it('returns null and writes nothing when the filter no longer matches', async () => {
@@ -296,6 +396,14 @@ describe('writeManyStamped (real Mongo)', () => {
         expect(matched).toBe(2);
         expect((await storedItem('old')).updatedTs).toBe(RUN_START);
         expect((await storedItem('edited')).updatedTs).toBe(JUST_AFTER_EDIT);
+    });
+
+    it('moves each row past its own stamp when the run writes it again', async () => {
+        await itemsDAO.insertOne(makeItem({ _id: 'again', updatedTs: RUN_START, lastSyncedFromGCalTs: RUN_START }));
+
+        await writeManyStamped(itemsDAO, { filter: { user: USER }, set: { status: 'trash' }, clock: RUN_START });
+
+        expect(await storedItem('again')).toMatchObject({ updatedTs: JUST_AFTER_RUN_START, lastSyncedFromGCalTs: JUST_AFTER_RUN_START });
     });
 
     it('counts every row the write reached, including one that already held these values and this stamp', async () => {

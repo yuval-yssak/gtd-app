@@ -125,7 +125,7 @@ The admin equivalent is `npx tsx --env-file=.env src/scripts/deleteUser.ts --ema
 | `POST` | `/sync/push` | Yes | Client pushes `{ deviceId, ops[] }` — last-write-wins. Answers `{ ok: true, restamped }`: the rows stored under another `updatedTs` than the one pushed |
 | `GET` | `/sync/events` | Yes | SSE stream — real-time change notifications |
 | `GET` | `/sync/config` | No | Returns `{ vapidPublicKey }` for Web Push |
-| `GET` | `/sync/issues` | Yes | Ops whose GCal side-effect failed (`syncFailed`), with entity title + `failureReason` — backs the SyncIssuesPanel |
+| `GET` | `/sync/issues` | Yes | Ops whose GCal side-effect failed (`syncFailed`), with entity title + `failureReason` — backs the SyncIssuesPanel. Each row names its snapshot's `updatedTs` (`snapshotUpdatedTs`, absent for a snapshot-less op); the panel shows ops that agree on entity, op type, reason and that value as one row (one push received twice), and its Retry / Dismiss call the endpoints below for each of them |
 | `POST` | `/sync/issues/:opId/retry` | Yes | Clears the op's failure markers (which also claims the retry — a concurrent second retry gets 400), awaits the re-fired pushback (`maybePushToGCal`, or `replayRsvpOp` for `rsvp` ops), and answers `{ ok: false, failureReason }` when the retry re-marked it `syncFailed`. The op row is never deleted, copied or moved in the log |
 | `POST` | `/sync/issues/:opId/dismiss` | Yes | Clears the op's failure markers (owner-scoped) so it leaves the list; nothing is retried. The op stays in the log — devices that have not pulled it yet still need it — and a quarantined op keeps `notApplied`, so it stays out of every pull. 404 when the op is not a current issue |
 

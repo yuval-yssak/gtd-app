@@ -1,7 +1,8 @@
 import { expect, type Page, test } from '@playwright/test';
+import type { StoredItem } from '../client/src/types/MyDB';
 import { withOneLoggedInDevice } from './helpers/context';
 import { CLIENT_URL } from './helpers/env';
-import { evaluateWithHarness } from './helpers/gtd';
+import { evaluateWithHarness, gtd } from './helpers/gtd';
 import { uniqueStamp } from './helpers/uniqueStamp';
 
 // Safari (the installed iOS PWA above all) drops the IndexedDB connection while the app sits in
@@ -11,6 +12,22 @@ import { uniqueStamp } from './helpers/uniqueStamp';
 // at unit level in client/src/tests/selfHealingDB.test.ts.
 async function loseDatabaseConnection(page: Page) {
     await evaluateWithHarness(page, () => (window as unknown as { __gtd: { simulateConnectionLoss(): void } }).__gtd.simulateConnectionLoss());
+}
+
+/**
+ * Loses the connection and completes the item in one page task, so nothing the page reads in
+ * between (a list refreshing itself) can reopen the connection before the write meets it.
+ */
+async function completeAsTheFirstRequestAfterTheLoss(page: Page, item: StoredItem) {
+    await evaluateWithHarness(
+        page,
+        (listed) => {
+            const harness = (window as unknown as { __gtd: { simulateConnectionLoss(): void; clarifyToDone(i: StoredItem): Promise<StoredItem> } }).__gtd;
+            harness.simulateConnectionLoss();
+            return harness.clarifyToDone(listed);
+        },
+        item,
+    );
 }
 
 async function captureToInbox(page: Page, title: string) {
@@ -34,6 +51,29 @@ test.describe('the app survives Safari dropping its IndexedDB connection', () =>
             await page.reload();
             await expect(page.getByText('Captured after the loss')).toBeVisible();
             await expect(page.getByText('Captured before the loss')).toBeVisible();
+        });
+    });
+
+    // Completing a listed item reads nothing first: the row is in memory, so the write's own
+    // transaction is what finds the connection gone — and a transaction, unlike a single request,
+    // is not run again by the connection wrapper.
+    test('completing an item right after the connection is lost is saved and reaches the server', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `idb-loss-complete-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await gtd.clarifyToNextAction(page, await gtd.collect(page, 'Done after the loss'));
+            await gtd.flush(page);
+            await page.goto(`${CLIENT_URL}/next-actions`);
+            const row = page.getByTestId('nextActionItemRow').filter({ hasText: 'Done after the loss' });
+            await expect(row).toBeVisible();
+
+            await completeAsTheFirstRequestAfterTheLoss(page, item);
+
+            // The harness write refreshes no list (a click's handler does that itself), so the row is
+            // looked for again only after the reload: what is asserted is the stored and pushed state.
+            await expect(page.getByTestId('pageErrorBoundary')).toHaveCount(0);
+            await expect.poll(async () => (await gtd.getItem(page, item._id))?.status).toBe('done');
+            await expect.poll(async () => (await gtd.queuedOps(page)).length, 'the completion must be pushed').toBe(0);
+            await page.reload();
+            await expect(page.getByTestId('nextActionItemRow').filter({ hasText: 'Done after the loss' })).toHaveCount(0);
         });
     });
 

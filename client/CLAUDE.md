@@ -77,6 +77,8 @@ vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts')
 import { fetchSyncOps } from '#api/syncClient'; // gets vi.fn() from mock
 ```
 
+Tests make no network requests: `src/tests/setup.ts` replaces `fetch` with one that rejects, so code that reaches the auth client or the sync orchestrator fails as it does with no server running instead of talking to a dev server on port 4000. A test that needs an answer stubs `fetch` (`vi.stubGlobal`).
+
 The mock companion exports `vi.fn()` instances. Tests configure per-test behaviour with `vi.mocked(fetchSyncOps).mockResolvedValueOnce(...)` and reset call history with `vi.clearAllMocks()` in `afterEach`.
 
 ## Sync Architecture
@@ -138,9 +140,11 @@ Degrades gracefully — returns early if the browser lacks Service Worker or Pus
 
 ### Offline Sync Queue
 
-Every mutation immediately writes to IDB and appends a `SyncOperation` (`types/MyDB.ts`) carrying `userId`, `entityType`, `entityId`, `opType`, `queuedAt` (ISO, replay order) and the full `snapshot` (`null` for a delete). `userId` is required so a multi-account flush can fan out per user without cross-account leakage.
+**A local edit has one door: `commitLocalChanges` (`db/localWrite.ts`).** It writes the row(s) and the op(s) that carry them in a single IndexedDB transaction — a row without its op is an edit the server never hears of, and one the replica check would later undo. Build the changes with `rowCreated` / `rowUpdated` / `rowRemoved` / `rsvpRecorded`; pass every row of a multi-row step in one call. Never `db.put` / `db.delete` a synced store or the queue elsewhere: `tests/localWriteDoor.test.ts` lists the few modules that may (server state coming in, the account wipe, recovery) and fails on any other. Inside the helper nothing but the transaction's own requests runs between opening it and `tx.done` (IndexedDB auto-commits an idle transaction): the account is resolved before, the flush dispatched after. A write that finds the connection gone (Safari drops it in the background; `selfHealingDB.ts` retries single requests, not transactions) waits for the reopen and runs once more through `withRetryAfterConnectionLoss`; because the first commit may have landed unseen, every queue row carries the random id of its write (`writeIds`, stripped from the push body like `pushAttempted`): a second run that finds its id writes nothing — rows included, so it cannot go over a newer row another tab wrote meanwhile — and one that finds none skips a delete whose row is already gone with no create queued (`hasLandedBefore`, `deletesAlreadyDone`). Whether a push has carried a queue row is on the row — `pushAttempted`, written by `markPushAttempted` (`db/pushAttempts.ts`) before the request is sent, so every tab and the Service Worker see it; a delete keeps a carried create and goes out behind it. A row without the mark was queued by an earlier build and counts as carried. A gesture whose steps can be planned up front (routine split, routine delete) commits them in one call.
 
-Before flushing, `flushSyncQueue()` collapses redundant ops per entity:
+Every mutation appends a `SyncOperation` (`types/MyDB.ts`) carrying `userId`, `entityType`, `entityId`, `opType`, `queuedAt` (ISO, replay order) and the full `snapshot` (`null` for a delete). `userId` is required so a multi-account flush can fan out per user without cross-account leakage.
+
+Redundant ops per entity are collapsed when the op is queued, inside that same transaction (`planQueueWrites`):
 
 | Sequence | Result |
 |---|---|
@@ -154,7 +158,7 @@ Before flushing, `flushSyncQueue()` collapses redundant ops per entity:
 - In `_authenticated.tsx` on mount and on every `online` event
 - From the Service Worker `sync` event (Background Sync API — Chrome/Edge only)
 
-**Cross-context flush lock.** Every context's flush serializes on the `gtd-sync-flush` Web Lock (`db/crossContextLock.ts`): a flush that finds another tab or the Service Worker mid-push **waits** (bounded, `PUSH_TIMEOUT_MS` + 15s) and then drains whatever is left, so a fire-and-forget dispatch from `queueSyncOp` is never silently dropped. The IDB `deviceMeta.flushingTs` marker is only the fallback for browsers without Web Locks — it cannot wait, so it skips while held and self-heals after 30s. `pushSyncOps` carries a 60s deadline (`api/syncPushLimits.ts`) so a hung request cannot pin the lock until Cloudflare's 100s origin timeout (the 2026-10-03 "Mark done pushed ~100s late" incident); batches are capped at `PUSH_BATCH_MAX` ops because `/sync/push` has no idempotency key — an aborted request the server still applied is re-inserted on retry, so the deadline must never race a slow-but-progressing push. Known window: a flush awaited inside `withSessionGate` can outlive the gate's 10s timeout while waiting for the lock; if another pass pivots the cookie meanwhile, the late push hits the server's misroute guard (400, ops stay queued, next trigger retries). `flushInFlight` is keyed per `userIdFilter` so a waiting flush for one account is never handed to another account's pass.
+**Cross-context flush lock.** Every context's flush serializes on the `gtd-sync-flush` Web Lock (`db/crossContextLock.ts`): a flush that finds another tab or the Service Worker mid-push **waits** (bounded, `PUSH_TIMEOUT_MS` + 15s) and then drains whatever is left, so a fire-and-forget dispatch from a local write is never silently dropped. The IDB `deviceMeta.flushingTs` marker is only the fallback for browsers without Web Locks — it cannot wait, so it skips while held and self-heals after 30s. `pushSyncOps` carries a 60s deadline (`api/syncPushLimits.ts`) so a hung request cannot pin the lock until Cloudflare's 100s origin timeout (the 2026-10-03 "Mark done pushed ~100s late" incident); batches are capped at `PUSH_BATCH_MAX` ops because `/sync/push` has no idempotency key — an aborted request the server still applied is re-inserted on retry, so the deadline must never race a slow-but-progressing push. Known window: a flush awaited inside `withSessionGate` can outlive the gate's 10s timeout while waiting for the lock; if another pass pivots the cookie meanwhile, the late push hits the server's misroute guard (400, ops stay queued, next trigger retries). `flushInFlight` is keyed per `userIdFilter` so a waiting flush for one account is never handed to another account's pass.
 
 ## `_authenticated.tsx` Boot Sequence
 
@@ -191,7 +195,7 @@ client/src/
 └── constants/globals.ts         # API_SERVER URL
 ```
 
-Per-entity IDB access is split `<entity>Helpers.ts` (reads) / `<entity>Mutations.ts` (writes that also queue a sync op). Follow that split when adding an entity.
+Per-entity IDB access is split `<entity>Helpers.ts` (reads) / `<entity>Mutations.ts` (writes, always through `commitLocalChanges`). Follow that split when adding an entity.
 
 ## Coding Standards
 

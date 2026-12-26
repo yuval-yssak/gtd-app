@@ -232,10 +232,12 @@ describe('POST /v1/items/:id/move — what it writes', () => {
         const before = await itemsDAO.findByOwnerAndId(fresh, caller.userId);
         await moveRequest(caller, idOf(ids, 'B'), { position: 'top' });
         const after = await itemsDAO.findByOwnerAndId(fresh, caller.userId);
-        const { rank, updatedTs, ...rest } = after ?? {};
-        const { rank: _oldRank, updatedTs: _oldTs, ...restBefore } = before ?? {};
+        const { rank, updatedTs, notesEditedTs, ...rest } = after ?? {};
+        const { rank: _oldRank, updatedTs: oldTs, ...restBefore } = before ?? {};
         expect(rank).toBeDefined();
         expect(rest).toEqual(restBefore);
+        // The re-key moved `updatedTs`; the server pins when the notes were last edited where the row stood.
+        expect(notesEditedTs).toBe(oldTs);
     });
 
     it('counts tickler-hidden rows in the section and keeps their place', async () => {

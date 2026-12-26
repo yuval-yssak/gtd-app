@@ -1,7 +1,6 @@
 import dayjs from 'dayjs';
 import type { Document, Filter, WithId } from 'mongodb';
 import type AbstractDAO from '../dataAccess/abstractDAO.js';
-import { NOTES_ANCHOR_FIELD } from './serverOnlyFields.js';
 import { stableStringify } from './stableStringify.js';
 
 /**
@@ -25,16 +24,17 @@ interface StampedRow {
 }
 
 /**
- * The timestamp a run started at `clock` gives a row currently stamped `storedUpdatedTs`: the clock
- * itself, unless the row is already past it — then one millisecond after the row.
+ * The timestamp a run started at `clock` gives a row currently stamped `storedUpdatedTs`:
+ * `max(clock, stored + 1 ms)`. Strict — every stamped write moves the row's timestamp, including a
+ * second write by the same run (a row level with the clock goes one millisecond past it). A write
+ * that changed the row and left the stamp alone would be invisible to anything that compares
+ * versions by `(id, updatedTs)`: the replica check of docs/plans/sync-convergence.md, and a device
+ * deciding whether a re-delivered op is news.
  *
- * A row level with the clock keeps the clock (no +1 ms): that is a second write by the same run,
- * and lifting it would leave the row ahead of a `lastSyncedFromGCalTs` the first write stamped to
- * the same instant — `isMissedPush` would read that as an unsent local edit and push Google's own
- * change back.
+ * The sync anchors pay for the strictness: see `LEVEL_ANCHOR_FIELDS`.
  *
- * "Past the clock" is the string order last-write-wins itself compares. A stored value that is
- * past the clock in that order but is not a date cannot be advanced by a millisecond; it is kept
+ * "At or past the clock" is the string order last-write-wins itself compares. A stored value that
+ * is past the clock in that order but is not a date cannot be advanced by a millisecond; it is kept
  * as it is, because any other answer would move the row backwards.
  *
  * This is the readable statement of the rule. Production stamps with `monotonicStampExpression`,
@@ -42,12 +42,25 @@ interface StampedRow {
  * both, so change both together.
  */
 export function nextUpdatedTs(storedUpdatedTs: string | undefined, clock: string): string {
-    if (!storedUpdatedTs || storedUpdatedTs <= clock) {
+    if (!storedUpdatedTs || storedUpdatedTs < clock) {
         return clock;
     }
     const storedInstant = dayjs(storedUpdatedTs);
     return storedInstant.isValid() ? storedInstant.add(1, 'millisecond').toISOString() : storedUpdatedTs;
 }
+
+/**
+ * Google sync anchors that move with `updatedTs` when a write nudges the row past a stamp it
+ * already held (stored at or past the clock) and the anchor was level with that stamp.
+ *
+ * A calendar sync stamps `lastSyncedFromGCalTs` to the very instant it stamps `updatedTs`, which
+ * tells `isMissedPush` "this version came from Google". When the same run (or one that started
+ * earlier) writes the row again, the strict stamp moves `updatedTs` one millisecond on; left
+ * behind, the anchor would make the row read as an unsent local edit and the next missed-push sweep
+ * would push Google's own change back. A write at a LATER clock leaves the anchor alone, as it
+ * always has: that write is news Google has not seen.
+ */
+export const LEVEL_ANCHOR_FIELDS = ['lastSyncedFromGCalTs', 'lastPushedToGCalTs'] as const;
 
 /** What one stamped write changes, and the clock of the run that makes it. */
 export interface StampedChange<T> {
@@ -103,14 +116,56 @@ export function rowChangeBetween<T extends StampedRow>(basis: T, next: T): RowCh
 const ISO_MILLIS_FORMAT = '%Y-%m-%dT%H:%M:%S.%LZ';
 
 /**
- * `nextUpdatedTs` as a Mongo expression over the stored row. A stored value past the clock that
+ * `nextUpdatedTs` as a Mongo expression over the stored row. A stored value at or past the clock that
  * Mongo cannot parse as a date is kept as it is — never replaced by the (earlier) clock, and never
  * a failed write.
  */
 function monotonicStampExpression(clock: string): Document {
     const storedInstant = { $dateFromString: { dateString: '$updatedTs', onError: null, onNull: null } };
     const oneMillisecondLater = { $dateToString: { date: { $add: [storedInstant, 1] }, format: ISO_MILLIS_FORMAT, onNull: '$updatedTs' } };
-    return { $cond: [{ $gt: ['$updatedTs', { $literal: clock }] }, oneMillisecondLater, { $literal: clock }] };
+    return { $cond: [isAtOrPastClock(clock), oneMillisecondLater, { $literal: clock }] };
+}
+
+/** True for a row the write has to nudge past its own stamp. A row without a stamp sorts below every string. */
+function isAtOrPastClock(clock: string): Document {
+    return { $gte: ['$updatedTs', { $literal: clock }] };
+}
+
+/** An anchor level with a stamp the write nudges takes the new stamp; any other is left exactly as stored (absent stays absent). */
+function levelAnchorExpression(anchor: string, clock: string, stamp: Document): Document {
+    const movesWithStamp = { $and: [isAtOrPastClock(clock), { $eq: [`$${anchor}`, '$updatedTs'] }] };
+    return { $cond: [movesWithStamp, stamp, { $ifNull: [`$${anchor}`, '$$REMOVE'] }] };
+}
+
+/** The level anchors this write does not decide itself. */
+function levelAnchorFields<T>(write: StampedChange<T>, stamp: Document): Document {
+    const decidedByWrite = fieldsDecidedBy(write);
+    const followers = LEVEL_ANCHOR_FIELDS.filter((anchor) => !decidedByWrite.has(anchor));
+    return Object.fromEntries(followers.map((anchor) => [anchor, levelAnchorExpression(anchor, write.clock, stamp)]));
+}
+
+/** Every field the write names itself: what it names, it decides. */
+function fieldsDecidedBy<T>(write: StampedChange<T>): Set<string> {
+    const rename: Record<string, string | undefined> = write.rename ?? {};
+    const renamed = Object.entries(rename).flatMap(([from, to]) => (to ? [from, to] : [from]));
+    return new Set<string>([...Object.keys(write.set ?? {}), ...(write.unset ?? []), ...(write.stampedWithUpdatedTs ?? []), ...renamed]);
+}
+
+/** Collections whose rows hold notes Google Calendar can also write, and so carry a notes anchor (`lib/notesAnchor.ts`). */
+const NOTES_ANCHORED_COLLECTIONS: ReadonlySet<string> = new Set(['items', 'routines']);
+const NOTES_ANCHOR_FIELD = 'notesEditedTs';
+
+/**
+ * Pins the notes anchor of a row that has none at the timestamp it held BEFORE this write — the
+ * value the inbound-notes comparison read for it until now — so stamping `updatedTs` cannot make
+ * its notes look newer than Google's. A writer that edits the notes itself lists the anchor in
+ * `stampedWithUpdatedTs` instead.
+ */
+function pinnedNotesAnchor<T>(write: StampedChange<T>, collectionName: string): Document {
+    if (!NOTES_ANCHORED_COLLECTIONS.has(collectionName) || fieldsDecidedBy(write).has(NOTES_ANCHOR_FIELD)) {
+        return {};
+    }
+    return { [NOTES_ANCHOR_FIELD]: { $ifNull: [`$${NOTES_ANCHOR_FIELD}`, '$updatedTs', '$$REMOVE'] } };
 }
 
 /** `$literal` keeps a stored value that starts with `$` (a title, a note) from being read as a field path. */
@@ -137,18 +192,23 @@ function pulledFields(pull: Record<string, unknown>): Document {
     return Object.fromEntries(Object.entries(pull).map(([field, value]) => [field, listWithout(field, value)]));
 }
 
-/** The update pipeline for one stamped change — for a caller that runs the update itself (a DAO-generic `updateMany`). */
-export function stampedUpdatePipeline<T>(write: StampedChange<T>): Document[] {
+/** The collection a stamped write goes to: it decides which anchors the rows carry. */
+interface StampedCollection {
+    COLLECTION_NAME: string;
+}
+
+/** The update pipeline for one stamped change to rows of `dao` — for a caller that runs the update itself (a DAO-generic `updateMany`). */
+export function stampedUpdatePipeline<T>(write: StampedChange<T>, dao: StampedCollection): Document[] {
     const stamp = monotonicStampExpression(write.clock);
     const stampedFields = Object.fromEntries(['updatedTs', ...(write.stampedWithUpdatedTs ?? [])].map((field) => [field, stamp]));
     const rename: Record<string, string | undefined> = write.rename ?? {};
     // One stage: every expression in it reads the row as it was BEFORE the stage, so all stamped
     // fields get the same value and a rename reads its source before anything else moves.
     const content = { ...literalFields(write.set ?? {}), ...literalFields(write.setPath ?? {}), ...pulledFields(write.pull ?? {}) };
-    const setStage = { $set: { ...renamedFields(rename), ...content, ...stampedFields } };
-    // The notes anchor goes with every stamped write: this build cannot say whether the write moved
-    // the notes, and a kept anchor would be stale after a roll forward (`lib/serverOnlyFields.ts`).
-    return [setStage, { $unset: [...Object.keys(rename), ...(write.unset ?? []), NOTES_ANCHOR_FIELD] }];
+    const anchors = { ...levelAnchorFields(write, stamp), ...pinnedNotesAnchor(write, dao.COLLECTION_NAME) };
+    const setStage = { $set: { ...anchors, ...renamedFields(rename), ...content, ...stampedFields } };
+    const removed = [...Object.keys(rename), ...(write.unset ?? [])];
+    return removed.length > 0 ? [setStage, { $unset: removed }] : [setStage];
 }
 
 /**
@@ -158,7 +218,7 @@ export function stampedUpdatePipeline<T>(write: StampedChange<T>): Document[] {
  * caller read it is not resurrected.
  */
 export async function writeStamped<T extends StampedRow>(dao: AbstractDAO<T>, write: StampedWrite<T>): Promise<WithId<T> | null> {
-    return await dao.findOneAndUpdate(write.filter, stampedUpdatePipeline(write));
+    return await dao.findOneAndUpdate(write.filter, stampedUpdatePipeline(write, dao));
 }
 
 /**
@@ -168,6 +228,6 @@ export async function writeStamped<T extends StampedRow>(dao: AbstractDAO<T>, wr
  * write holds for it just the same.
  */
 export async function writeManyStamped<T extends StampedRow>(dao: AbstractDAO<T>, write: StampedWrite<T>): Promise<number> {
-    const result = await dao.updateMany(write.filter, stampedUpdatePipeline(write));
+    const result = await dao.updateMany(write.filter, stampedUpdatePipeline(write, dao));
     return result.matchedCount;
 }

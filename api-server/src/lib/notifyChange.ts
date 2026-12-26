@@ -27,6 +27,12 @@ export interface NotifyChangeOptions {
      * (`skipped_stale`) — their snapshot is older than the row and must not overwrite the event.
      */
     suppressGCalPushbackFor?: ReadonlySet<string>;
+    /**
+     * Skip the webhook fan-out. Set for an op that republishes a row to devices without being the
+     * event a subscriber listens for — today the snapshot op of an RSVP, which on a `done` row
+     * would read as a second `item.completed`. SSE and web push still fire.
+     */
+    suppressWebhooks?: boolean;
 }
 
 /**
@@ -67,8 +73,16 @@ export async function notifyChange(op: OperationInterface, opts: NotifyChangeOpt
         console.error('[notify-change] notifyViaWebPush failed; continuing', { opId: op._id, opType: op.opType, err });
     }
 
-    // Webhook fan-out — fire-and-forget. A Mongo blip enqueueing deliveries should not fail the
-    // originating request; the worker will pick up rows on its next tick anyway.
+    if (!opts.suppressWebhooks) {
+        enqueueWebhooksInBackground(op);
+    }
+}
+
+/**
+ * Webhook fan-out — fire-and-forget. A Mongo blip enqueueing deliveries should not fail the
+ * originating request; the worker will pick up rows on its next tick anyway.
+ */
+function enqueueWebhooksInBackground(op: OperationInterface): void {
     void enqueueWebhookDeliveries(op).catch((err) => {
         console.error('[notify-change] webhook enqueue failed', { opId: op._id, opType: op.opType, err });
     });
@@ -148,10 +162,7 @@ export async function notifyChanges(ops: OperationInterface[], opts: NotifyChang
         }
     }
 
-    // Webhook fan-out per op, fire-and-forget.
-    for (const op of ops) {
-        void enqueueWebhookDeliveries(op).catch((err) => {
-            console.error('[notify-change] webhook enqueue failed', { opId: op._id, opType: op.opType, err });
-        });
+    if (!opts.suppressWebhooks) {
+        ops.forEach(enqueueWebhooksInBackground);
     }
 }

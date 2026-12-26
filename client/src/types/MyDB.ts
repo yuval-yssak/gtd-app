@@ -456,6 +456,19 @@ export interface SyncOperation {
     gcalMeta?: GCalOpMeta;
     /** Required when opType === 'rsvp'; absent otherwise. */
     rsvp?: StoredRsvpOpPayload;
+    /**
+     * Whether a push request has carried this row (`db/pushAttempts.ts`). Written `false` when the
+     * op is queued and `true`, in IndexedDB, before the request goes out — so every context (tabs,
+     * the Service Worker) sees it. Absent on a row queued by a build that kept this in memory:
+     * nothing says whether it was sent, so it counts as carried. Never sent to the server.
+     */
+    pushAttempted?: boolean;
+    /**
+     * The local writes this row carries (`WriteStamp.writeId`, one random id per
+     * `commitLocalChanges` call; more than one once a create absorbed a later update). A write run
+     * again after a lost connection finds its own rows by it. Never sent to the server.
+     */
+    writeIds?: string[];
 }
 
 /** One calendar the item/routine editors can put an event on — a flattened, enabled sync config. */

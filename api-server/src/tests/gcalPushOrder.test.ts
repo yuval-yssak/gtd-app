@@ -2,13 +2,15 @@
 // is fire-and-forget, so before this several ops of one row raced each other to Google: the older
 // edit could land last, and Google's next change to the event then wrote it back into Done.
 import dayjs from 'dayjs';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildDeterministicGCalId, GoogleCalendarProvider } from '../calendarProviders/GoogleCalendarProvider.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
 import peopleDAO from '../dataAccess/peopleDAO.js';
 import { applyAndPublishOperation, applyAndPublishOperations, type RawOperation } from '../lib/applyOperation.js';
-import { GCAL_PUSH_REQUEST_TIMEOUT_MS } from '../lib/buildCalendarProvider.js';
+import { buildCalendarProvider, GCAL_PUSH_REQUEST_TIMEOUT_MS } from '../lib/buildCalendarProvider.js';
+import { isMissedPush, maybePushToGCal, runMissedPushSweep } from '../lib/calendarPushback.js';
+import { clearOpFailure } from '../lib/opFailure.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import type { ItemInterface } from '../types/entities.js';
 import { insertIntegrationWithConfig } from './calendarTestKit.js';
@@ -222,7 +224,7 @@ describe('a Google push that never answers', () => {
         await keepTokenFresh();
         vi.restoreAllMocks();
         vi.spyOn(console, 'error').mockImplementation(() => {});
-        const google = hangGoogleRequests(500);
+        const google = hangGoogleRequests({ requestTimeoutMs: GCAL_PUSH_REQUEST_TIMEOUT_MS, cutOffAfterMs: 1500 });
 
         await applyAndPublishOperations(
             USER,
@@ -230,11 +232,12 @@ describe('a Google push that never answers', () => {
             DEVICE,
         );
         await vi.waitFor(() => expect(google.requests).toHaveLength(1), { interval: 5 });
-        // Well inside the first request's timeout: the second push is still waiting behind it.
+        // A fifteenth of the first request's timeout: the second push is still waiting behind it.
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(google.requests).toHaveLength(1);
 
-        await vi.waitFor(async () => expect(await failedOps()).toEqual(['First edit', 'Second edit']), { timeout: 4000 });
+        // Two cut-offs in a row, 1.5 s each; the margin is for a loaded machine.
+        await vi.waitFor(async () => expect(await failedOps()).toEqual(['First edit', 'Second edit']), { timeout: 15_000 });
         expect(await failureReasons()).toEqual(['transient_exhausted', 'transient_exhausted']);
         expect(google.requestedTimeouts).toEqual([GCAL_PUSH_REQUEST_TIMEOUT_MS, GCAL_PUSH_REQUEST_TIMEOUT_MS]);
         expect(google.requests.map((request) => request.abort.mock.calls.length)).toEqual([1, 1]);
@@ -253,6 +256,179 @@ describe('a Google push that never answers', () => {
         await vi.waitFor(() => expect(google.titleOnGoogle.get(eventOfCutOffCreate)).toBe('Edited'));
         expect(createEvent).toHaveBeenCalledOnce();
         expect(await failedOps()).toEqual([]);
+    });
+});
+
+describe('a create that finds the event an earlier attempt left on Google (409)', () => {
+    const eventOfEarlierCreate = buildDeterministicGCalId('item-1', 'int-1');
+    const rateLimited = () => Object.assign(new Error('Rate Limit Exceeded'), { code: 429 });
+
+    /** Google holds the earlier attempt's event; `failures` of the next calls that would bring it up to date are refused. */
+    function googleHoldingEarlierEvent(failures: { updateEvent?: number; deleteEvent?: number } = {}) {
+        const state = { title: 'Created' as string | undefined, isDeleted: false, colorId: undefined as string | undefined };
+        const remaining = { updateEvent: failures.updateEvent ?? 0, deleteEvent: failures.deleteEvent ?? 0 };
+        vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockRejectedValue(Object.assign(new Error('Conflict'), { code: 409 }));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'updateEvent').mockImplementation(async (_calendarId, _eventId, updates) => {
+            if (remaining.updateEvent-- > 0) throw rateLimited();
+            Object.assign(state, { title: updates.title, colorId: updates.colorId });
+        });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'deleteEvent').mockImplementation(async () => {
+            if (remaining.deleteEvent-- > 0) throw rateLimited();
+            state.isDeleted = true;
+        });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        return state;
+    }
+
+    /** What the Sync issues Retry does with the one failed op: clear its failure and run its push again. */
+    async function retryTheFailedPush() {
+        const [failedOp, ...others] = await operationsDAO.findArray({ user: USER, syncFailed: true });
+        if (!failedOp || others.length) throw new Error('expected one failed op');
+        await clearOpFailure(failedOp._id, USER);
+        await maybePushToGCal(failedOp, buildCalendarProvider);
+    }
+
+    const storedItem = async () => {
+        const item = await itemsDAO.findByOwnerAndId('item-1', USER);
+        if (!item) throw new Error('expected the item');
+        return item;
+    };
+
+    it('whose catch-up push fails once: the Retry brings Google to what the row says', async () => {
+        await itemsDAO.insertOne(calendarItem({ title: 'Created' }));
+        const google = googleHoldingEarlierEvent({ updateEvent: 1 });
+
+        await applyAndPublishOperation(USER, updateOp(calendarItem({ title: 'Edited', updatedTs: secondsAgo(1) })), DEVICE);
+        await vi.waitFor(async () => expect(await failedOps()).toEqual(['Edited']));
+        expect(google.title).toBe('Created');
+        // The row is linked, and nothing claims that its state reached Google: the missed-push sweep can see it.
+        const relinked = await storedItem();
+        expect(relinked.calendarEventId).toBe(eventOfEarlierCreate);
+        expect(isMissedPush(relinked)).toBe(true);
+
+        await retryTheFailedPush();
+
+        expect(google.title).toBe('Edited');
+        expect(isMissedPush(await storedItem())).toBe(false);
+        expect(await failedOps()).toEqual([]);
+    });
+
+    it('of a row completed since: the event gets the done marker, also when that push needs a Retry', async () => {
+        await itemsDAO.insertOne(calendarItem({ title: 'Created' }));
+        const google = googleHoldingEarlierEvent({ updateEvent: 1 });
+
+        await applyAndPublishOperation(USER, updateOp(calendarItem({ title: 'Created', status: 'done', updatedTs: secondsAgo(1) })), DEVICE);
+        // A done row is not created on Google by its own op; the relink sweep or a re-pushed create finds the event.
+        await maybePushToGCal(
+            {
+                _id: 'op-create',
+                user: USER,
+                deviceId: 'device-1',
+                ts: secondsAgo(30),
+                entityType: 'item',
+                entityId: 'item-1',
+                opType: 'create',
+                snapshot: calendarItem(),
+            },
+            buildCalendarProvider,
+        );
+        expect((await storedItem()).calendarEventId).toBe(eventOfEarlierCreate);
+        expect(google.title).toBe('Created');
+
+        await maybePushToGCal(
+            {
+                _id: 'op-create',
+                user: USER,
+                deviceId: 'device-1',
+                ts: secondsAgo(30),
+                entityType: 'item',
+                entityId: 'item-1',
+                opType: 'create',
+                snapshot: calendarItem(),
+            },
+            buildCalendarProvider,
+        );
+
+        expect(google.title).toBe('✓ Created');
+        expect(google.isDeleted).toBe(false);
+    });
+
+    it('of a row trashed since: the event is deleted, also when the deletion needs a Retry', async () => {
+        await itemsDAO.insertOne(calendarItem({ title: 'Created', status: 'trash' }));
+        const google = googleHoldingEarlierEvent({ deleteEvent: 1 });
+        const createOfEarlierAttempt = {
+            _id: 'op-create',
+            user: USER,
+            deviceId: 'device-1',
+            ts: secondsAgo(30),
+            entityType: 'item' as const,
+            entityId: 'item-1',
+        };
+
+        await maybePushToGCal({ ...createOfEarlierAttempt, opType: 'create', snapshot: calendarItem() }, buildCalendarProvider);
+        expect(google.isDeleted).toBe(false);
+
+        await maybePushToGCal({ ...createOfEarlierAttempt, opType: 'create', snapshot: calendarItem() }, buildCalendarProvider);
+
+        expect(google.isDeleted).toBe(true);
+    });
+
+    it('of a row moved off the calendar since: the event is deleted and the link comes off, also when the deletion needs a Retry', async () => {
+        const { timeStart: _timeStart, timeEnd: _timeEnd, ...unscheduled } = calendarItem({ status: 'nextAction' });
+        await itemsDAO.insertOne(unscheduled);
+        const google = googleHoldingEarlierEvent({ deleteEvent: 1 });
+        const createOfEarlierAttempt = {
+            _id: 'op-create',
+            user: USER,
+            deviceId: 'device-1',
+            ts: secondsAgo(30),
+            entityType: 'item' as const,
+            entityId: 'item-1',
+        };
+
+        await maybePushToGCal({ ...createOfEarlierAttempt, opType: 'create', snapshot: calendarItem() }, buildCalendarProvider);
+        expect(google.isDeleted).toBe(false);
+        expect((await storedItem()).calendarEventId).toBe(eventOfEarlierCreate);
+
+        await maybePushToGCal({ ...createOfEarlierAttempt, opType: 'create', snapshot: calendarItem() }, buildCalendarProvider);
+
+        expect(google.isDeleted).toBe(true);
+        expect(await storedItem()).not.toHaveProperty('calendarEventId');
+    });
+});
+
+describe("a link stamp on a row already at the stamp's clock", () => {
+    // The strict stamp moves such a row 1 ms past the clock, and with it past the `lastPushedToGCalTs`
+    // the same stamp writes: the row reads as a missed push although Google holds exactly its state.
+    async function untilLinked(attemptsLeft = 100): Promise<ItemInterface> {
+        const row = await itemsDAO.findByOwnerAndId('item-1', USER);
+        if (row?.calendarEventId) return row;
+        if (attemptsLeft === 0) throw new Error('the link stamp never landed');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return untilLinked(attemptsLeft - 1);
+    }
+
+    it('costs at most one extra push: the next sweep re-sends the row, the one after finds nothing', async () => {
+        const createdAt = dayjs().startOf('second');
+        vi.useFakeTimers({ toFake: ['Date'], now: createdAt.toDate() });
+        onTestFinished(() => void vi.useRealTimers());
+        vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockResolvedValue({ eventId: EVENT_ID });
+        const updateEvent = vi.spyOn(GoogleCalendarProvider.prototype, 'updateEvent').mockResolvedValue(undefined);
+        const sweep = () => runMissedPushSweep({ userId: USER, integrationId: 'int-1', before: dayjs().toISOString() }, buildCalendarProvider);
+
+        await applyAndPublishOperation(USER, createOp(calendarItem({ title: 'Created', updatedTs: createdAt.toISOString() })), DEVICE);
+        // Not vi.waitFor: with a faked Date it advances the clock on every poll, and the row must stay level with it.
+        const linkedRow = await untilLinked();
+        expect(linkedRow.updatedTs).toBe(createdAt.add(1, 'millisecond').toISOString());
+
+        vi.setSystemTime(createdAt.add(1, 'minute').toDate());
+        const first = await sweep();
+        vi.setSystemTime(createdAt.add(2, 'minute').toDate());
+        const second = await sweep();
+
+        expect([first.repushedItems, second.repushedItems]).toEqual([1, 0]);
+        expect(updateEvent).toHaveBeenCalledTimes(1);
     });
 });
 

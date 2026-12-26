@@ -14,7 +14,7 @@ import { briefSourceHash } from '../lib/briefSource';
 import type { MyDB, StoredItem, StoredItemBrief } from '../types/MyDB';
 import { getClaudeAskById, getClaudeAsksByUser } from './claudeAskHelpers';
 import { getOrCreateDeviceId } from './deviceId';
-import { getItemBriefById, getItemBriefsByUser, putItemBrief } from './itemBriefHelpers';
+import { getItemBriefById, getItemBriefsByUser } from './itemBriefHelpers';
 import { clearBrief, setUserBrief } from './itemBriefMutations';
 import type { NextActionFilters } from './itemHelpers';
 import { getActiveNextActions, getItemsByUser, getOverdueItems, getUpcomingCalendarItems } from './itemHelpers';
@@ -87,7 +87,8 @@ async function seedDeclinedBrief(db: IDBPDatabase<MyDB>, item: StoredItem, origi
         createdTs: now,
         updatedTs: now,
     };
-    await putItemBrief(db, brief);
+    // No op on purpose: this stands in for a server-written brief arriving through a pull.
+    await db.put('itemBriefs', brief);
     return brief;
 }
 
@@ -190,7 +191,7 @@ export function mountDevTools(db: IDBPDatabase<MyDB>): void {
             }),
 
         // ── Sync controls ────────────────────────────────────────────────────
-        // Wait for any fire-and-forget flush that queueSyncOp kicked off, then flush any
+        // Wait for any fire-and-forget flush that a local write kicked off, then flush any
         // remaining ops. This guarantees ALL mutations are on the server when flush resolves.
         // Per owner, under that owner's session (inside the session gate): on a multi-account device
         // an unscoped flush can push while a sync pass has the cookie pivoted to the other account,

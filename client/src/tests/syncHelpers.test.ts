@@ -16,9 +16,9 @@ import dayjs from 'dayjs';
 import { BootstrapRequiredError, fetchBootstrap, fetchSyncOps, PUSH_BATCH_MAX, pushSyncOps, SessionUserMismatchError, SyncAuthError } from '#api/syncClient';
 import { removeAccountAndData } from '../db/accountHelpers';
 import { SYNC_APPLY_LOCK, SYNC_FLUSH_LOCK } from '../db/crossContextLock';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
 import { syncSingleUser } from '../db/multiUserSync';
 import {
-    __resetPushAttemptedForTests,
     bootstrapFromServer,
     bootstrapFromServerUnguarded,
     DEFAULT_FLUSH_LOCK_WAIT_MS,
@@ -26,8 +26,6 @@ import {
     flushSyncQueue,
     PULL_PAGE_SIZE,
     pullFromServer,
-    queueDeleteThenRemove,
-    queueSyncOp,
     setFlushLockWaitMs,
     setSessionGateTimeoutMs,
     waitForPendingFlush,
@@ -36,7 +34,7 @@ import {
 import { __resetUnconfirmedDeletesForTests, entityKey, isAwaitingDeleteEcho } from '../db/unconfirmedDeletes';
 import { _resetSyncFreshnessForTests, isVerifiedWithNetwork, subscribeToSyncFreshness } from '../lib/syncFreshness';
 // StoredPerson/Routine/WorkContext are still needed for the db.put() casts below
-import type { MyDB, StoredItem, StoredItemBrief, StoredPerson, StoredRoutine, StoredWorkContext, SyncOperation } from '../types/MyDB';
+import type { MyDB, StoredItem, StoredItemBrief, StoredPerson, StoredRoutine, StoredWorkContext } from '../types/MyDB';
 import { deferred } from './deferred';
 import { openTestDB, seedAccountOnDevice } from './openTestDB';
 
@@ -108,7 +106,6 @@ beforeEach(async () => {
 afterEach(() => {
     __resetUnconfirmedDeletesForTests();
     _resetSyncFreshnessForTests();
-    __resetPushAttemptedForTests();
     // clearAllMocks resets call history on vi.fn() instances while preserving their default
     // implementations (unlike restoreAllMocks which is for vi.spyOn() spies).
     vi.clearAllMocks();
@@ -312,24 +309,6 @@ describe('queueSyncOp — userId field', () => {
 // Ops queued under a userId that differs from the currently-active Better Auth session must
 // route through `syncSingleUser`, which pivots the cookie before flushing — otherwise the
 // server's misroute guard rejects the push with a 400.
-
-describe('queueDeleteThenRemove', () => {
-    // A pull applying between the two steps must see the queued delete — with the row already gone
-    // and no op queued, it would find nothing to hold a stale re-delivery back with.
-    it('queues the delete op before the row is removed', async () => {
-        vi.mocked(pushSyncOps).mockReturnValue(new Promise(() => {})); // keep the op in the queue
-        const queuedWhenRemoving: SyncOperation[][] = [];
-
-        await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'itemBrief', entityId: 'item-1', snapshot: null, userId: USER_ID }, async () => {
-            queuedWhenRemoving.push(await db.getAll('syncOperations'));
-        });
-
-        expect(queuedWhenRemoving).toHaveLength(1);
-        const [queued] = queuedWhenRemoving;
-        if (!queued) throw new Error('expected the row removal to run');
-        expect(queued.map((op) => `${op.opType}:${op.entityType}:${op.entityId}`)).toEqual(['delete:itemBrief:item-1']);
-    });
-});
 
 describe('queueSyncOp — collapse is keyed on (entityType, entityId), not entityId alone', () => {
     // A sidecar entity (itemBrief) borrows its parent item's id. Matching on the id alone let a

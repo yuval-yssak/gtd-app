@@ -1,8 +1,8 @@
 import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
 import type { MyDB, StoredReviewInbox } from '../types/MyDB';
-import { deleteReviewInboxById, getReviewInboxesByUser, putReviewInbox } from './reviewInboxHelpers';
-import { queueDeleteThenRemove, queueSyncOp } from './syncHelpers';
+import { commitLocalChange, rowCreated, rowRemoved, rowUpdated } from './localWrite';
+import { getReviewInboxesByUser } from './reviewInboxHelpers';
 
 function nowIso(): string {
     return dayjs().toISOString();
@@ -14,32 +14,20 @@ export async function createReviewInbox(db: IDBPDatabase<MyDB>, fields: NewRevie
     const now = nowIso();
     const { _id, ...rest } = fields;
     const reviewInbox: StoredReviewInbox = { ...rest, _id: _id ?? crypto.randomUUID(), createdTs: now, updatedTs: now };
-    await putReviewInbox(db, reviewInbox);
-    await queueSyncOp(db, { opType: 'create', entityType: 'reviewInbox', entityId: reviewInbox._id, snapshot: reviewInbox, userId: reviewInbox.userId });
+    await commitLocalChange(db, rowCreated('reviewInbox', reviewInbox));
     return reviewInbox;
 }
 
 export async function updateReviewInbox(db: IDBPDatabase<MyDB>, reviewInbox: StoredReviewInbox): Promise<StoredReviewInbox> {
     const updated: StoredReviewInbox = { ...reviewInbox, updatedTs: nowIso() };
-    await putReviewInbox(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'reviewInbox', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('reviewInbox', updated));
     return updated;
 }
 
 export async function removeReviewInbox(db: IDBPDatabase<MyDB>, reviewInboxId: string): Promise<void> {
     // Read the owning userId before delete so the queued delete op is scoped to the right account.
     const existing = await db.get('reviewInboxes', reviewInboxId);
-    await queueDeleteThenRemove(
-        db,
-        {
-            opType: 'delete',
-            entityType: 'reviewInbox',
-            entityId: reviewInboxId,
-            snapshot: null,
-            ...(existing?.userId ? { userId: existing.userId } : {}),
-        },
-        () => deleteReviewInboxById(db, reviewInboxId),
-    );
+    await commitLocalChange(db, rowRemoved('reviewInbox', reviewInboxId, existing?.userId));
 }
 
 /** Persists a new checklist ordering: every row whose position moved gets an update op. */

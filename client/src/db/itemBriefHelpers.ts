@@ -14,11 +14,3 @@ export async function getItemBriefsAcrossUsers(db: IDBPDatabase<MyDB>, userIds: 
 export async function getItemBriefById(db: IDBPDatabase<MyDB>, itemId: string): Promise<StoredItemBrief | undefined> {
     return db.get('itemBriefs', itemId);
 }
-
-export async function putItemBrief(db: IDBPDatabase<MyDB>, brief: StoredItemBrief): Promise<void> {
-    await db.put('itemBriefs', brief);
-}
-
-export async function deleteItemBriefById(db: IDBPDatabase<MyDB>, itemId: string): Promise<void> {
-    await db.delete('itemBriefs', itemId);
-}

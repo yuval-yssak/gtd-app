@@ -1,6 +1,8 @@
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { queueSyncOp, waitForPendingFlush } from '../db/syncHelpers';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
+import { waitForPendingFlush } from '../db/syncHelpers';
+import { subscribeToSyncFreshness } from '../lib/syncFreshness';
 import type { MyDB, StoredItem, StoredRsvpOpPayload } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -99,6 +101,61 @@ describe('queueSyncOp coalescing', () => {
 
         const ops = await db.getAll('syncOperations');
         expect(ops).toHaveLength(2);
+    });
+});
+
+// Pinned before the queue rules moved into the atomic local-write helper (db/localWrite.ts).
+describe('queueSyncOp — what a collapse keeps and announces', () => {
+    const queuedAtOf = async () => (await db.getAll('syncOperations')).map((op) => op.queuedAt);
+
+    function countQueueAnnouncements() {
+        const listener = vi.fn();
+        const unsubscribe = subscribeToSyncFreshness(listener);
+        return { listener, unsubscribe };
+    }
+
+    it('an update folded into a pending create keeps the create at its place in the queue: same queuedAt, still ahead of later ops', async () => {
+        await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: 'item-first', snapshot: makeItem('item-first') });
+        const [createdAt] = await queuedAtOf();
+        // A later millisecond, so the order below is decided by queuedAt and not by a tie.
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: 'item-second', snapshot: makeItem('item-second') });
+
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: 'item-first', snapshot: { ...makeItem('item-first'), title: 'Edited' } });
+
+        const ops = (await db.getAll('syncOperations')).toSorted((a, b) => a.queuedAt.localeCompare(b.queuedAt));
+        expect(ops.map((op) => `${op.opType}:${op.entityId}`)).toEqual(['create:item-first', 'create:item-second']);
+        expect(ops[0]?.queuedAt).toBe(createdAt);
+        expect((ops[0]?.snapshot as StoredItem | null)?.title).toBe('Edited');
+    });
+
+    it('announces a queued op, but not an update that folded into a create nor a delete that annihilated one', async () => {
+        const { listener, unsubscribe } = countQueueAnnouncements();
+
+        await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: 'item-a', snapshot: makeItem('item-a') });
+        const afterCreate = listener.mock.calls.length;
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: 'item-a', snapshot: { ...makeItem('item-a'), title: 'Edited' } });
+        const afterFoldedUpdate = listener.mock.calls.length;
+        await queueSyncOp(db, { opType: 'delete', entityType: 'item', entityId: 'item-a', snapshot: null });
+        const afterAnnihilation = listener.mock.calls.length;
+        unsubscribe();
+
+        // No device id in this file's database, so no flush runs and only the queueing itself can announce.
+        expect(afterCreate).toBe(1);
+        expect(afterFoldedUpdate).toBe(afterCreate);
+        expect(afterAnnihilation).toBe(afterCreate);
+        expect(await db.getAll('syncOperations')).toEqual([]);
+    });
+
+    it('a delete replaces several queued updates of its entity and leaves other entities alone', async () => {
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: 'item-a', snapshot: makeItem('item-a') });
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: 'item-b', snapshot: makeItem('item-b') });
+        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: 'item-a', snapshot: { ...makeItem('item-a'), title: 'Again' } });
+
+        await queueSyncOp(db, { opType: 'delete', entityType: 'item', entityId: 'item-a', snapshot: null });
+
+        const ops = await db.getAll('syncOperations');
+        expect(ops.map((op) => `${op.opType}:${op.entityId}`).toSorted()).toEqual(['delete:item-a', 'update:item-b']);
     });
 });
 

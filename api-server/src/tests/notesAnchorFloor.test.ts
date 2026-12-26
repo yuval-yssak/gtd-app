@@ -1,9 +1,8 @@
 /**
- * The build after this one stores `notesEditedTs` on items and routines (the time `notes` last
- * changed locally). This build is the floor a deploy can be rolled back to: it must take rows and
- * op snapshots that carry the field without refusing a push or an API edit, and it must never keep
- * a value it cannot maintain — a stale anchor would, after rolling forward again, let older Google
- * notes beat a newer local edit.
+ * `notesEditedTs` (the time `notes` last changed locally) across every path a row or a snapshot
+ * takes. This file exists under the same name in the rollback-floor build, which accepts the field
+ * and drops it everywhere; this build maintains it. What both promise: no path refuses a row or a
+ * snapshot that carries it, no value handed in from outside is kept, and no device receives it.
  */
 import { randomUUID } from 'node:crypto';
 import dayjs from 'dayjs';
@@ -34,7 +33,7 @@ const ANCHOR = '2026-01-01T00:00:00.000Z';
 const STORED_TS = '2026-02-01T00:00:00.000Z';
 const DEVICE_ID = 'floor-device';
 
-/** A row as the next build stores it: the interface of this build plus the anchor. */
+/** Spelled out so the file reads the same as its rollback-floor twin, whose interfaces lack the field. */
 type WithAnchor<T> = T & { notesEditedTs?: string };
 
 interface Caller {
@@ -137,17 +136,18 @@ describe('a pushed snapshot that carries notesEditedTs', () => {
         expect((await opSnapshots()).filter((snapshot) => snapshot && 'notesEditedTs' in snapshot)).toEqual([]);
     });
 
-    it('drops the anchor a stored row held: the pushed notes are newer than anything it recorded', async () => {
+    it('moves the stored anchor to the time of a pushed notes edit, whatever value the snapshot carried', async () => {
         const caller = await newCaller();
         const stored = anchoredItem(caller.userId);
         await itemsDAO.insertOne(stored);
-        const { notesEditedTs: _anchor, ...edited } = { ...stored, notes: 'edited on a device', updatedTs: dayjs().toISOString() };
+        const edited = { ...stored, notes: 'edited on a device', updatedTs: dayjs().toISOString(), notesEditedTs: '2020-01-01T00:00:00.000Z' };
 
         const res = await pushOps(caller, [{ entityType: 'item', row: edited }]);
 
         expect(res.status).toBe(200);
-        expect(await storedItem(stored._id ?? '')).toMatchObject({ notes: 'edited on a device' });
-        expect(await storedItem(stored._id ?? '')).not.toHaveProperty('notesEditedTs');
+        const row = await storedItem(stored._id ?? '');
+        expect(row).toMatchObject({ notes: 'edited on a device' });
+        expect(row?.notesEditedTs).toBe(row?.updatedTs);
     });
 });
 
@@ -204,7 +204,7 @@ describe('rows and op snapshots stored with notesEditedTs', () => {
         expect(ops[0]?.detachedCalendar).not.toHaveProperty('notesEditedTs');
     });
 
-    it('an item edit through /v1 succeeds and leaves no anchor on the row', async () => {
+    it('an item notes edit through /v1 succeeds and moves the anchor to the edit', async () => {
         const caller = await newCaller();
         const stored = anchoredItem(caller.userId);
         await itemsDAO.insertOne(stored);
@@ -212,11 +212,12 @@ describe('rows and op snapshots stored with notesEditedTs', () => {
         const res = await v1Patch(caller, `items/${stored._id}`, { notes: 'edited through the API' });
 
         expect(res.status).toBe(200);
-        expect(await storedItem(stored._id ?? '')).toMatchObject({ notes: 'edited through the API' });
-        expect(await storedItem(stored._id ?? '')).not.toHaveProperty('notesEditedTs');
+        const row = await storedItem(stored._id ?? '');
+        expect(row).toMatchObject({ notes: 'edited through the API' });
+        expect(row?.notesEditedTs).toBe(row?.updatedTs);
     });
 
-    it('a routine edit through /v1 succeeds and leaves no anchor on the row', async () => {
+    it('a routine edit through /v1 that leaves the notes alone succeeds and keeps the anchor', async () => {
         const caller = await newCaller();
         const stored = anchoredRoutine(caller.userId);
         await routinesDAO.insertOne(stored);
@@ -224,11 +225,27 @@ describe('rows and op snapshots stored with notesEditedTs', () => {
         const res = await v1Patch(caller, `routines/${stored._id}`, { title: 'Renamed through the API' });
 
         expect(res.status).toBe(200);
-        expect(await storedRoutine(stored._id)).toMatchObject({ title: 'Renamed through the API' });
-        expect(await storedRoutine(stored._id)).not.toHaveProperty('notesEditedTs');
+        expect(await storedRoutine(stored._id)).toMatchObject({ title: 'Renamed through the API', notesEditedTs: ANCHOR });
     });
 
-    it('a move to another account drops the anchor: the move may change the notes too', async () => {
+    it('a stamped server write keeps the anchor: notes that came from Google are not a local edit', async () => {
+        const caller = await newCaller();
+        const stored = anchoredItem(caller.userId);
+        await itemsDAO.insertOne(stored);
+
+        const written = await writeStamped(itemsDAO, {
+            filter: { _id: stored._id ?? '', user: caller.userId },
+            set: { notes: 'notes from Google' },
+            clock: dayjs().toISOString(),
+        });
+
+        expect(written).toMatchObject({ notes: 'notes from Google', notesEditedTs: ANCHOR });
+    });
+
+    it.each([
+        ['changes the notes', 'after'],
+        ['leaves the notes alone', 'before'],
+    ])('a move to another account that %s leaves no anchor: under its new owner the row is new', async (_case, notes) => {
         const entityId = randomUUID();
         const stored: WithAnchor<ItemInterface> = {
             _id: entityId,
@@ -249,28 +266,13 @@ describe('rows and op snapshots stored with notesEditedTs', () => {
             fromUserId: 'move-source',
             toUserId: 'move-target',
             preMoveSnapshot: stored,
-            newSnapshot: { ...stored, user: 'move-target', notes: 'after', updatedTs: now },
+            newSnapshot: { ...stored, user: 'move-target', notes, updatedTs: now },
             deviceId: DEVICE_ID,
             now,
         });
 
         const moved = await itemsDAO.findOne({ _id: entityId });
-        expect(moved).toMatchObject({ user: 'move-target', notes: 'after' });
+        expect(moved).toMatchObject({ user: 'move-target', notes, updatedTs: now });
         expect(moved).not.toHaveProperty('notesEditedTs');
-    });
-
-    it('a stamped server write drops the anchor, whatever it changes', async () => {
-        const caller = await newCaller();
-        const stored = anchoredItem(caller.userId);
-        await itemsDAO.insertOne(stored);
-
-        const written = await writeStamped(itemsDAO, {
-            filter: { _id: stored._id ?? '', user: caller.userId },
-            set: { notes: 'notes from Google' },
-            clock: dayjs().toISOString(),
-        });
-
-        expect(written).toMatchObject({ notes: 'notes from Google' });
-        expect(written).not.toHaveProperty('notesEditedTs');
     });
 });

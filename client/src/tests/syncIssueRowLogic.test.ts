@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SyncIssue } from '../api/syncApi';
-import { syncIssueRowText } from '../components/syncIssueRowLogic';
+import { collapseRepeatedPushes, syncIssueRowText } from '../components/syncIssueRowLogic';
 import type { EntityType } from '../types/MyDB';
 
 function makeIssue(overrides: Partial<SyncIssue> = {}): SyncIssue {
@@ -87,5 +87,39 @@ describe('syncIssueRowText — detail gate', () => {
         expect(syncIssueRowText(makeIssue({ retryable: true, failureDetail: detail })).showDetail).toBe(true);
         expect(syncIssueRowText(makeIssue({ retryable: false, failureDetail: detail })).showDetail).toBe(false);
         expect(syncIssueRowText(makeIssue({ retryable: true })).showDetail).toBe(false); // no detail to show
+    });
+});
+
+describe('collapseRepeatedPushes — one push the server received twice is one row', () => {
+    const SNAPSHOT_TS = '2026-08-15T14:00:00.000Z';
+    const pushedTwice = (id: string, overrides: Partial<SyncIssue> = {}) => makeIssue({ _id: id, snapshotUpdatedTs: SNAPSHOT_TS, ...overrides });
+    const opIdsPerRow = (issues: SyncIssue[]) => collapseRepeatedPushes(issues).map((row) => row.opIds);
+
+    it('folds ops that share entity, op type, reason and snapshot updatedTs, keeping the first as the row shown', () => {
+        const rows = collapseRepeatedPushes([pushedTwice('op-1'), pushedTwice('op-2'), pushedTwice('op-3')]);
+
+        expect(rows).toEqual([{ issue: pushedTwice('op-1'), opIds: ['op-1', 'op-2', 'op-3'] }]);
+    });
+
+    it('keeps the order of the rows as the server sent them', () => {
+        const other = makeIssue({ _id: 'op-x', entityId: 'item-2' });
+
+        expect(opIdsPerRow([pushedTwice('op-1'), other, pushedTwice('op-2')])).toEqual([['op-1', 'op-2'], ['op-x']]);
+    });
+
+    it.each([
+        ['entity', { entityId: 'item-2' }],
+        ['entity type', { entityType: 'routine' }],
+        ['op type', { opType: 'create' }],
+        ['reason', { failureReason: 'entity_conflict' }],
+        ['snapshot updatedTs', { snapshotUpdatedTs: '2026-08-15T15:00:00.000Z' }],
+    ] satisfies [string, Partial<SyncIssue>][])('keeps ops apart that differ in %s', (_what, difference) => {
+        expect(opIdsPerRow([pushedTwice('op-1'), pushedTwice('op-2', difference)])).toEqual([['op-1'], ['op-2']]);
+    });
+
+    it('never folds ops whose snapshot time is unknown: two RSVPs or deletes are two actions, and an older server does not say', () => {
+        const rsvp = (id: string) => makeIssue({ _id: id, opType: 'rsvp' });
+
+        expect(opIdsPerRow([rsvp('op-1'), rsvp('op-2')])).toEqual([['op-1'], ['op-2']]);
     });
 });

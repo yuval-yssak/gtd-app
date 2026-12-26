@@ -6,8 +6,11 @@ import calendarIntegrationsDAO from '../dataAccess/calendarIntegrationsDAO.js';
 import calendarSyncConfigsDAO from '../dataAccess/calendarSyncConfigsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import operationsDAO from '../dataAccess/operationsDAO.js';
+import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
+import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import { applyAndPublishOperations } from '../lib/applyOperation.js';
 import * as calendarPushback from '../lib/calendarPushback.js';
+import { publishRsvpWrite } from '../lib/rsvpReplay.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import type { CalendarIntegrationInterface, CalendarSyncConfigInterface, ItemInterface } from '../types/entities.js';
 
@@ -28,6 +31,8 @@ beforeEach(async () => {
         db.collection('operations').deleteMany({}),
         db.collection('calendarIntegrations').deleteMany({}),
         db.collection('calendarSyncConfigs').deleteMany({}),
+        db.collection('webhookSubscriptions').deleteMany({}),
+        db.collection('webhookDeliveries').deleteMany({}),
     ]);
     vi.restoreAllMocks();
     // Calendar TZ lookup is unrelated to the RSVP path but cached in resolvePushContext, mock to
@@ -240,6 +245,75 @@ describe('rsvp opType replay via /sync/push', () => {
         expect(persisted?.syncFailed).toBeUndefined();
         const stored = await itemsDAO.findByOwnerAndId('item-rsvp-1', USER_ID);
         expect(stored?.responseStatus).toBe('accepted');
+    });
+});
+
+describe('an rsvp replay is a change every device must see', () => {
+    /** The snapshot ops the server recorded for the item — the rsvp op itself carries no snapshot. */
+    async function recordedSnapshots(itemId: string) {
+        const ops = await operationsDAO.findArray({ user: USER_ID, entityId: itemId, opType: 'update' }, { sort: { ts: 1 } });
+        return ops.map((op) => ({ deviceId: op.deviceId, snapshot: op.snapshot }));
+    }
+
+    it('records an update op holding the stored row once Google accepted the response', async () => {
+        await seedAll();
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        const updateSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'updateEvent');
+
+        await pushRsvpOp('item-rsvp-1', 'accepted');
+
+        const stored = await itemsDAO.findByOwnerAndId('item-rsvp-1', USER_ID);
+        expect(stored?.responseStatus).toBe('accepted');
+        expect(await recordedSnapshots('item-rsvp-1')).toEqual([{ deviceId: 'server', snapshot: stored }]);
+        // Google already holds the response: the snapshot op must not be pushed back to it.
+        expect(updateSpy).not.toHaveBeenCalled();
+    });
+
+    it('records an update op holding the stored row when a terminal failure reverts the response', async () => {
+        await seedAll(undefined, { responseStatus: 'accepted' });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockRejectedValue(Object.assign(new Error('Not Found'), { code: 404 }));
+        // The optimistic local change reached the server through an update op before the rsvp op.
+        await itemsDAO.updateOne({ _id: 'item-rsvp-1' }, { $set: { responseStatus: 'tentative' } });
+
+        await pushRsvpOp('item-rsvp-1', 'declined');
+
+        const stored = await itemsDAO.findByOwnerAndId('item-rsvp-1', USER_ID);
+        expect(stored?.responseStatus).toBe('tentative');
+        expect(await recordedSnapshots('item-rsvp-1')).toEqual([{ deviceId: 'server', snapshot: stored }]);
+    });
+
+    // An RSVP is not a completion: its snapshot op exists for devices. The row can be `done` by
+    // the time the response is stored (completed while Google was being told), and a webhook
+    // consumer must not be told a second time that the item was completed.
+    it('fires no item.completed webhook when the stored row is done', async () => {
+        const { item } = await seedAll(undefined, { status: 'done' });
+        await webhookSubscriptionsDAO.insertOne({
+            _id: 'sub-completed',
+            user: USER_ID,
+            url: 'https://hooks.example/in',
+            events: ['item.completed'],
+            secret: 'test-secret',
+            createdTs: '2026-05-01T00:00:00.000Z',
+        });
+
+        await publishRsvpWrite(USER_ID, item);
+
+        expect(await recordedSnapshots('item-rsvp-1')).toHaveLength(1);
+        // The enqueue is fire-and-forget; give one that was (wrongly) started time to land.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(await webhookDeliveriesDAO.findArray({ user: USER_ID })).toEqual([]);
+    });
+
+    it('records nothing when the replay changed nothing', async () => {
+        await seedAll();
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockRejectedValue(new Error('invalid_grant'));
+
+        await pushRsvpOp('item-rsvp-1', 'accepted');
+
+        expect(await recordedSnapshots('item-rsvp-1')).toEqual([]);
     });
 });
 

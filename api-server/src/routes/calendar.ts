@@ -43,7 +43,8 @@ import { revokeGoogleGrant } from '../lib/googleTokenRevoke.js';
 import { toInstant } from '../lib/isoInstant.js';
 import { htmlToMarkdown, markdownToHtml } from '../lib/markdownHtml.js';
 import { isDuplicateKeyError } from '../lib/mongoErrors.js';
-import { rowChangeBetween, type StampedWrite, stampedUpdatePipeline, writeManyStamped, writeStamped } from '../lib/monotonicStamp.js';
+import { rowChangeBetween, type StampedChange, type StampedWrite, stampedUpdatePipeline, writeManyStamped, writeStamped } from '../lib/monotonicStamp.js';
+import { localNotesAnchor } from '../lib/notesAnchor.js';
 import { recordOperation } from '../lib/operationHelpers.js';
 import { exceptionsWithinSeries, withoutExceptionsPastSeriesEnd } from '../lib/routineExceptionPrune.js';
 import { type RoutineException, rebaseRoutineExceptions } from '../lib/routineExceptionRebase.js';
@@ -57,6 +58,8 @@ import {
 import { addUntilToRrule } from '../lib/routineSplitUtils.js';
 import { extractUntilFromRrule } from '../lib/rruleHelpers.js';
 import { applyRsvpToAttendees, resolveSyncConfigForItem } from '../lib/rsvpHelpers.js';
+import { publishRsvpWrite } from '../lib/rsvpReplay.js';
+import { rowForDevice } from '../lib/serverOnlyFields.js';
 import { SharedRuns } from '../lib/sharedRuns.js';
 import { type ChainProvider, type ChainTerminal, type RoutineChainResolver, resolveSplitChainTerminal } from '../lib/splitChainResolution.js';
 import { notifyUserViaSse } from '../lib/sseConnections.js';
@@ -533,8 +536,11 @@ async function rewriteMarkersToLiveIntegration(userId: string, filter: StaleMark
     if (!hasAtLeastOne(staleItems) && !hasAtLeastOne(staleRoutines)) {
         return;
     }
-    const repoint = stampedUpdatePipeline<CalendarLinkedRow>({ set: { lastKnownCalendarIntegrationId: liveIntegrationId }, clock: dayjs().toISOString() });
-    await Promise.all([itemsDAO.updateMany(filter, repoint), routinesDAO.updateMany(filter, repoint)]);
+    const repoint: StampedChange<CalendarLinkedRow> = { set: { lastKnownCalendarIntegrationId: liveIntegrationId }, clock: dayjs().toISOString() };
+    await Promise.all([
+        itemsDAO.updateMany(filter, stampedUpdatePipeline(repoint, itemsDAO)),
+        routinesDAO.updateMany(filter, stampedUpdatePipeline(repoint, routinesDAO)),
+    ]);
     await recordRepairOpsForOrphans(userId, staleItems, staleRoutines);
 }
 
@@ -785,7 +791,7 @@ calendarRoutes.get('/all-sync-configs', authenticateRequest, async (c) => {
  *
  * Both passes share the `$set: { updatedTs }` bump so sync picks up the change.
  */
-type CalendarLinkDAO = { updateMany: (filter: object, update: object) => Promise<unknown> };
+type CalendarLinkDAO = { COLLECTION_NAME: string; updateMany: (filter: object, update: object) => Promise<unknown> };
 
 /** The calendar-link fields items and routines share — what the disconnect and reconnect writers move. */
 type CalendarLinkedRow = Pick<
@@ -807,24 +813,27 @@ async function renameOrUnsetCalendarLinkFields(dao: CalendarLinkDAO, baseFilter:
 async function renameCalendarLinkFieldsToLastKnown(dao: CalendarLinkDAO, baseFilter: object, now: string, accountEmail?: string): Promise<void> {
     await dao.updateMany(
         { ...baseFilter, calendarEventId: { $exists: true } },
-        stampedUpdatePipeline<CalendarLinkedRow>({
-            rename: {
-                calendarEventId: 'lastKnownCalendarEventId',
-                calendarIntegrationId: 'lastKnownCalendarIntegrationId',
-                calendarSyncConfigId: 'lastKnownCalendarSyncConfigId',
+        stampedUpdatePipeline<CalendarLinkedRow>(
+            {
+                rename: {
+                    calendarEventId: 'lastKnownCalendarEventId',
+                    calendarIntegrationId: 'lastKnownCalendarIntegrationId',
+                    calendarSyncConfigId: 'lastKnownCalendarSyncConfigId',
+                },
+                // Stamp the origin account so a later reconnect can tell same-account (rewrite markers) from
+                // a different-account one (wipe them). Lowercased to match the integration's stored form.
+                set: accountEmail ? { lastKnownCalendarAccountEmail: accountEmail.toLowerCase() } : {},
+                clock: now,
             },
-            // Stamp the origin account so a later reconnect can tell same-account (rewrite markers) from
-            // a different-account one (wipe them). Lowercased to match the integration's stored form.
-            set: accountEmail ? { lastKnownCalendarAccountEmail: accountEmail.toLowerCase() } : {},
-            clock: now,
-        }),
+            dao,
+        ),
     );
 }
 
 async function unsetUnpushedCalendarLinkFields(dao: CalendarLinkDAO, baseFilter: object, now: string): Promise<void> {
     await dao.updateMany(
         { ...baseFilter, calendarEventId: { $exists: false } },
-        stampedUpdatePipeline<CalendarLinkedRow>({ unset: ['calendarIntegrationId', 'calendarSyncConfigId'], clock: now }),
+        stampedUpdatePipeline<CalendarLinkedRow>({ unset: ['calendarIntegrationId', 'calendarSyncConfigId'], clock: now }, dao),
     );
 }
 
@@ -3891,7 +3900,7 @@ async function updateRoutineFromGCal(existing: RoutineInterface, event: GCalEven
 
     // Determine notes update independently of structural fields.
     // For routines, GCal description maps to template.notes (not a top-level notes field).
-    const notesUpdate = resolveInboundNotes(event.description, existing.lastSyncedNotes, event.updated, existing.updatedTs);
+    const notesUpdate = resolveInboundNotes(event.description, existing.lastSyncedNotes, event.updated, localNotesAnchor(existing));
 
     // Gate structural changes on `lastSyncedFromGCalTs` (the GCal-side anchor of the last applied
     // master payload), NOT `updatedTs`. Local-only writes and no-op exception churn bump `updatedTs`
@@ -4219,7 +4228,8 @@ export function resolveInboundNotes(
     gcalDescription: string | undefined,
     lastSyncedNotes: string | undefined,
     gcalUpdated: string,
-    localUpdatedTs: string,
+    /** When the local notes were last edited: `localNotesAnchor(row)`, not the row's `updatedTs`. */
+    localNotesEditedTs: string,
 ): { notes: string; lastSyncedNotes: string } | null {
     // Normalize: treat undefined as empty string for comparison purposes,
     // so that a deleted GCal description (undefined) is detected as a change
@@ -4232,7 +4242,7 @@ export function resolveInboundNotes(
     }
     // GCal changed its description. Last-write-wins on timestamp, with same-second going to GCal
     // (see isGCalAtLeastAsRecent for the rationale).
-    if (isGCalAtLeastAsRecent(gcalUpdated, localUpdatedTs)) {
+    if (isGCalAtLeastAsRecent(gcalUpdated, localNotesEditedTs)) {
         return {
             notes: effectiveDescription ? htmlToMarkdown(effectiveDescription) : '',
             lastSyncedNotes: effectiveDescription,
@@ -4368,8 +4378,8 @@ async function applyGCalOwnedRoutineDeltaOnly(existing: RoutineInterface, event:
     // lock out a future structural event. `event.updated` (seconds-truncated) can be OLDER than the
     // routine's `updatedTs` on other devices — fanning out a backwards `updatedTs` made their `<=`
     // LWW gates reject the op, leaving those devices permanently divergent on the GCal-owned fields.
-    // Notes-LWW (`resolveInboundNotes`) and the gone-master guard now see this write as a local
-    // touch at ctx.now — the same window any local edit would open.
+    // Notes-LWW (`resolveInboundNotes`) is unaffected: it compares the notes anchor, which a stamped
+    // write pins where the row stood. The gone-master guard sees this write as a local touch at ctx.now.
     const updated = await writeStamped(routinesDAO, {
         filter: { _id: routineId, user: ctx.userId },
         set: pickGCalOwnedRoutineFields(event),
@@ -4760,7 +4770,7 @@ async function updateExistingCalendarItem(existing: ItemInterface, event: Calend
     }
 
     // Determine notes update independently of structural fields (title/time).
-    const notesUpdate = resolveInboundNotes(event.description, existing.lastSyncedNotes, event.updated, existing.updatedTs);
+    const notesUpdate = resolveInboundNotes(event.description, existing.lastSyncedNotes, event.updated, localNotesAnchor(existing));
 
     // Structural-newer guard compares against `lastSyncedFromGCalTs` (the GCal-side anchor of the
     // last applied payload), not `updatedTs` — local-only writes (e.g. trash-on-disconnect) bump
@@ -4788,6 +4798,8 @@ async function updateExistingCalendarItem(existing: ItemInterface, event: Calend
     // identical-snapshot op that would fan out a web push. This is the primary fix for the staging
     // notification storm (see hasStructuralDelta). Only reachable when structurallyNewer is the
     // sole trigger; notes/owned deltas fall through to the real merge below.
+    // `lastSyncedFromGCalTs` is a server-only field (lib/serverOnlyFields.ts): no stamp and no op is
+    // the right treatment, not an omission — nothing a device should see has changed.
     if (structurallyNewer && !notesUpdate && !gcalOwnedChanged && !hasStructuralDelta(existing, event, incomingTitle)) {
         console.log(
             `[debug-gcal-sync][server] updateExistingCalendarItem content-noop — advancing anchor only | eventId=${event.id} eventUpdated=${event.updated}`,
@@ -5791,11 +5803,12 @@ const EXCEPTION_WRITE_ATTEMPTS = 3;
  * from it erased any edit that landed in between and moved `updatedTs` back to the pre-edit value,
  * which every device that had pulled the edit then rejected for good.
  *
- * `updatedTs` is deliberately left alone: exception writes are sync bookkeeping, not user/app edits,
- * and `resolveInboundNotes` / the gone-master guard compare it with Google's time — a bump would
- * make the routine look locally newer and reject newer notes from Google. Devices still receive
- * the change: the op is delivered by its own `ts`, and a snapshot with an unchanged `updatedTs`
- * ties with the device's row, which the incoming snapshot wins.
+ * Stamped like every other change a device must see: `routineExceptions` is replicated, and a
+ * change that left `updatedTs` alone was invisible to an `(id, updatedTs)` comparison. The stamp
+ * does not make the routine's notes look newer than Google's — `resolveInboundNotes` compares the
+ * notes anchor, which the stamped write pins where the row stood (`lib/notesAnchor.ts`). The
+ * gone-master guard does compare `updatedTs`, but only on a disconnected routine, whose disconnect
+ * rename stamped it later than any exception write could.
  */
 async function writeReconciledExceptions(reconcile: ReconciledExceptions, ctx: SyncContext): Promise<RoutineInterface | null> {
     for (const _attempt of Array.from({ length: EXCEPTION_WRITE_ATTEMPTS })) {
@@ -5827,10 +5840,11 @@ async function attemptExceptionWrite({ routine, reconciled }: ReconciledExceptio
         return NOTHING_TO_WRITE;
     }
     // Only while the row still stands as just read, so the rebase above is never applied to a list it did not see.
-    const written = await routinesDAO.findOneAndUpdate(
-        { _id: routine._id, user: ctx.userId, updatedTs: stored.updatedTs, routineExceptions: stored.routineExceptions ?? { $exists: false } },
-        { $set: { routineExceptions: next } },
-    );
+    const written = await writeStamped(routinesDAO, {
+        filter: { _id: routine._id, user: ctx.userId, updatedTs: stored.updatedTs, routineExceptions: stored.routineExceptions ?? { $exists: false } },
+        set: { routineExceptions: next },
+        clock: ctx.now,
+    });
     return written ? { isSettled: true, written } : { isSettled: false };
 }
 
@@ -5966,8 +5980,9 @@ calendarRoutes.post('/items/:itemId/rsvp', authenticateRequest, async (c) => {
         },
         now,
     });
+    await publishRsvpWrite(userId, updated);
 
-    return c.json(updated);
+    return c.json(rowForDevice(updated));
 });
 
 // ── Webhook watch management ─────────────────────────────────────────────────

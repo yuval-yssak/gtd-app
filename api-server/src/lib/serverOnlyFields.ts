@@ -1,30 +1,47 @@
-import type { EntitySnapshot, OperationInterface } from '../types/entities.js';
+import type { EntitySnapshot, EntityType, OperationInterface } from '../types/entities.js';
 
 /**
- * `notesEditedTs` — when a row's notes last changed locally — is written by the build AFTER this
- * one. This build is the floor that build can be rolled back to, so it has to live with rows and
- * op snapshots that carry the field, without being able to maintain it:
+ * The fields of a synced row that are the server's own bookkeeping. A write that changes nothing
+ * else is NOT a change a device should see: it leaves `updatedTs` alone and records no op, so an
+ * `(id, updatedTs)` comparison of server and device never reports it as drift — and a device's
+ * copy of one of these fields is never evidence of anything.
  *
- * - the op schemas accept it (a strict schema that refused it would 400 every push, /v1 edit and
- *   MCP edit that touches such a row);
- * - nothing this build writes keeps it: an applied snapshot loses it here, and a stamped server
- *   write unsets it (`lib/monotonicStamp.ts`). A row without the field is compared by `updatedTs`,
- *   which is safe; a row that kept an anchor older than a notes change this build made would,
- *   after rolling forward, let older Google notes beat that change;
- * - no device receives it.
+ * Every other field is replicated: a server write that changes one goes through
+ * `lib/monotonicStamp.ts` and records an op from the stored row. `tests/syncedRowWrites.test.ts`
+ * holds the inventory of every write to the seven synced collections and fails on a new one that
+ * is not classified.
  */
-export const NOTES_ANCHOR_FIELD = 'notesEditedTs';
+export const SERVER_ONLY_FIELDS = {
+    item: ['lastPushedToGCalTs', 'lastSyncedFromGCalTs', 'lastSyncedNotes', 'notesEditedTs', 'briefStale', 'contentHash'],
+    routine: ['lastPushedToGCalTs', 'lastSyncedFromGCalTs', 'lastSyncedNotes', 'notesEditedTs'],
+    person: [],
+    workContext: [],
+    reviewInbox: [],
+    itemBrief: [],
+    claudeAsk: [],
+} as const satisfies Record<EntityType, readonly string[]>;
 
-/** The row without the notes anchor. Rows of every synced collection pass through; only items and routines can carry it. */
+/**
+ * Server-only fields that are also removed from everything sent to a device. The older ones above
+ * still travel in snapshots (devices echo them back, and the op schemas accept them); a field
+ * added from now on starts here, because a device that holds a field the PREVIOUS server build
+ * does not know would have its pushes refused by that build's strict op schema after a rollback.
+ */
+const DEVICE_HIDDEN_FIELDS: ReadonlySet<string> = new Set(['notesEditedTs']);
+
+/** The row as a device may hold it. Rows of every synced collection pass through; only items and routines carry a hidden field today. */
 export function rowForDevice<T extends object>(row: T): T {
-    // Cast: dropping a key by name cannot be typed against an open T, and the field is on no interface of this build.
-    return Object.fromEntries(Object.entries(row).filter(([field]) => field !== NOTES_ANCHOR_FIELD)) as T;
+    // Cast: dropping keys by name cannot be typed against an open T; every hidden field is optional on its interface.
+    return Object.fromEntries(Object.entries(row).filter(([field]) => !DEVICE_HIDDEN_FIELDS.has(field))) as T;
 }
 
-/** A snapshot about to be applied and logged: whatever anchor it carries — a client's, or the stored row's — is dropped. */
+/**
+ * A snapshot entering the apply pipeline, without whatever anchor it carries: a client's value is
+ * never trusted, and the apply decides the anchor from the stored row (`lib/notesAnchor.ts`).
+ */
 export const withoutNotesAnchor = (snapshot: EntitySnapshot): EntitySnapshot => rowForDevice(snapshot);
 
-/** The op as a device may pull it: its snapshot, and the pre-detach row the apply leaves on it, without the anchor. */
+/** The op as a device may pull it: its snapshot, and the pre-detach row the apply leaves on it, without the hidden fields. */
 export function opForDevice<T extends Pick<OperationInterface, 'snapshot' | 'detachedCalendar'>>(op: T): T {
     return {
         ...op,

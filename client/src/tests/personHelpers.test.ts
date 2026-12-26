@@ -1,6 +1,6 @@
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deletePersonById, getPeopleAcrossUsers, getPeopleByUser, putPerson } from '../db/personHelpers';
+import { getPeopleAcrossUsers, getPeopleByUser } from '../db/personHelpers';
 import type { MyDB, StoredPerson } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -40,25 +40,6 @@ describe('getPeopleByUser', () => {
 
     it('returns empty array when no people exist', async () => {
         expect(await getPeopleByUser(db, USER_ID)).toEqual([]);
-    });
-});
-
-describe('putPerson', () => {
-    it('stores a person in the database', async () => {
-        const person = makePerson('p1');
-        await putPerson(db, person);
-
-        const stored = await db.get('people', 'p1');
-        expect(stored).toEqual(person);
-    });
-});
-
-describe('deletePersonById', () => {
-    it('removes a person from the database', async () => {
-        await db.put('people', makePerson('p1'));
-        await deletePersonById(db, 'p1');
-
-        expect(await db.get('people', 'p1')).toBeUndefined();
     });
 });
 

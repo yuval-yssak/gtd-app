@@ -145,13 +145,13 @@ The tombstone (`deletedUsers`) carries only the user id and the deletion time �
 All mutations are recorded as `OperationInterface` documents on the server. Each operation stores the **full entity snapshot** at the time of the change (not a diff), making last-write-wins conflict resolution trivial: the operation with the latest `ts` wins.
 
 Client-side flow:
-1. Change written to IndexedDB → `SyncOperation` queued with `userId`, `entityType`, `entityId`, `opType`, and snapshot
+1. Change written to IndexedDB and its `SyncOperation` (`userId`, `entityType`, `entityId`, `opType`, snapshot) queued in **one transaction** — `commitLocalChanges` in `client/src/db/localWrite.ts` is the only door
 2. On reconnect → `flushSyncQueue()` replays ops to the server in `queuedAt` order
 3. Device pulls new ops from server since its sync cursor and applies them locally
 
 **Purge rule:** operations older than the purge floor (`min` cursor across all of a user's devices) are safe to delete.
 
-All entities carry `updatedTs` (ISO datetime) as the conflict-resolution anchor. Client IDs are stable UUIDs generated on first launch (`deviceId` in `DeviceSyncStateInterface`).
+All entities carry `updatedTs` (ISO datetime) as the conflict-resolution anchor. A server write a device should see always moves it (strictly) and records an op; fields devices never compare are listed in `api-server/src/lib/serverOnlyFields.ts`. Client IDs are stable UUIDs generated on first launch (`deviceId` in `DeviceSyncStateInterface`).
 
 **Op snapshot schemas (`api-server/src/schemas/operations/`) must stay a strict superset of the entity interface.** A schema narrower than the interface 400s the whole `/sync/push` batch and permanently jams the client's push queue.
 

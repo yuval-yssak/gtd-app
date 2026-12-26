@@ -6,7 +6,7 @@ import { handleDeadSessionGated, syncSingleUser } from './multiUserSync';
 import { flushSyncQueue } from './syncHelpers';
 
 /**
- * Dispatches the immediate flush triggered by `queueSyncOp` to the right code path:
+ * Dispatches the immediate flush a local write triggers (`commitLocalChanges`) to the right code path:
  *
  * - Same account as the active Better Auth session → lightweight `flushSyncQueue` with a userIdFilter.
  * - Different account (or no active account at all) → `syncSingleUser`, which acquires the session

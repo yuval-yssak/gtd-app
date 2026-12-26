@@ -33,6 +33,12 @@ interface IssueRow {
     /** When the op was marked failed. Drives both the panel's sort and its displayed timestamp —
      *  `ts` is unsuitable for display because retry bumps it. Absent on legacy rows. */
     failedTs?: string;
+    /**
+     * `updatedTs` of the snapshot the op carries. Two failed ops of one entity that agree on it are
+     * one push the server received twice (the first answer never reached the device), and the panel
+     * shows them as one row. Absent for an op without a snapshot.
+     */
+    snapshotUpdatedTs?: string;
     failureReason: OpFailureReason;
     failureDetail: string | undefined;
     retryable: boolean;
@@ -66,6 +72,7 @@ function toIssueRow(op: OperationInterface): IssueRow {
         // matching the optional fields on the client's SyncIssue mirror.
         ...(entityTitle !== undefined ? { entityTitle } : {}),
         ...(op.failedTs !== undefined ? { failedTs: op.failedTs } : {}),
+        ...(op.snapshot ? { snapshotUpdatedTs: op.snapshot.updatedTs } : {}),
         failureReason: reason,
         failureDetail: op.failureDetail,
         retryable: RETRYABLE_FAILURE_REASONS.has(reason),

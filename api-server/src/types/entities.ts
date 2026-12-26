@@ -179,6 +179,14 @@ export interface ItemInterface {
      */
     lastSyncedNotes?: string;
     /**
+     * ISO datetime — when `notes` were last changed by anything other than Google. The local side
+     * of the inbound-notes comparison (`lib/notesAnchor.ts`), so a write that moves `updatedTs`
+     * without touching the notes cannot make them look newer than Google's. Absent on a row
+     * written before the anchor existed, or not edited since it was created: `updatedTs` stands in.
+     * Server-only: decided by the server on every write and never sent to a device.
+     */
+    notesEditedTs?: string;
+    /**
      * When true on a `calendar` item, `timeStart` and `timeEnd` are `YYYY-MM-DD` strings
      * (GCal's exclusive-end convention preserved verbatim) rather than ISO datetimes.
      */
@@ -347,6 +355,8 @@ export interface RoutineInterface {
      * See ItemInterface.lastSyncedNotes for full semantics.
      */
     lastSyncedNotes?: string;
+    /** When `template.notes` were last changed by anything other than Google. See ItemInterface.notesEditedTs. */
+    notesEditedTs?: string;
     /**
      * ISO datetime — equal to `event.updated` of the most recent inbound GCal master payload applied
      * to this routine. The structural conflict-resolution anchor for inbound GCal updates (rrule,

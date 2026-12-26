@@ -729,3 +729,67 @@ describe('incomingWinsLww — the shared LWW comparator', () => {
         expect(incomingWinsLww('2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')).toBe(true);
     });
 });
+
+describe('applyAndPublishOperation — the notes anchor is decided by the server', () => {
+    const STORED_AT = '2026-05-08T10:00:00.000Z';
+    const EDITED_AT = '2026-05-09T10:00:00.000Z';
+    const storedCalendarItem = (overrides: Partial<ItemInterface> = {}) =>
+        baseInboxItem({
+            status: 'calendar',
+            timeStart: '2026-06-01T09:00:00',
+            timeEnd: '2026-06-01T10:00:00',
+            notes: 'old',
+            updatedTs: STORED_AT,
+            ...overrides,
+        });
+    const pushUpdate = (snapshot: ItemInterface) =>
+        applyAndPublishOperation(userId, { entityType: 'item', opType: 'update', entityId: 'item-1', snapshot }, { deviceId: 'device-abc' });
+
+    it('stamps the anchor with the edit that changed the notes', async () => {
+        await itemsDAO.insertOne(storedCalendarItem());
+
+        await pushUpdate(storedCalendarItem({ notes: 'new', updatedTs: EDITED_AT }));
+
+        expect((await itemsDAO.findByOwnerAndId('item-1', userId))?.notesEditedTs).toBe(EDITED_AT);
+    });
+
+    it('pins the stored timestamp as the anchor when an edit leaves the notes alone, so the edit cannot shadow newer notes from Google', async () => {
+        await itemsDAO.insertOne(storedCalendarItem());
+
+        await pushUpdate(storedCalendarItem({ title: 'renamed', updatedTs: EDITED_AT }));
+
+        const stored = await itemsDAO.findByOwnerAndId('item-1', userId);
+        expect(stored).toMatchObject({ title: 'renamed', updatedTs: EDITED_AT, notesEditedTs: STORED_AT });
+    });
+
+    it('ignores an anchor the client sent', async () => {
+        await itemsDAO.insertOne(storedCalendarItem({ notesEditedTs: STORED_AT }));
+
+        await pushUpdate(storedCalendarItem({ title: 'renamed', updatedTs: EDITED_AT, notesEditedTs: '2031-01-01T00:00:00.000Z' }));
+
+        expect((await itemsDAO.findByOwnerAndId('item-1', userId))?.notesEditedTs).toBe(STORED_AT);
+    });
+
+    it('follows template.notes on a routine', async () => {
+        const routine: RoutineInterface = {
+            _id: 'routine-1',
+            user: userId,
+            title: 'Standup',
+            routineType: 'nextAction',
+            rrule: 'FREQ=DAILY',
+            template: { notes: 'old' },
+            active: true,
+            createdTs: STORED_AT,
+            updatedTs: STORED_AT,
+        };
+        await routinesDAO.insertOne(routine);
+
+        await applyAndPublishOperation(
+            userId,
+            { entityType: 'routine', opType: 'update', entityId: 'routine-1', snapshot: { ...routine, template: { notes: 'new' }, updatedTs: EDITED_AT } },
+            { deviceId: 'device-abc' },
+        );
+
+        expect((await routinesDAO.findByOwnerAndId('routine-1', userId))?.notesEditedTs).toBe(EDITED_AT);
+    });
+});

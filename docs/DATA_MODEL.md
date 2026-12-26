@@ -179,7 +179,7 @@ Each device registers itself in `DeviceSyncStateInterface` with a stable UUID ge
 
 ### Client-side sync queue (IndexedDB)
 
-When offline, the client queues mutations as `SyncOperation` records in IndexedDB. Each record stores `entityType`, `entityId`, `opType`, `queuedAt`, and the full entity `snapshot`. When connectivity is restored, the queue is flushed to the server in `queuedAt` order.
+When offline, the client queues mutations as `SyncOperation` records in IndexedDB. Each record stores `entityType`, `entityId`, `opType`, `queuedAt`, and the full entity `snapshot`. When connectivity is restored, the queue is flushed to the server in `queuedAt` order. A record also says whether a push request has carried it (`pushAttempted`, written before the request is sent and never sent to the server) and which local write queued it (`writeIds`, likewise never sent), so a later local delete in any tab or the Service Worker keeps a create that may have reached the server.
 
 ---
 
@@ -198,6 +198,8 @@ Items and routines carry two anchors:
 
 - `lastPushedToGCalTs` — the most recent push to Google. A webhook-triggered pull that finds a change inside the echo window is recognized as the app's own write and skipped.
 - `lastSyncedFromGCalTs` — `event.updated` of the most recent inbound Google payload applied. Inbound conflict resolution compares against this, not `updatedTs`, so local-only writes (trash-on-disconnect, no-op exception churn) cannot lock Google out of reasserting state.
+
+A third, `notesEditedTs`, is the time `notes` last changed locally. Google's description wins only when `event.updated` is newer than it, so a write that moves `updatedTs` without touching the notes (an exception reconciliation, a link stamp) cannot make older local notes look newer than Google's. The server keeps it and never sends it to a device; a row without it is compared by `updatedTs`.
 
 Together they define a **missed push**: `updatedTs > max(lastPushedToGCalTs, lastSyncedFromGCalTs)` means a local edit never reached Google. The "Sync now" sweep re-pushes such rows; an anchor-less row is never re-pushed because nothing proves which side is newer. A sweep re-push Google rejects outright (400, 404 or 410) also stamps `lastPushedToGCalTs`, so the row waits for its next edit instead of failing on every sync.
 
@@ -254,6 +256,7 @@ interface ItemInterface {
     lastPushedToGCalTs?: string;     // ISO datetime — outbound anchor (echo detection, missed-push test)
     lastSyncedFromGCalTs?: string;   // ISO datetime — inbound anchor: event.updated of the last applied payload (routine-exception paths stamp the sync's `now` instead)
     lastSyncedNotes?: string;        // notes value at the last in/outbound sync — gates description LWW
+    notesEditedTs?: string;          // ISO datetime — when `notes` last changed locally; inbound Google notes win only if newer. Server-only: never sent to a device. Absent on older rows → `updatedTs` is used
     cancelledByGCal?: boolean;       // server-set when an inbound cancellation trashed the row
     // Disconnect-with-keep markers: prior link ids so a reconnect can relink by strong key
     lastKnownCalendarEventId?: string;
@@ -436,6 +439,7 @@ interface RoutineInterface {
     lastPushedToGCalTs?: string;     // ISO datetime — outbound anchor
     lastSyncedFromGCalTs?: string;   // ISO datetime — inbound anchor for rrule/title/schedule (see Sync anchors)
     lastSyncedNotes?: string;
+    notesEditedTs?: string;          // when `template.notes` last changed locally — see items; server-only
     lastKnownCalendarEventId?: string;       // disconnect-with-keep markers — see items
     lastKnownCalendarIntegrationId?: string;
     lastKnownCalendarSyncConfigId?: string;

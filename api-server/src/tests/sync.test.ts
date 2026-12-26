@@ -742,6 +742,86 @@ describe('GET /sync/pull', () => {
     });
 });
 
+// ─── Fields that never leave the server ──────────────────────────────────────
+
+describe('the notes anchor never reaches a device', () => {
+    const ts = '2024-01-01T00:00:00.000Z';
+    const laterTs = '2024-01-02T00:00:00.000Z';
+
+    /** A previous server build rejects a pushed snapshot holding a field it does not know, so a device must never hold this one. */
+    async function seedAnchoredRows(userId: string) {
+        const item: ItemInterface = {
+            _id: 'item-anchored',
+            user: userId,
+            status: 'inbox',
+            title: 'Item',
+            notes: 'n',
+            notesEditedTs: ts,
+            createdTs: ts,
+            updatedTs: laterTs,
+        };
+        const routine: RoutineInterface = {
+            _id: 'routine-anchored',
+            user: userId,
+            title: 'Routine',
+            routineType: 'nextAction',
+            rrule: 'FREQ=DAILY',
+            template: { notes: 'n' },
+            active: true,
+            notesEditedTs: ts,
+            createdTs: ts,
+            updatedTs: laterTs,
+        };
+        await db.collection<ItemInterface>('items').insertOne(item);
+        await db.collection<RoutineInterface>('routines').insertOne(routine);
+        return { item, routine };
+    }
+
+    it('is left out of the bootstrap rows', async () => {
+        const cookie = await loginAsAlice();
+        const { item, routine } = await seedAnchoredRows(await getUserId(cookie));
+
+        const res = await bootstrapAsSessionAccount(app, cookie);
+
+        const { notesEditedTs: _itemAnchor, ...deviceItem } = item;
+        const { notesEditedTs: _routineAnchor, ...deviceRoutine } = routine;
+        const body = (await res.json()) as { items: ItemInterface[]; routines: RoutineInterface[] };
+        expect(body.items).toEqual([deviceItem]);
+        expect(body.routines).toEqual([deviceRoutine]);
+    });
+
+    it('is left out of pulled op snapshots, which are otherwise untouched', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const { item, routine } = await seedAnchoredRows(userId);
+        await recordOperation(userId, { entityType: 'item', entityId: 'item-anchored', snapshot: item, opType: 'update', now: laterTs });
+        await recordOperation(userId, { entityType: 'routine', entityId: 'routine-anchored', snapshot: routine, opType: 'update', now: laterTs });
+        await recordOperation(userId, { entityType: 'item', entityId: 'item-gone', snapshot: null, opType: 'delete', now: laterTs });
+
+        const res = await pull(cookie, { since: '1970-01-01T00:00:00.000Z' });
+
+        const { notesEditedTs: _itemAnchor, ...deviceItem } = item;
+        const { notesEditedTs: _routineAnchor, ...deviceRoutine } = routine;
+        const { ops } = (await res.json()) as { ops: OperationInterface[] };
+        expect(ops.map((op) => op.snapshot)).toEqual([deviceItem, deviceRoutine, null]);
+    });
+
+    // The apply leaves the pre-detach row on the op it logs (`detachedCalendar`), anchor included.
+    it('is left out of the pre-detach row a logged op carries', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const { item } = await seedAnchoredRows(userId);
+        const detaching = await recordOperation(userId, { entityType: 'item', entityId: 'item-anchored', snapshot: item, opType: 'update', now: laterTs });
+        await operationsDAO.updateOne({ _id: detaching._id }, { $set: { detachedCalendar: item } });
+
+        const res = await pull(cookie, { since: '1970-01-01T00:00:00.000Z' });
+
+        const { notesEditedTs: _anchor, ...deviceItem } = item;
+        const { ops } = (await res.json()) as { ops: OperationInterface[] };
+        expect(ops.map((op) => op.detachedCalendar)).toEqual([deviceItem]);
+    });
+});
+
 // ─── GET /sync/bootstrap ────────────────────────────────────────────────────
 
 describe('GET /sync/bootstrap', () => {

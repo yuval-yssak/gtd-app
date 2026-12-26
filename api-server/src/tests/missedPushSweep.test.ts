@@ -11,6 +11,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import calendarIntegrationsDAO from '../dataAccess/calendarIntegrationsDAO.js';
 import calendarSyncConfigsDAO from '../dataAccess/calendarSyncConfigsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
+import operationsDAO from '../dataAccess/operationsDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import { isMissedPush, runMissedPushSweep } from '../lib/calendarPushback.js';
 import { DONE_COLOR_ID } from '../lib/doneMarker.js';
@@ -172,6 +173,20 @@ describe('runMissedPushSweep — routine instances', () => {
         expect(row?.calendarInstanceEventId).toBe(`${masterEventId}_20260801T070000Z`);
         // The push stamped the echo-detection anchor → the next sweep skips this item.
         expect(row?.lastPushedToGCalTs).toBeDefined();
+    });
+
+    it('tells devices the backfilled instance id with an op from the stored row, without moving updatedTs', async () => {
+        await seedCalendarIntegration();
+        await routinesDAO.insertOne(linkedRoutine());
+        const item = movedRoutineItem();
+        await itemsDAO.insertOne(item);
+
+        await runMissedPushSweep({ userId, integrationId, before: dayjs().toISOString() }, () => fakeProvider() as never);
+
+        const ops = await operationsDAO.findArray({ user: userId, entityId: 'item-mps-moved' });
+        expect(ops.map((op) => op.opType)).toEqual(['update']);
+        expect(ops[0]?.snapshot).toMatchObject({ calendarInstanceEventId: `${masterEventId}_20260801T070000Z`, updatedTs: item.updatedTs });
+        expect((await itemsDAO.findByOwnerAndId('item-mps-moved', userId))?.updatedTs).toBe(item.updatedTs);
     });
 
     it('skips a routine item written during the current sync run (updatedTs >= before fence)', async () => {

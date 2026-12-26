@@ -7,10 +7,11 @@ import peopleDAO from '../dataAccess/peopleDAO.js';
 import reviewInboxesDAO from '../dataAccess/reviewInboxesDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
-import type { EntitySnapshot, ItemInterface, OperationInterface } from '../types/entities.js';
+import type { EntitySnapshot, ItemInterface, OperationInterface, RoutineInterface } from '../types/entities.js';
 import { type ApplyEntityOpOutcome, calendarRowDetachedBy, incomingWinsLww, isDuplicateKeyError } from './applyEntityOp.js';
 import { CALENDAR_LINK_FIELDS, CALENDAR_SYNC_ANCHOR_FIELDS } from './calendarLinkCarryForward.js';
 import { carryForwardOntoItemOp, type ItemCarryForwardOptions } from './itemCarryForward.js';
+import { type NotesAnchoredEntityType, withNotesAnchor } from './notesAnchor.js';
 import { RANK_CARRIED_FIELDS } from './rankCarryForward.js';
 
 /**
@@ -53,8 +54,27 @@ function itemApplier(opts: ItemCarryForwardOptions): RowApplier<ItemInterface> {
                 op.detachedCalendar = detached;
             }
             carryForwardOntoItemOp(existing, op, opts);
+            decideNotesAnchor('item', existing, op);
         },
     };
+}
+
+const routineApplier: RowApplier<RoutineInterface> = {
+    dao: routinesDAO,
+    unstampedFields: [],
+    hydrate: (existing, op) => decideNotesAnchor('routine', existing, op),
+};
+
+/**
+ * Stamps the server's notes anchor onto a pushed snapshot (`lib/notesAnchor.ts`). Last of the
+ * hydration steps: it compares the notes the row will hold with the ones it holds now.
+ */
+function decideNotesAnchor<T extends NotesAnchoredEntityType>(entityType: T, existing: Parameters<typeof withNotesAnchor<T>>[1], op: OperationInterface): void {
+    if (op.entityType !== entityType || !op.snapshot) {
+        return;
+    }
+    // Cast: the op's entityType was just checked, and validation holds the snapshot to that type.
+    op.snapshot = withNotesAnchor(entityType, existing, op.snapshot as Parameters<typeof withNotesAnchor<T>>[2]);
 }
 
 /**
@@ -76,7 +96,7 @@ export function applyOpToStoredRow(userId: string, op: OperationInterface, opts:
         case 'item':
             return applyWith(itemApplier(opts), userId, op);
         case 'routine':
-            return applyWith({ dao: routinesDAO, hydrate: noHydration, unstampedFields: [] }, userId, op);
+            return applyWith(routineApplier, userId, op);
         case 'person':
             return applyWith({ dao: peopleDAO, hydrate: noHydration, unstampedFields: [] }, userId, op);
         case 'workContext':

@@ -173,6 +173,12 @@ phase is committed once its checks pass and the reviewers approve.
    row with the same `updatedTs` and different content. Devices still converge, because a tie goes to
    the incoming op, but an `(id, updatedTs)` fingerprint cannot see the second write — see the
    Phase 1 prerequisites.
+
+   *Superseded by the Phase 1 prerequisites* (built 2026-12-26): the stamp is now strict,
+   `stored < clock ? clock : stored + 1 ms`, so no two server writes leave one `updatedTs`. A row
+   level with or ahead of the clock moves 1 ms, and an anchor that was level with the stored
+   `updatedTs` (`LEVEL_ANCHOR_FIELDS`) moves with it in the same update, unless that write sets the
+   anchor itself.
 2. **Exceptions write** (`calendar.ts` ~5775): it replaces the whole routine from an earlier read.
    Change it to set only `routineExceptions`, then record the op from the re-read row. It keeps leaving
    `updatedTs` alone: `resolveInboundNotes` compares it with Google's time, so a bump would reject newer
@@ -203,13 +209,23 @@ phase is committed once its checks pass and the reviewers approve.
    are queued per row, in apply order, across requests (`lib/notifyChange.ts`); one failing does not
    block the next.
    - *A push that never answers.* Each HTTP request of a queued push is cut off after 20 s by the HTTP
-     client itself (`GCAL_PUSH_REQUEST_TIMEOUT_MS`), which tears the request down, and fails the
+     client itself (`GCAL_PUSH_REQUEST_TIMEOUT_MS`), which stops waiting — it cannot undo a request
+     Google already accepted — and fails the
      ordinary way: a retryable Sync issue on the op. A timer around the whole push was rejected: it
      would free the queue while the request kept running, so the old edit could land after the next
      one. A create that reached Google before it was cut off leaves an event and no link; the next
      push of the row (an edit, Retry, or the backfill of the next sync) hits the same deterministic
      id, relinks that event, stamps the link and now also pushes the row's current state, because the
-     event still holds what the row said at the first attempt. Left: a request Google had already
+     event still holds what the row said at the first attempt. The relink stamps both anchors at the
+     row's `updatedTs` as read (`anchorsOfLinkStamp`, `rowAsOf`), not at the time of the stamp: the
+     link stamp itself moves `updatedTs` past them, so until the catch-up push lands the row stays a
+     missed push — Retry and the sweep still send it — and the next inbound sync does not take the
+     earlier attempt's event as newer than the row. Before this, a catch-up that failed left Google
+     on the old state with nothing to resend it, and the next sync wrote that state back over the
+     local edit. *Not covered: routines.* The routine create path (`createOr409Relink` in
+     `pushRoutineCreate`) relinks a series the same way and still stamps `lastPushedToGCalTs: now`
+     without a catch-up push; a series push has more moving parts (cap, exceptions, shared series)
+     and is left to the calendar reconciler. Left: a request Google had already
      accepted when it was cut off can still be applied by Google after a later push, and an
      idempotent request (GET, DELETE) is retried by the client, so one push can take a multiple of
      20 s. Only queued pushes have the limit; every other Google call has none.
@@ -263,6 +279,68 @@ Two prerequisites, before the healer exists:
   - *The anchor-only write* in `updateExistingCalendarItem` (`routes/calendar.ts` ~4795, the content
     no-op branch) sets `lastSyncedFromGCalTs` alone. Devices hold that field, so either it stops being
     part of the replicated row or the write is stamped and recorded.
+
+**Built 2026-12-26** (the healer itself is not):
+
+- *Atomic local writes.* `client/src/db/localWrite.ts` (`commitLocalChanges`) writes rows and ops in
+  one transaction, applies the queue's collapse rules inside it (`planQueueWrites`, pure) and
+  dispatches the flush after the commit. `queueSyncOp`, `queueDeleteThenRemove` and the per-entity
+  `put*` / `delete*ById` row writers are gone; `tests/localWriteDoor.test.ts` lists every module that
+  may still write a synced store or the queue (server state coming in, account wipe, recovery, one
+  dev seed, the push-attempt mark) with its write count, and counts a write whose store name is not
+  a literal as well. A loop over rows of one gesture step is one transaction. So are the gestures
+  whose steps can be planned up front: a routine split (cap, deletions, trashed open item, tail
+  create and, for a calendar tail, its items up to the horizon), a routine delete (trashed items,
+  the routine) and the undo of clarify-to-routine (the generated items, the routine and the restore
+  of the captured item). Two stay several transactions, each leaving row and op consistent:
+  seeding a `nextAction` tail's or a new routine's first items (planned from the stored routine; a
+  `nextAction` routine is seeded by the boot tick, a new `calendar` one by the next edit of the
+  routine) and disposing an occurrence and creating the next one (the next item depends on reads
+  made after the disposal and can end in deactivating the routine; the boot tick seeds a
+  `nextAction` routine left without an open item).
+  The recovery discard (`deleteQueuedOpsForUser`) is one transaction too.
+  A write that finds the IndexedDB connection gone (Safari drops it in the background) waits for
+  the reopen and runs once more. Its commit may have landed unseen, so every queue row carries the
+  random id of the write that queued it (`writeIds`; a create that absorbed a later update carries
+  both; never sent to the server). A second run that finds its id wrote everything the first time
+  — the transaction is atomic — and writes nothing, so it cannot put its row back over a newer one
+  another tab wrote during the reopen. A write whose ops all collapsed away leaves no row to find:
+  a delete that annihilated an unsent create is recognised by its row being gone with no create
+  queued, and skipped. Not covered: a first run whose ops a flush sent and removed, or another
+  tab's delete annihilated, before the second run looked; the second run then repeats the write
+  (an update is re-queued with the same snapshot). A commit record per write would close that.
+  Whether a push has carried a queue row is on the row (`pushAttempted`), written before the
+  request is sent, so a delete in one context cannot annihilate a create that the Service Worker is
+  pushing; a row queued by an earlier build has no mark and counts as carried.
+- *Notes anchor.* `notesEditedTs` on items and routines (`lib/notesAnchor.ts`): the apply pipeline
+  moves it when a pushed snapshot changes the notes; every stamped server write pins it to the
+  pre-write `updatedTs` when absent; an owner move drops it (the row is new under its new owner,
+  as at the rollback floor); a row without it compares by `updatedTs`, so nothing is
+  backfilled. It is server-only and stripped at every device exit (`rowForDevice` / `opForDevice`),
+  because a device holding it would send it back to a rolled-back server whose strict op schema
+  rejects it. The exception reconciliation now goes through `writeStamped`. The cost: an exception
+  write now moves the routine's `updatedTs`, so a routine edit made offline before a Google-side
+  change to one occurrence loses to it as a whole under last-write-wins, where before only the
+  exception list was at stake.
+- *Strict stamps* as described under Phase 0 item 1.
+- *RSVP writes* record an `update` op from the stored row (`publishRsvpWrite`), online and replayed,
+  and on the revert after a failed replay.
+- *Server-only fields.* `lib/serverOnlyFields.ts` is the one list of fields the fingerprint and
+  devices must ignore (`lastPushedToGCalTs`, `lastSyncedFromGCalTs`, `lastSyncedNotes`,
+  `notesEditedTs`, and on items `briefStale`, `contentHash`). The anchor-only write is classed there.
+  `tests/syncedRowWrites.test.ts` holds the inventory of every write to the seven synced collections
+  and fails on an unclassified one, or on a `serverOnly` write naming a field outside the list.
+- *Still open for the healer to know about:*
+  - Two unstamped writes of replicated fields remain, by decision: `persistHealedLink` and the
+    legacy `calendarInstanceEventId` backfill in `withInstanceEventId`. Both record an op from the
+    stored row at the unchanged `updatedTs` (stamping would let a sweep-time write beat an offline
+    edit), so devices learn the fields, but the fingerprint cannot see a device that missed the op.
+  - Devices still hold the older anchors (`lastPushedToGCalTs` & co.) from earlier snapshots, and a
+    pushed snapshot can carry a stale copy back. The healer must not compare them; Phase 2's door
+    should make the stored value win.
+  - The two boot migrations (`calendarItemDuplicateMigration`, `routineDuplicateMigration`) stamp
+    by hand and record no op: real drift, which the healer repairs.
+  - Two devices can push different content for one row with the same `updatedTs` millisecond.
 
 1. `GET /sync/digest`, `POST /sync/digest/rows` (ids and versions for given buckets) and
    `POST /sync/rows` (current rows by id). All require `expectUserId`.
@@ -320,6 +398,13 @@ op still unsent is left alone.
 5. Backfill `rev` on existing rows. The script is re-runnable and has tested pure functions.
 6. A structural test, in the style of `logRedaction.test.ts`, fails when code outside the door writes a
    synced collection.
+7. Routines get what items have: the apply compares the server-written fields that change without a
+   stamp, and carries them forward. Today `routineApplier` has `unstampedFields: []` and no
+   carry-forward, so a pushed routine snapshot overwrites a healed link (`persistHealedLink`) or a
+   fresh `lastPushedToGCalTs` / `lastSyncedNotes` with the device's older copy, also when that write
+   landed between the apply's read and its replace. Listing the fields alone would only make the
+   apply redo the same overwrite, and the calendar ids are user-editable on a routine, so telling a
+   stale copy from a chosen calendar needs the door.
 
 `calendar.ts` keeps its logic; only the write calls change. The reconciler plan deletes much of that
 code later, so improving it here would be wasted work.
@@ -410,7 +495,22 @@ set; a longer run is available on demand. The six findings in §2 and §3 are it
 | Cloudflare daily request limit | One digest request per device per hour at most, and only when something changed. |
 | Transaction contention during a big calendar sync | Batch rows per commit; keep Google calls outside; measured at the phase 2 gate. |
 | Old tabs after a release | Old routes keep working until phase 5. |
-| Rollback | Phases 0 to 2 are server-compatible both ways. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. |
+| Rollback | The **rollback floor** is commit `20c280e` (`a5a28f0` plus the notes-anchor floor change `f602f3e` and its test fix); it ships before Phase 1's groundwork. From the floor up, phases 0 to 2 are server-compatible both ways: the floor accepts `notesEditedTs` on item and routine snapshots from every path, never stores or logs a value it is handed, drops the stored one on every write it stamps, and strips it from bootstrap, pull and webhook payloads. A row that passes through the floor therefore comes back without an anchor (compared by `updatedTs`, the pre-anchor behaviour) or with one no write has touched since, never with one older than its notes. **Below the floor** (`a5a28f0` itself or older) the strict op schemas refuse the field: rows and op snapshots written by Phase 1 would jam `/sync/push` and fail `/v1` and MCP edits. To go below it, deploy the floor first, then remove the field (steps below), then deploy the older build. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. |
+
+**Going below the rollback floor.** With the floor build deployed (it no longer writes the field),
+run in mongosh against the database being rolled back, then deploy the older build. Every statement
+can be run again.
+
+```js
+db.items.updateMany({ notesEditedTs: { $exists: true } }, { $unset: { notesEditedTs: '' } });
+db.routines.updateMany({ notesEditedTs: { $exists: true } }, { $unset: { notesEditedTs: '' } });
+db.operations.updateMany({ 'snapshot.notesEditedTs': { $exists: true } }, { $unset: { 'snapshot.notesEditedTs': '' } });
+db.operations.updateMany({ 'detachedCalendar.notesEditedTs': { $exists: true } }, { $unset: { 'detachedCalendar.notesEditedTs': '' } });
+```
+
+A device never holds the field (no build sends it one), so nothing has to be cleared on devices.
+The client needs no floor: a queue row's `pushAttempted` mark sits on the op envelope, which the
+server does not validate strictly, and the previous client build ignores it.
 
 - **Calendar reconciler** (`plan/gcal-sync-reconciler`): complementary. That plan fixes Done ↔ Google;
   this one fixes server ↔ devices. Do phases 0 to 2 here before its phase 3, so its outbox and

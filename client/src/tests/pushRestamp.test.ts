@@ -6,7 +6,8 @@ vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts')
 import dayjs from 'dayjs';
 import { fetchSyncOps, pushSyncOps } from '#api/syncClient';
 import { flushQueueForSessionUser } from '../db/backgroundSync';
-import { __resetPushAttemptedForTests, flushSyncQueue, pullFromServer, queueSyncOp } from '../db/syncHelpers';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
+import { flushSyncQueue, pullFromServer } from '../db/syncHelpers';
 import { ENTITY_STORE_BY_TYPE } from '../lib/entityStores';
 import type { EntityType, MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
@@ -54,7 +55,6 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-    __resetPushAttemptedForTests();
     vi.clearAllMocks();
     vi.mocked(pushSyncOps).mockResolvedValue([]);
     db.close();

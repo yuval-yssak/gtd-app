@@ -177,7 +177,8 @@ export async function pushSyncOps(deviceId: string, ops: SyncOperation[]): Promi
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', [DEVICE_ID_HEADER]: deviceId },
-        body: JSON.stringify({ deviceId, ops }),
+        // The queue's own bookkeeping stays on the device.
+        body: JSON.stringify({ deviceId, ops: ops.map(({ pushAttempted: _mark, writeIds: _ids, ...op }) => op) }),
         signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
     }).catch((err: unknown) => {
         throw isTimeoutAbort(err) ? new Error(`POST /sync/push timed out after ${PUSH_TIMEOUT_MS}ms`) : err;

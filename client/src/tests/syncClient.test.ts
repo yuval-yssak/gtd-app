@@ -14,6 +14,7 @@ import {
     STATUS_PROBE_TIMEOUT_MS,
     SyncAuthError,
 } from '../api/syncClient';
+import type { SyncOperation } from '../types/MyDB';
 
 function mockFetchResponse(status: number, body: unknown = {}): void {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) }));
@@ -40,6 +41,31 @@ afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+});
+
+describe('pushSyncOps — the request body', () => {
+    // The queue's own bookkeeping: a server whose op schema turns strict must never see it.
+    it('carries each queued op without the push mark and the write ids', async () => {
+        const fetchSpy = stubOkFetch();
+        const queued: SyncOperation = {
+            id: 7,
+            userId: 'user-1',
+            entityType: 'item',
+            entityId: 'item-1',
+            opType: 'delete',
+            queuedAt: '2030-01-01T00:00:00.000Z',
+            snapshot: null,
+            pushAttempted: true,
+            writeIds: ['write-1', 'write-2'],
+        };
+
+        await pushSyncOps('device-1', [queued]);
+
+        const [call] = fetchSpy.mock.calls;
+        if (!call) throw new Error('expected one fetch call');
+        const { pushAttempted: _mark, writeIds: _ids, ...sent } = queued;
+        expect(JSON.parse(call[1].body)).toEqual({ deviceId: 'device-1', ops: [sent] });
+    });
 });
 
 describe('pushSyncOps — the rows the server restamped', () => {
