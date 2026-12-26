@@ -401,54 +401,65 @@ describe('stage queue', () => {
     });
 
     describe('requeueReadiness — when a snapshot undo may requeue', () => {
-        const decided = makeItem({ _id: 'x', status: 'done', updatedTs: '2026-08-24T09:59:59.999Z' });
-        const restored = makeItem({ _id: 'x', status: 'nextAction', updatedTs: '2026-08-24T10:00:00.000Z' });
-        const undone = { decided, restored };
+        // After the restore write, the device stores the restored row. The requeue may run once the
+        // shared snapshot shows the row the device stores NOW — never judged by timestamp order.
+        const stored = makeItem({ _id: 'x', status: 'nextAction', updatedTs: '2026-08-24T10:00:00.000Z' });
 
-        it('waits while the shared snapshot still shows the row the decision left', () => {
-            expect(requeueReadiness({ ...decided }, undone)).toBe('wait');
+        it('requeues once the snapshot shows the stored row', () => {
+            expect(requeueReadiness({ ...stored }, stored)).toBe('requeue');
         });
 
-        it('requeues once the snapshot shows the restored row', () => {
-            expect(requeueReadiness({ ...restored }, undone)).toBe('requeue');
+        // Undo pressed before the decision's own refresh committed: the snapshot still shows the row
+        // from before the decision, which the restore resembles in everything but its timestamp.
+        it('waits while the snapshot shows the row from before the decision', () => {
+            const beforeDecision = { ...stored, updatedTs: '2026-08-24T09:50:00.000Z' };
+
+            expect(requeueReadiness(beforeDecision, stored)).toBe('wait');
         });
 
-        // The restore is pushed at once, and a device whose clock runs fast then adopts the server's
-        // LOWER timestamp. Waiting for "updatedTs has reached the restore's" never ended there.
-        it('requeues when the restored row then took a lower timestamp than the restore wrote', () => {
-            const adopted = { ...restored, updatedTs: '2026-08-24T09:57:00.000Z' };
+        it('waits while the snapshot shows the row the decision left', () => {
+            const decided = makeItem({ _id: 'x', status: 'done', updatedTs: '2026-08-24T09:59:59.999Z' });
 
-            expect(requeueReadiness(adopted, undone)).toBe('requeue');
+            expect(requeueReadiness(decided, stored)).toBe('wait');
         });
 
-        it('requeues when the restored row carries a timestamp even lower than the decided row’s', () => {
-            const adopted = { ...restored, updatedTs: '2026-08-24T09:00:00.000Z' };
+        it('waits while the snapshot shows a change pulled before the restore was written, even one stamped later', () => {
+            const pulledBeforeRestore = makeItem({ _id: 'x', status: 'done', title: 'Edited elsewhere', updatedTs: '2026-08-24T10:00:05.000Z' });
 
-            expect(requeueReadiness(adopted, undone)).toBe('requeue');
+            expect(requeueReadiness(pulledBeforeRestore, stored)).toBe('wait');
         });
 
-        it('requeues when another change replaced the row since, whatever its timestamp', () => {
-            const pulled = { ...restored, title: 'Edited elsewhere', updatedTs: '2026-08-24T09:58:00.000Z' };
+        // The restore is pushed at once; a device whose clock runs fast then adopts the server's LOWER
+        // timestamp. Waiting for "updatedTs has reached the restore's" never ended there.
+        it('requeues on a stored row whose timestamp went down, once the snapshot shows that row', () => {
+            const adopted = { ...stored, updatedTs: '2026-08-24T09:57:00.000Z' };
 
-            expect(requeueReadiness(pulled, undone)).toBe('requeue');
+            expect(requeueReadiness({ ...adopted }, adopted)).toBe('requeue');
         });
 
-        it('does not depend on the order of the row’s fields', () => {
-            const { _id, ...rest } = decided;
+        it('waits while the snapshot still shows the timestamp from before it went down', () => {
+            const adopted = { ...stored, updatedTs: '2026-08-24T09:57:00.000Z' };
 
-            expect(requeueReadiness({ ...rest, _id }, undone)).toBe('wait');
+            expect(requeueReadiness(stored, adopted)).toBe('wait');
         });
 
-        it('requeues at once when the restore changed nothing: there is no later snapshot to wait for', () => {
-            expect(requeueReadiness({ ...decided }, { decided, restored: { ...decided } })).toBe('requeue');
+        it('requeues when a later change replaced the restored row and the snapshot shows it', () => {
+            const editedSince = { ...stored, title: 'Edited since', updatedTs: '2026-08-24T09:58:00.000Z' };
+
+            expect(requeueReadiness({ ...editedSince }, editedSince)).toBe('requeue');
         });
 
-        it('requeues when the snapshot never showed the decided row', () => {
-            expect(requeueReadiness({ ...restored }, { decided: undefined, restored })).toBe('requeue');
+        // The cross-account reassign overlay rewrites the owner in the snapshot only.
+        it('requeues on the stored row shown under a pending reassign', () => {
+            expect(requeueReadiness({ ...stored, userId: 'target-account' }, stored)).toBe('requeue');
         });
 
-        it('aborts when the row vanished', () => {
-            expect(requeueReadiness(undefined, undone)).toBe('abort');
+        it('waits while the snapshot does not hold the row yet', () => {
+            expect(requeueReadiness(undefined, stored)).toBe('wait');
+        });
+
+        it('aborts when the device no longer stores the row', () => {
+            expect(requeueReadiness({ ...stored }, undefined)).toBe('abort');
         });
     });
 

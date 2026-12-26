@@ -191,6 +191,24 @@ phase is committed once its checks pass and the reviewers approve.
    stored value. The device adopts it if the row still carries the timestamp it pushed. The field is
    additive, so old clients and servers keep working.
 
+6. **Ops for one row apply in order, and only onto the row they read.** Added in review. A pushed
+   batch applied its ops in parallel, each a read followed by an unconditional replace: of two edits
+   to one row the older could win, a create-then-delete left the row behind, and a write landing
+   between the read and the replace (the Google link stamp) was overwritten. Now a batch is grouped by
+   row — rows in parallel, a row's ops in batch order — and the write is a compare-and-set on the row
+   as read, never an upsert; on a miss the op is re-read and re-decided (`lib/applyOpToStoredRow.ts`).
+   The op log is written after the apply, in batch order.
+7. **Google pushes for one row go out in order.** Added in review. Each applied op fired its Google
+   push concurrently, so Google could end on the older edit and later write it back into Done. Pushes
+   are queued per row, in apply order, across requests (`lib/notifyChange.ts`); one failing does not
+   block the next. Not covered: two requests whose applies and fan-outs interleave within the same
+   few milliseconds can still queue in the other order, and a SyncIssues Retry is not queued. Both
+   belong to the calendar reconciler's outbox.
+8. **A batch that fails part-way still publishes what settled.** Added in review. The settled ops were
+   logged but not fanned out or cascaded; the retried delete of a linked item then had no row to read
+   the Google link from, and the event stayed. Fan-out and reference cascades now run for the settled
+   ops before the error is rethrown. RSVP replays wait for the retry.
+
 *Done when:* a test replays the 2026-12-23 sequence (sync starts, API edit, sync writes) and the device
 ends up equal to the server. It must fail on today's code.
 
@@ -239,7 +257,9 @@ each heals without a reload. In production, all devices report clean after their
 **From here on you should not see lasting drift, even before the causes are gone.**
 
 *Known gap until this phase ships:* a device's pull can land while its own push is still waiting for
-the answer. If the server clamped that push (fast clock, Phase 0 item 5), the device still holds its
+the answer (since `ce0108c` the quick refresh pulls without flushing first, so this needs no slow
+answer). The same stale row results when the adoption cannot be written (storage full): the ops are
+removed without it. If the server clamped that push (fast clock, Phase 0 item 5), the device still holds its
 future `updatedTs` during that pull, so an edit made elsewhere in between is rejected by last-write-wins;
 the cursor moves past it and the adoption that follows does not bring it back. The row stays stale on
 that device until it is edited again or the healer repairs it.
@@ -281,15 +301,37 @@ against API edits without losing either.
 
 ### Phase 4: requests name their account (medium, independent of 2 and 3)
 
-Partly done in `bcb56c2` (2026-12-26): the server serves pull, the calendar list and calendar sync for the
-named account. Push, bootstrap and all of the client's pivoting remain. That commit alone lowers the 412
-count, so 412s no longer measure this phase by themselves.
+Partly done on 2026-12-26, in two commits:
 
-1. Sync requests carry the account id. The server resolves that account's session from the device's
-   multi-session cookies, as `/sync/events` already does, and answers 401 if there is none.
-2. Sync, calendar sync and per-account settings stop pivoting the cookie. `setActive` is used only when
-   you actually switch accounts.
-3. Remove the pivot/restore code and the session gate where nothing needs them any more.
+- `bcb56c2` (server): `/sync/pull`, `GET /calendar/integrations` and the calendar sync serve the account
+  named by `expectUserId` whenever it is signed in on the device (`lib/deviceAccount.ts`), whichever
+  account the cookie points at. `/sync/bootstrap` stays strict and `/sync/push` still acts as the
+  session's account.
+- `ce0108c` (client): a pull takes neither the session gate nor a cookie pivot. Opening, resuming and
+  reconnecting pull every account at once (`db/refreshAccounts.ts`), an announced change pulls its
+  account directly (`db/announcedAccountSync.ts`), the Service Worker refreshes every account on a push,
+  and the calendar sync runs apart from the refresh, naming its account.
+
+Phase 0 was re-read against the merged result: every pull and bootstrap still names its account (the
+request types require it and the server answers 400 without it); a push is still sent only for the
+account the session authenticates, under the cross-context flush lock, so `settleAcknowledgedPush`
+adopts only rows of the account that pushed, in one IndexedDB transaction, whatever other accounts
+pull meanwhile; bootstrap still runs only inside a gated, pivoted pass. One thing got more likely: the
+quick refresh pulls without flushing first, so the pull-before-push-answer gap listed under Phase 1
+is no longer limited to slow answers.
+
+What remains:
+
+1. **Push names its account.** `/sync/push` resolves the account from the ops' `userId` and the
+   device's multi-session cookies instead of the active session; the misroute guard becomes that
+   resolution. Until then another account's queue is pushed only through a pivot (`syncSingleUser`).
+2. **Bootstrap names its account** the same way, so a first sync of a second account needs no pivot.
+3. **Per-account requests** (`withAccountSession`: briefs, Ask Claude, calendar settings, export) carry
+   the account id. `setActive` is then used only when you actually switch accounts.
+4. Remove the pivot/restore code and the session gate where nothing needs them any more.
+
+Since `bcb56c2` a pull answers 412 only for an account not signed in on the device, so the 412 count
+no longer measures this phase by itself.
 
 *Done when:* `412` answers fall to zero, and a test syncs two accounts in parallel from two tabs.
 

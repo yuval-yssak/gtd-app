@@ -439,8 +439,28 @@ type PushSettlement = IDBPTransaction<MyDB, ('syncOperations' | EntityStoreName)
  * half the ops to be re-pushed nor drop the ops while keeping a timestamp the server never stored:
  * once the ops are gone no later push would name those rows again. If the request failed, the ops
  * stay for retry.
+ *
+ * When the adoption cannot be written at all (storage full), the ops are removed without it. The
+ * server has them; keeping them would push the same batch again on every flush, jamming the queue
+ * behind it and re-sending a snapshot that only gets staler. The rows keep their future timestamp
+ * until they are edited again — the lesser harm.
  */
-async function settleAcknowledgedPush(db: IDBPDatabase<MyDB>, { sent, restamped }: AcknowledgedPush): Promise<void> {
+async function settleAcknowledgedPush(db: IDBPDatabase<MyDB>, acknowledged: AcknowledgedPush): Promise<void> {
+    await removeSentOpsAndAdopt(db, acknowledged).catch(async (err: unknown) => {
+        // An IndexedDB error names the failure, never row content.
+        console.warn('[sync-flush] stored timestamps not adopted; acknowledged ops removed without them', {
+            opCount: acknowledged.sent.length,
+            restampedCount: acknowledged.restamped.length,
+            err,
+        });
+        await removeSentOps(db, acknowledged.sent);
+    });
+    forgetPushAttempted(acknowledged.sent);
+    notifySyncQueueChanged();
+}
+
+/** Both or neither: rejects with the write's own error after rolling the transaction back. */
+async function removeSentOpsAndAdopt(db: IDBPDatabase<MyDB>, { sent, restamped }: AcknowledgedPush): Promise<void> {
     const adoptable = restampedRowsPushedIn(sent, restamped);
     const stores = [...new Set(adoptable.map(({ row }) => ENTITY_STORE_BY_TYPE[row.entityType]))];
     const tx: PushSettlement = db.transaction(['syncOperations', ...stores], 'readwrite');
@@ -449,15 +469,30 @@ async function settleAcknowledgedPush(db: IDBPDatabase<MyDB>, { sent, restamped 
         await Promise.all([...queuedOpIds(sent).map((id) => queue.delete(id)), ...adoptable.map((pushed) => adoptStoredUpdatedTs(tx, pushed))]);
     } catch (err) {
         // A write that throws (rather than failing as a request) does not abort the transaction by
-        // itself: the removals already issued would commit without the adoption. Abort, so the ops
-        // stay queued and the next flush pushes and settles them again.
-        tx.abort();
-        await tx.done.catch(() => undefined);
+        // itself: the removals already issued would commit without the adoption.
+        await rollBack(tx);
         throw err;
     }
     await tx.done;
-    forgetPushAttempted(sent);
-    notifySyncQueueChanged();
+}
+
+/**
+ * Aborts a transaction and waits for it to end, never throwing: `abort()` itself throws on a
+ * transaction that already finished, and `done` rejects with the abort — neither may replace the
+ * error the caller is about to report.
+ */
+async function rollBack(tx: PushSettlement): Promise<void> {
+    try {
+        tx.abort();
+    } catch {
+        // Already finished or aborted: nothing left to roll back.
+    }
+    await tx.done.catch(() => undefined);
+}
+
+async function removeSentOps(db: IDBPDatabase<MyDB>, sent: SyncOperation[]): Promise<void> {
+    const tx = db.transaction('syncOperations', 'readwrite');
+    await Promise.all([...queuedOpIds(sent).map((id) => tx.store.delete(id)), tx.done]);
 }
 
 /** A restamped row together with the account whose batch pushed it. */

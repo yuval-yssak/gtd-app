@@ -296,6 +296,11 @@ function pushRejectionResponse(c: Context, rejection: PushRejection, rejected: R
     // server fault. Returning 500 makes the client retry the identical batch forever
     // (the 2026-08-03 stuck-sync incident: sync dead until the op was hand-deleted).
     // 400 routes it into the client's sync-recovery flow (push-vs-discard) instead.
+    //
+    // When this can fire: not from applying an op to its row — `applyOpToStoredRow` settles an
+    // E11000 there as `skipped_duplicate_key` and the push succeeds. It is the backstop for a
+    // violation raised anywhere else in the pipeline (the op-log insert, a reference cascade, an
+    // RSVP replay): no such path is known today, and without this a new one would jam the queue.
     // An expected, permanent 4xx — recorded with console.log, not as a warning.
     console.log('[sync-push] duplicate-key rejection answered 400', { ...rejected, keyFields: duplicateKeyFields(rejection) });
     return c.json({ error: 'A snapshot in this batch claims a unique key owned by another entity.', code: 'duplicate_key' }, 400);

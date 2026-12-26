@@ -1,6 +1,5 @@
 import { compareByRank, compareNextActions } from '../../lib/compareNextActions';
 import type { MoveDirection } from '../../lib/nextActionPosition';
-import { hasSameContent } from '../../lib/sameContent';
 import { isTicklerHidden, participatesInTickler } from '../../lib/ticklerVisibility';
 import { compareWaitingForByExpectedBy } from '../../lib/waitingForGroups';
 import type { StoredItem, StoredRoutine } from '../../types/MyDB';
@@ -462,32 +461,25 @@ export function shouldResumeRevisit(resume: RevisitResume | null, liveQueue: Sta
     return resume !== null && resume.itemId === currentQueueItemId(liveQueue);
 }
 
-/** The two states of a row around a snapshot undo's restore write. */
-export interface UndoneRestore {
-    /** The row as the shared items snapshot showed it when Undo was clicked — the state the decision left. Absent if the snapshot did not hold the row. */
-    decided: StoredItem | undefined;
-    /** The row the restore wrote. */
-    restored: StoredItem;
-}
-
 /**
- * Whether a snapshot undo's deferred phase-2 requeue may run: `wait` while the shared items
- * snapshot still shows the row the decision left, `abort` if the row vanished entirely
- * (hard-deleted mid-restore — waiting would never resolve).
+ * Whether a snapshot undo's deferred phase-2 requeue may run, asked once the restore write has
+ * landed: `requeue` when the shared items snapshot (`shown`) holds the version of the row the
+ * device stores now (`stored`), `wait` while it holds any other, `abort` if the device no longer
+ * stores the row (hard-deleted mid-restore — waiting would never resolve).
  *
- * "The restore is visible" is read as "the snapshot no longer shows the decided row" — by content,
- * never by comparing `updatedTs` order. A local `updatedTs` can go DOWN: the restore is pushed at
- * once, and when the server stored it under an earlier timestamp (this device's clock runs fast)
- * the row adopts that one. Waiting for the timestamp to reach the restore's then never ended.
- * Every snapshot read after the restore write differs from the decided row, so any difference is
- * the signal — unless the restore itself changed nothing, in which case there is nothing to wait for.
+ * Compared against the store because nothing else tells a snapshot read after the restore from one
+ * read before it: the snapshot at the click may predate the decision itself, a pulled change can
+ * commit in between, and `updatedTs` order proves nothing — a local `updatedTs` can go DOWN (the
+ * restore is pushed at once, and a device whose clock runs fast then adopts the server's earlier
+ * timestamp). Version identity is `updatedTs` + `status`, by equality: every write stamps a new
+ * `updatedTs`, and comparing whole rows would never match under the pending-reassign overlay.
  */
-export function requeueReadiness(row: StoredItem | undefined, { decided, restored }: UndoneRestore): 'wait' | 'requeue' | 'abort' {
-    if (!row) {
+export function requeueReadiness(shown: StoredItem | undefined, stored: StoredItem | undefined): 'wait' | 'requeue' | 'abort' {
+    if (!stored) {
         return 'abort';
     }
-    const isRestoreIndistinguishable = hasSameContent(decided, restored);
-    return !isRestoreIndistinguishable && hasSameContent(row, decided) ? 'wait' : 'requeue';
+    const showsStoredVersion = shown !== undefined && shown.updatedTs === stored.updatedTs && shown.status === stored.status;
+    return showsStoredVersion ? 'requeue' : 'wait';
 }
 
 /**

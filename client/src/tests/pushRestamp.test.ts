@@ -297,24 +297,139 @@ describe('flush — adopting the updatedTs the server stored', () => {
         expect(await db.get('items', 'fast')).toEqual({ ...fast, updatedTs: STORED_TS });
     });
 
-    it('a failed adoption write keeps the sent ops queued and the row as it was — both or neither', async () => {
+    describe('when the adoption cannot be written (storage full)', () => {
+        // Spies on IndexedDB's own prototypes outlive a failing test unless restored here.
+        const storageFaults: { mockRestore: () => void }[] = [];
+        afterEach(() => {
+            for (const fault of storageFaults.splice(0)) {
+                fault.mockRestore();
+            }
+        });
+
+        /** Every write to the items store fails, as it does once the origin is out of quota. */
+        function failItemWrites() {
+            const realPut = IDBObjectStore.prototype.put;
+            const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+                this: IDBObjectStore,
+                ...args: Parameters<IDBObjectStore['put']>
+            ) {
+                if (this.name === 'items') {
+                    throw new DOMException('The quota has been exceeded', 'QuotaExceededError');
+                }
+                return realPut.apply(this, args);
+            });
+            storageFaults.push(fault);
+        }
+
+        async function pushClampedEdit() {
+            const fast = makeItem('fast', FAST_CLOCK_TS);
+            await editItemLocally(fast);
+            vi.mocked(pushSyncOps).mockResolvedValueOnce([restampedItem('fast')]);
+            return fast;
+        }
+
+        // The server has the edit. Keeping the op would push it again on every flush, forever —
+        // jamming everything queued behind it and, later, re-sending a by-then stale snapshot.
+        it('removes the acknowledged ops anyway, so the queue is not jammed and the edit is not sent again', async () => {
+            await pushClampedEdit();
+            failItemWrites();
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+            await flushSyncQueue(db);
+            await flushSyncQueue(db);
+
+            expect(await db.getAll('syncOperations')).toEqual([]);
+            expect(vi.mocked(pushSyncOps)).toHaveBeenCalledOnce();
+        });
+
+        it('leaves the row exactly as it was', async () => {
+            const fast = await pushClampedEdit();
+            failItemWrites();
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+            await flushSyncQueue(db);
+
+            expect(await db.get('items', 'fast')).toEqual(fast);
+        });
+
+        it('warns with counts and the storage error, not with row content', async () => {
+            await pushClampedEdit();
+            failItemWrites();
+            const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+            await flushSyncQueue(db);
+
+            expect(warn).toHaveBeenCalledExactlyOnceWith('[sync-flush] stored timestamps not adopted; acknowledged ops removed without them', {
+                opCount: 1,
+                restampedCount: 1,
+                err: expect.objectContaining({ name: 'QuotaExceededError' }),
+            });
+        });
+
+        it('reports the storage error even when the transaction can no longer be aborted', async () => {
+            await pushClampedEdit();
+            failItemWrites();
+            storageFaults.push(
+                vi.spyOn(IDBTransaction.prototype, 'abort').mockImplementation(() => {
+                    throw new DOMException('The transaction has finished', 'InvalidStateError');
+                }),
+            );
+            const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+            await flushSyncQueue(db);
+
+            expect(warn.mock.calls[0]?.[1]).toMatchObject({ err: expect.objectContaining({ name: 'QuotaExceededError' }) });
+            expect(await db.getAll('syncOperations')).toEqual([]);
+        });
+
+        it('keeps the ops queued when they cannot be removed either', async () => {
+            await pushClampedEdit();
+            failItemWrites();
+            storageFaults.push(
+                vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(() => {
+                    throw new DOMException('The database is closing', 'InvalidStateError');
+                }),
+            );
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            vi.spyOn(console, 'error').mockImplementation(() => {});
+
+            await flushSyncQueue(db).catch(() => undefined);
+            for (const fault of storageFaults.splice(0)) {
+                fault.mockRestore();
+            }
+
+            expect((await db.getAll('syncOperations')).map((op) => op.entityId)).toEqual(['fast']);
+        });
+    });
+
+    it('adopts for the account that pushed while another account on the device is pulling', async () => {
+        await db.put('accounts', { id: 'user-2', email: 'v@example.com', name: 'V', image: null, provider: 'google', addedAt: 2 });
+        await db.put('syncCursors', { userId: 'user-2', lastSyncedTs: '1970-01-01T00:00:00.000Z', lastSyncedId: '' });
         const fast = makeItem('fast', FAST_CLOCK_TS);
         await editItemLocally(fast);
-        vi.mocked(pushSyncOps).mockResolvedValueOnce([restampedItem('fast')]);
-        const realPut = IDBObjectStore.prototype.put;
-        vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args: Parameters<IDBObjectStore['put']>) {
-            if (this.name === 'items') {
-                throw new DOMException('The adoption write failed', 'DataError');
-            }
-            return realPut.apply(this, args);
+        vi.mocked(fetchSyncOps).mockResolvedValueOnce({
+            ops: [
+                {
+                    entityType: 'item',
+                    entityId: 'theirs',
+                    opType: 'create',
+                    snapshot: { _id: 'theirs', user: 'user-2', status: 'inbox', title: 'Other account', createdTs: STORED_TS, updatedTs: STORED_TS },
+                },
+            ],
+            serverTs: STORED_TS,
+            serverId: 'op-theirs',
         });
-        vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.mocked(pushSyncOps).mockImplementationOnce(async () => {
+            // Pulls name their account and take no gate, so one can run while this push is in flight.
+            await pullFromServer(db, 'user-2');
+            return [restampedItem('fast')];
+        });
 
-        await flushSyncQueue(db).catch(() => undefined);
-        vi.mocked(IDBObjectStore.prototype.put).mockRestore();
+        await flushSyncQueue(db, { userIdFilter: USER_ID });
 
-        expect(await db.get('items', 'fast')).toEqual(fast);
-        expect((await db.getAll('syncOperations')).map((op) => op.entityId)).toEqual(['fast']);
+        expect(await db.get('items', 'fast')).toEqual({ ...fast, updatedTs: STORED_TS });
+        expect(await db.get('items', 'theirs')).toMatchObject({ userId: 'user-2', title: 'Other account', updatedTs: STORED_TS });
+        expect(vi.mocked(fetchSyncOps).mock.calls[0]?.[0]).toMatchObject({ expectUserId: 'user-2' });
     });
 
     it.each(Object.keys(ENTITY_STORE_BY_TYPE) as EntityType[])('adopts on a %s row', async (entityType) => {
