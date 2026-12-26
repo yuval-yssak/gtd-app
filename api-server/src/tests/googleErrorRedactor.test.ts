@@ -13,7 +13,7 @@ import { inspect } from 'node:util';
 import dayjs from 'dayjs';
 import { GaxiosError } from 'gaxios';
 import { google } from 'googleapis';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { categorizeGCalError } from '../lib/gcalErrorCategorization.js';
 import { installGoogleErrorRedactor } from '../lib/googleErrorRedactor.js';
 
@@ -180,7 +180,10 @@ describe('installGoogleErrorRedactor', () => {
     });
 
     it('carries over global options that were already set', () => {
-        google.options({ ...google._options, timeout: 1234 });
+        const optionsBefore = google._options;
+        // googleapis is shared by every file on this worker: a timeout left here would override the one a push asks for.
+        onTestFinished(() => google.options(optionsBefore));
+        google.options({ ...optionsBefore, timeout: 1234 });
         installGoogleErrorRedactor();
         expect(google._options.timeout).toBe(1234);
         expect(google._options.errorRedactor).toBeTypeOf('function');
