@@ -72,11 +72,14 @@ export function authorizationServerMetadata() {
     };
 }
 
-/** RFC 9728 Protected Resource Metadata — points clients at this AS for the `/mcp` resource. */
-export function protectedResourceMetadata() {
+/** The hosted MCP endpoints (routes/mcp.ts), each a separate OAuth protected resource. */
+export type McpResourcePath = '/mcp' | '/mcp/private';
+
+/** RFC 9728 Protected Resource Metadata — points clients at this AS for one MCP endpoint. */
+export function protectedResourceMetadata(path: McpResourcePath = '/mcp') {
     const origin = issuerOrigin();
     return {
-        resource: `${origin}/mcp`,
+        resource: `${origin}${path}`,
         authorization_servers: [origin],
         scopes_supported: MCP_SUPPORTED_SCOPES,
         bearer_methods_supported: ['header'],

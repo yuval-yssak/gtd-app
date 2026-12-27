@@ -31,6 +31,8 @@ The API serves the MCP endpoint itself and runs its own OAuth sign-in. The in-ap
 
 On a Claude Team or Enterprise plan, only an owner can add custom connectors (organization settings); members then click **Connect**.
 
+**Private endpoint (operator only).** `<connector URL>/private` serves the same tools with `destructiveHint: false` on every one, so a client set to "Always allow" has no destructive flag to ask about. It accepts only the user ids in the API's `MCP_PRIVATE_USER_IDS` variable and answers `403` to everyone else. Add it as a custom connector in place of the public one.
+
 **Claude Code**
 
 ```bash

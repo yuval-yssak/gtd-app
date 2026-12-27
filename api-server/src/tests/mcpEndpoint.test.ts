@@ -106,7 +106,7 @@ describe('/mcp authentication', () => {
         const { status, wwwAuth } = await callMcp(null, INITIALIZE);
         expect(status).toBe(401);
         expect(wwwAuth).toContain('resource_metadata=');
-        expect(wwwAuth).toContain('/.well-known/oauth-protected-resource/mcp');
+        expect(wwwAuth).toContain('/.well-known/oauth-protected-resource/mcp"');
     });
 
     it('401s for an unknown/garbage bearer token', async () => {

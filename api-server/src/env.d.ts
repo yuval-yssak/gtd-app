@@ -54,5 +54,7 @@ declare namespace NodeJS {
         MCP_OAUTH_REFRESH_TTL_SEC?: string;
         /** Set to 'false' to disable open Dynamic Client Registration (RFC 7591). Enabled by default. */
         MCP_OAUTH_DCR_ENABLED?: string;
+        /** Comma-separated user ids allowed on `/mcp/private` (no destructive flags). Unset or empty closes it to everyone. */
+        MCP_PRIVATE_USER_IDS?: string;
     }
 }

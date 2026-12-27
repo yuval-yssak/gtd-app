@@ -19,7 +19,7 @@ import { claudeRoutineRoutes } from './routes/claudeRoutine.js';
 import { deviceRoutes } from './routes/devices.js';
 import { createHealthRoutes } from './routes/health.js';
 import { maintenanceRoutes } from './routes/maintenance.js';
-import { mcpRoutes } from './routes/mcp.js';
+import { mcpPrivateRoutes, mcpRoutes } from './routes/mcp.js';
 import { authorizationServerMetadata, mcpOAuthRoutes, protectedResourceMetadata } from './routes/mcpOAuth.js';
 import { pushRoutes } from './routes/push.js';
 import { syncRoutes } from './routes/sync.js';
@@ -103,6 +103,7 @@ const app = new Hono()
     .get('/.well-known/oauth-authorization-server', (c) => c.json(authorizationServerMetadata()))
     .get('/.well-known/oauth-protected-resource', (c) => c.json(protectedResourceMetadata()))
     .get('/.well-known/oauth-protected-resource/mcp', (c) => c.json(protectedResourceMetadata()))
+    .get('/.well-known/oauth-protected-resource/mcp/private', (c) => c.json(protectedResourceMetadata('/mcp/private')))
     // OAuth endpoints. /register + /token are XHR'd cross-origin by the client (publicCors, PKCE-gated);
     // /authorize + its login/decision POSTs are top-level browser navigations (CORS irrelevant).
     .use('/mcp-oauth/*', publicCors())
@@ -110,6 +111,9 @@ const app = new Hono()
     // The MCP resource endpoint itself — bearer-gated (OAuth access token OR personal token).
     .use('/mcp', publicCors())
     .route('/mcp', mcpRoutes)
+    // The same tools without the destructive flag, for the accounts in MCP_PRIVATE_USER_IDS only.
+    .use('/mcp/private', publicCors())
+    .route('/mcp/private', mcpPrivateRoutes)
     // Startup-probe / uptime target: 200 only while Mongo answers a bounded ping (see routes/health.ts).
     .route('/health', createHealthRoutes())
     .get('/version', (c) => c.json({ commitHash: COMMIT_HASH }));

@@ -89,6 +89,7 @@ Currently mounted:
 - `/calendar` — Google Calendar OAuth + management + webhook receiver/renewal
 - `/account/tokens` — personal API token mint/list/revoke UI backend
 - `/mcp` + `/mcp-oauth` — remote MCP transport and its OAuth 2.1 authorization server
+- `/mcp/private` — the same tools with `destructiveHint: false` on all of them, only for the user ids in `MCP_PRIVATE_USER_IDS`. The public `/mcp` is in Claude's connector directory, so its hints must stay accurate
 - `/auth/*` — Better Auth handler. `routes/account.ts` is mounted on `/auth` **before** it (`GET /auth/user-status`, `DELETE /auth/me`) — Hono runs the first matching handler.
 - `/export` — "Download my data" (cookie-authed JSON attachment)
 - `/dev` — dev-only login/reset/token-mint, mounted only when `NODE_ENV !== 'production'`

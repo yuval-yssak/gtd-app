@@ -65,7 +65,9 @@ registration), `offline_access` scope.
 4. **Always-ask on writes.** Claude always asks before a tool marked destructive. By Anthropic's
    wording ("modify or delete data") that is every tool that edits existing data, including
    `done_complete_item` and `done_update_item`. Only the four create tools are marked non-destructive.
-   Users can still choose "always allow" per tool.
+   Users can still choose "always allow" per tool. The owner's own connector uses `/mcp/private`
+   instead (added 2026-12-27): the same tools without the flag, restricted to the user ids in
+   `MCP_PRIVATE_USER_IDS`. It is not part of the listing, and the listed endpoint's hints are unchanged.
 5. **Name and slug: Done – Personal Task Manager, `done-app`.** Both "Done" and the slug `done` were
    already taken in the directory. The slug is permanent now that the listing is published. The
    name and slug keep "GTD" and "Getting Things Done" out, for the same reason as the tool names.

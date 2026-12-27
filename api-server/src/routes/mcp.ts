@@ -13,19 +13,25 @@
  * notification fan-out) and is scoped to the authenticated user. Transport is STATELESS
  * (sessionIdGenerator: undefined, enableJsonResponse: true) because Cloud Run has multiple instances
  * with no sticky sessions; a per-request McpServer is built and torn down each call.
+ *
+ * `/mcp/private` serves the same tools without the destructive flag, to the accounts listed in
+ * MCP_PRIVATE_USER_IDS only — see `privateSurface`.
  */
 
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import dayjs from 'dayjs';
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
 import { hashToken } from '../auth/apiTokens.js';
 import apiTokensDAO from '../dataAccess/apiTokensDAO.js';
+import { isPrivateMcpUser } from '../lib/mcpPrivateAccess.js';
 import { createRemoteApiClient } from '../mcp/apiClient.js';
 import { registerAllTools, SERVER_INSTRUCTIONS } from '../mcp/registerTools.js';
+import { UnflaggedMcpServer } from '../mcp/unflaggedMcpServer.js';
 import { classifyEnvironment, resolveWebBase } from '../mcp/webBase.js';
-import { DEFAULT_API_TOKEN_SCOPES } from '../types/entities.js';
+import { type ApiTokenInterface, DEFAULT_API_TOKEN_SCOPES } from '../types/entities.js';
+import type { McpResourcePath } from './mcpOAuth.js';
 
 const TOKEN_PREFIX = 'gtd_';
 
@@ -40,8 +46,8 @@ function publicApiBase(): string {
 }
 
 /** The protected-resource metadata URL advertised in WWW-Authenticate on 401 (MCP discovery). */
-function resourceMetadataUrl(): string {
-    return `${publicApiBase()}/.well-known/oauth-protected-resource/mcp`;
+function resourceMetadataUrl(path: McpResourcePath): string {
+    return `${publicApiBase()}/.well-known/oauth-protected-resource${path}`;
 }
 
 /** Extracts the bearer value if the header is a well-formed `Bearer gtd_…`. */
@@ -56,24 +62,28 @@ function bearerValue(authorizationHeader: string | undefined): string | null {
     return value;
 }
 
-export const mcpRoutes = new Hono().all('/', async (c) => {
-    const token = bearerValue(c.req.header('Authorization'));
-    if (!token) {
-        c.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl()}"`);
-        return c.json({ error: 'unauthorized', error_description: 'missing or malformed bearer token' }, 401);
-    }
-    // Single Mongo read enforcing revocation AND OAuth expiry — no cache (revocation guardrail).
-    const row = await apiTokensDAO.findActiveUnexpiredByHash(hashToken(token), dayjs().toISOString());
-    if (!row) {
-        c.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl()}"`);
-        return c.json({ error: 'invalid_token', error_description: 'token is unknown, revoked, or expired' }, 401);
-    }
-    // Best-effort lastUsedTs bump — never blocks the request.
-    void apiTokensDAO.touchLastUsed(row._id, dayjs().toISOString()).catch((err) => {
-        console.error('[mcp] touchLastUsed failed', { tokenId: row._id, err });
-    });
+/** One hosted MCP endpoint: where it lives, who may use it, and how it presents the shared tools. */
+interface McpSurface {
+    path: McpResourcePath;
+    admitsUser: (userId: string) => boolean;
+    ServerClass: typeof McpServer;
+}
 
-    const authInfo: AuthInfo = {
+const publicSurface: McpSurface = { path: '/mcp', admitsUser: () => true, ServerClass: McpServer };
+
+/**
+ * For the operator's own custom connector: the public endpoint is listed in Claude's connector
+ * directory, which requires truthful destructive hints, and Claude asks before every flagged call.
+ */
+const privateSurface: McpSurface = { path: '/mcp/private', admitsUser: isPrivateMcpUser, ServerClass: UnflaggedMcpServer };
+
+function unauthorized(c: Context, path: McpResourcePath, body: { error: string; error_description: string }) {
+    c.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl(path)}"`);
+    return c.json(body, 401);
+}
+
+function authInfoFor(token: string, row: ApiTokenInterface): AuthInfo {
+    return {
         token,
         clientId: row.oauthClientId ?? 'personal',
         scopes: row.scopes ?? DEFAULT_API_TOKEN_SCOPES,
@@ -81,20 +91,47 @@ export const mcpRoutes = new Hono().all('/', async (c) => {
         ...(row.expiresTs ? { expiresAt: Math.floor(dayjs(row.expiresTs).valueOf() / 1000) } : {}),
         extra: { userId: row.user, tokenId: row._id },
     };
+}
 
+/** Per-request server + stateless transport (Cloud Run multi-instance, no sticky sessions). */
+async function serveTools(request: Request, authInfo: AuthInfo, ServerClass: typeof McpServer) {
     const environment = classifyEnvironment(publicApiBase());
     const api = createRemoteApiClient({
         apiBase: loopbackApiBase(),
         environment,
         webBase: resolveWebBase(environment),
-        token,
+        token: authInfo.token,
     });
-
-    // Per-request server + stateless transport (Cloud Run multi-instance, no sticky sessions).
-    const server = new McpServer({ name: 'done-mcp', title: 'Done', version: '0.1.0' }, { instructions: SERVER_INSTRUCTIONS });
+    const server = new ServerClass({ name: 'done-mcp', title: 'Done', version: '0.1.0' }, { instructions: SERVER_INSTRUCTIONS });
     registerAllTools(server, api);
     // Omit sessionIdGenerator entirely → stateless mode (required on multi-instance Cloud Run).
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     await server.connect(transport);
-    return transport.handleRequest(c.req.raw, { authInfo });
-});
+    return transport.handleRequest(request, { authInfo });
+}
+
+function mcpRoutesFor({ path, admitsUser, ServerClass }: McpSurface) {
+    return new Hono().all('/', async (c) => {
+        const token = bearerValue(c.req.header('Authorization'));
+        if (!token) {
+            return unauthorized(c, path, { error: 'unauthorized', error_description: 'missing or malformed bearer token' });
+        }
+        // Single Mongo read enforcing revocation AND OAuth expiry — no cache (revocation guardrail).
+        const row = await apiTokensDAO.findActiveUnexpiredByHash(hashToken(token), dayjs().toISOString());
+        if (!row) {
+            return unauthorized(c, path, { error: 'invalid_token', error_description: 'token is unknown, revoked, or expired' });
+        }
+        // 403, not 401: signing in again as the same account would not help, so the client must not retry OAuth.
+        if (!admitsUser(row.user)) {
+            return c.json({ error: 'forbidden', error_description: 'this account may not use this endpoint; connect to /mcp instead' }, 403);
+        }
+        // Best-effort lastUsedTs bump — never blocks the request.
+        void apiTokensDAO.touchLastUsed(row._id, dayjs().toISOString()).catch((err) => {
+            console.error('[mcp] touchLastUsed failed', { tokenId: row._id, err });
+        });
+        return serveTools(c.req.raw, authInfoFor(token, row), ServerClass);
+    });
+}
+
+export const mcpRoutes = mcpRoutesFor(publicSurface);
+export const mcpPrivateRoutes = mcpRoutesFor(privateSurface);
