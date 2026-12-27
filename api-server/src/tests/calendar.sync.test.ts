@@ -1899,8 +1899,8 @@ describe('POST /calendar/integrations/:id/sync', () => {
             // Echo back the supplied id so we can assert it's deterministic across calls below.
             return { eventId: options?.id ?? 'gcal-fallback' };
         });
-        // Force the first updateOne to fail mid-flight so the local link doesn't get written.
-        const updateOneSpy = vi.spyOn(itemsDAO, 'updateOne').mockRejectedValueOnce(new Error('mongo blip'));
+        // Force the link stamp's write to fail mid-flight so the local link doesn't get written.
+        const linkWriteSpy = vi.spyOn(itemsDAO, 'findOneAndUpdate').mockRejectedValueOnce(new Error('mongo blip'));
 
         const res1 = await authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
         expect(res1.status).toBe(200);
@@ -1915,9 +1915,9 @@ describe('POST /calendar/integrations/:id/sync', () => {
         const itemAfterFirst = await itemsDAO.findByOwnerAndId('item-idempotent-1', userId);
         expect(itemAfterFirst?.calendarEventId).toBeUndefined();
 
-        // Restore updateOne for the second pass; rig createEvent to throw 409 (the deterministic
+        // Restore the write for the second pass; rig createEvent to throw 409 (the deterministic
         // id is already on Google's side), simulating the expected GCal response on retry.
-        updateOneSpy.mockRestore();
+        linkWriteSpy.mockRestore();
         createSpy.mockReset();
         const conflictErr = Object.assign(new Error('Conflict'), { code: 409 });
         createSpy.mockRejectedValue(conflictErr);
@@ -1935,6 +1935,53 @@ describe('POST /calendar/integrations/:id/sync', () => {
         // 409-relink has no insert response to read htmlLink from (and we deliberately skip an
         // extra events.get on this rare retry path) — the link stays unset, as before.
         expect(linked?.htmlLink).toBeUndefined();
+    });
+
+    it('a relinked event whose catch-up push failed: the next sync neither takes the old Google state nor leaves it there', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        const earlierAttempt = dayjs().subtract(2, 'minute').toISOString();
+        const editedSince = dayjs().subtract(1, 'minute').toISOString();
+        const start = dayjs().add(1, 'day').toISOString();
+        await itemsDAO.insertOne({
+            _id: 'item-relinked',
+            user: userId,
+            status: 'calendar',
+            title: 'Edited since',
+            timeStart: start,
+            timeEnd: start,
+            createdTs: earlierAttempt,
+            updatedTs: editedSince,
+        });
+        const eventId = buildDeterministicGCalId('item-relinked', 'int-1');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsFull').mockResolvedValue({ events: [], nextSyncToken: 'tok-1' });
+        vi.spyOn(GoogleCalendarProvider.prototype, 'createEvent').mockRejectedValue(Object.assign(new Error('Conflict'), { code: 409 }));
+        const updateSpy = vi
+            .spyOn(GoogleCalendarProvider.prototype, 'updateEvent')
+            .mockRejectedValueOnce(Object.assign(new Error('Rate Limit Exceeded'), { code: 429 }))
+            .mockResolvedValue(undefined);
+
+        const sync = () => authenticatedRequest(app, { method: 'POST', path: '/calendar/integrations/int-1/sync', sessionCookie });
+        expect((await sync()).status).toBe(200);
+        expect((await itemsDAO.findByOwnerAndId('item-relinked', userId))?.calendarEventId).toBe(eventId);
+        expect(updateSpy).toHaveBeenCalledOnce();
+
+        // The next run is told about the event as the earlier attempt left it.
+        const eventOfEarlierAttempt: GCalEvent = {
+            id: eventId,
+            title: 'Created',
+            timeStart: start,
+            timeEnd: start,
+            updated: earlierAttempt,
+            status: 'confirmed',
+        };
+        vi.spyOn(GoogleCalendarProvider.prototype, 'listEventsIncremental').mockResolvedValue({ events: [eventOfEarlierAttempt], nextSyncToken: 'tok-2' });
+        expect((await sync()).status).toBe(200);
+
+        expect((await itemsDAO.findByOwnerAndId('item-relinked', userId))?.title).toBe('Edited since');
+        expect(updateSpy).toHaveBeenCalledTimes(2);
+        expect(updateSpy.mock.lastCall?.[2]).toMatchObject({ title: 'Edited since' });
     });
 
     // ── Idempotent backfill: relink naked routines onto real twins instead of cloning ──────────

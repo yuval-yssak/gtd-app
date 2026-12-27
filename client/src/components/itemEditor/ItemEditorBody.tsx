@@ -360,7 +360,7 @@ export function ItemEditorBody({
     // Live mirror of the GCal-owned fields the meeting editor mutates. Seeded from `item` on mount
     // (the body remounts on `key={item._id}` per ItemEditorBody contract). Kept separate from
     // `calForm` because attendees aren't a calendar form input — they live on the item itself and
-    // are pushed via their own queueSyncOp path (rsvp / attendee-update), independent of Save.
+    // are pushed via their own local write (rsvp / attendee-update), independent of Save.
     const [liveAttendees, setLiveAttendees] = useState<GCalAttendee[] | undefined>(item.attendees);
     const [scopeMissingReconsentUrl, setScopeMissingReconsentUrl] = useState<string | null>(null);
     // Deferred save state. When the SendUpdatesDialog needs to fire we stash the normalized
@@ -588,7 +588,7 @@ export function ItemEditorBody({
 
     // Generate-brief precondition: commit the debounced title/notes and push the queued op to
     // the server, so the model reads the text the user sees (NotesSection's blur does not flush).
-    // dispatchOpFlush, not waitForPendingFlush: queueSyncOp's fire-and-forget dispatch has not
+    // dispatchOpFlush, not waitForPendingFlush: the local write's fire-and-forget dispatch has not
     // started its flush yet at this point (it first awaits an IDB read), so waiting on an
     // in-flight flush would resolve immediately with the op still queued. The dispatch awaits the
     // actual push — joining a flush already running — and pivots to the owner's session for a

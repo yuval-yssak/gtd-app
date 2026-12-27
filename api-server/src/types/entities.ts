@@ -47,7 +47,26 @@ export const GCAL_OWNED_ITEM_KEYS = ['organizer', 'creator', 'attendees', 'respo
  */
 export const GCAL_OWNED_ROUTINE_KEYS = ['organizer', 'creator', 'attendees', 'responseStatus', 'eventType', 'meetingLink', 'location', 'htmlLink'] as const;
 
-export interface ItemInterface {
+/**
+ * What every synced row can carry besides its own fields.
+ *
+ * `rev` is the row's place in its owner's change sequence: each committed change takes the next
+ * number of the account's counter (`UserSyncStateInterface.head`) and stores it here
+ * (`lib/commitEntityChanges.ts`). It is written by that door and by nothing else.
+ *
+ * Until every writer goes through the door (docs/plans/sync-convergence.md, Phase 2) the value is
+ * NOT a version to rely on: a writer that has not moved yet changes a row and leaves its `rev`
+ * where it was, or drops it with a whole-row replace. Nothing reads it before Phase 3.
+ *
+ * Server-only. It is taken off every row and op snapshot sent to a device and off every snapshot
+ * that comes in (`lib/serverOnlyFields.ts`), because a device that held it would send it back,
+ * and a rolled-back server whose strict op schema does not know the field would refuse the push.
+ */
+export interface RevisionedRow {
+    rev?: number;
+}
+
+export interface ItemInterface extends RevisionedRow {
     /**
      * Client-generated UUID used as the MongoDB _id. Optional so MongoDB accepts documents created without one (e.g. in tests) but always present in practice.
      */
@@ -179,6 +198,14 @@ export interface ItemInterface {
      */
     lastSyncedNotes?: string;
     /**
+     * ISO datetime — when `notes` were last changed by anything other than Google. The local side
+     * of the inbound-notes comparison (`lib/notesAnchor.ts`), so a write that moves `updatedTs`
+     * without touching the notes cannot make them look newer than Google's. Absent on a row
+     * written before the anchor existed, or not edited since it was created: `updatedTs` stands in.
+     * Server-only: decided by the server on every write and never sent to a device.
+     */
+    notesEditedTs?: string;
+    /**
      * When true on a `calendar` item, `timeStart` and `timeEnd` are `YYYY-MM-DD` strings
      * (GCal's exclusive-end convention preserved verbatim) rather than ISO datetimes.
      */
@@ -237,7 +264,7 @@ export interface RoutineItemTemplate {
     notes?: string;
 }
 
-export interface RoutineInterface {
+export interface RoutineInterface extends RevisionedRow {
     _id: string;
     user: string;
     title: string;
@@ -347,6 +374,8 @@ export interface RoutineInterface {
      * See ItemInterface.lastSyncedNotes for full semantics.
      */
     lastSyncedNotes?: string;
+    /** When `template.notes` were last changed by anything other than Google. See ItemInterface.notesEditedTs. */
+    notesEditedTs?: string;
     /**
      * ISO datetime — equal to `event.updated` of the most recent inbound GCal master payload applied
      * to this routine. The structural conflict-resolution anchor for inbound GCal updates (rrule,
@@ -421,7 +450,7 @@ export interface RoutineInterface {
     }>;
 }
 
-export interface PersonInterface {
+export interface PersonInterface extends RevisionedRow {
     _id: string;
     user: string;
     name: string;
@@ -443,7 +472,7 @@ export interface PersonInterface {
     updatedTs: string;
 }
 
-export interface WorkContextInterface {
+export interface WorkContextInterface extends RevisionedRow {
     _id: string;
     user: string;
     /**
@@ -466,7 +495,7 @@ export interface WorkContextInterface {
  * stage (e.g. "Email", "Physical In Tray", "Voice recordings"). Lives outside the system —
  * the row is only a named checklist entry, not a container of items.
  */
-export interface ReviewInboxInterface {
+export interface ReviewInboxInterface extends RevisionedRow {
     _id: string;
     user: string;
     name: string;
@@ -506,7 +535,7 @@ export interface BriefVariants {
  * has its own LWW anchor and can never clobber an offline item edit (see docs/plans/item-brief.md,
  * "Why a sidecar"). One-to-one with the item: `_id === item._id`.
  */
-export interface ItemBriefInterface {
+export interface ItemBriefInterface extends RevisionedRow {
     /** Same value as the owning item's `_id` (one-to-one; O(1) lookup in Mongo and IDB). */
     _id?: string;
     user: string;
@@ -555,7 +584,7 @@ export interface ClaudeAskResult {
  * entity written ONLY by the server — devices read it but never push it (`/sync/push` drops it).
  * Many per item, newest shown first.
  */
-export interface ClaudeAskInterface {
+export interface ClaudeAskInterface extends RevisionedRow {
     _id?: string;
     user: string;
     itemId: string;
@@ -734,7 +763,7 @@ export interface OperationInterface {
      * non-calendar status (inbox/nextAction/waitingFor/somedayMaybe). Clients strip the GCal
      * linkage fields off such snapshots before pushing, so by the time pushback runs the op
      * itself no longer knows which GCal event to remove — this sidecar (hydrated server-side
-     * before `applyEntityOp` overwrites the row) carries that evidence. Absent otherwise.
+     * before `applyOpToStoredRow` overwrites the row) carries that evidence. Absent otherwise.
      *
      * Intentionally persisted with the op (not stripped before insert): detach ops are rare, the
      * duplicate snapshot is small relative to op-log volume, and keeping it makes the persisted
@@ -742,7 +771,7 @@ export interface OperationInterface {
      */
     detachedCalendar?: ItemInterface;
     /**
-     * Server-set (`hydrateItemCarryForwards`) on an item trash update that lands on a row ALREADY in
+     * Server-set (`carryForwardOntoItemOp`) on an item trash update that lands on a row ALREADY in
      * trash — an edit of a trashed item. Pushback removes nothing from Google for it: only the move
      * into trash deletes the event or cancels the occurrence, so a later edit cannot cancel a missed
      * occurrence that Google deliberately kept. Persisted so a Retry replays the same decision.
@@ -754,7 +783,7 @@ export interface OperationInterface {
     rsvp?: RsvpOpPayload;
     /**
      * Set true when the op's GCal side-effect threw (pushback has no retry loop; only the RSVP replay
-     * does), or — with `failureReason: 'entity_missing'` — when `applyEntityOp` found no target row.
+     * does), or — with `failureReason: 'entity_missing'` — when `applyOpToStoredRow` found no target row.
      * Surfaced via SyncIssuesPanel. Never set for a push skipped on a suspended/revoked integration.
      */
     syncFailed?: boolean;
@@ -762,7 +791,7 @@ export interface OperationInterface {
     failureDetail?: string;
     failedTs?: string;
     /**
-     * Set true when `applyEntityOp` skipped this op because its target row no longer exists
+     * Set true when `applyOpToStoredRow` skipped this op because its target row no longer exists
      * (deleted or reassigned away) or because the snapshot claims a unique key another row owns.
      * Quarantine marker: `/sync/pull` excludes `notApplied` ops so other devices never replay a
      * change the server's collections never saw — replaying an update for a moved entity would
@@ -797,6 +826,45 @@ export interface EntityMoveReceiptInterface {
     fromUserId: string;
     toUserId: string;
     ts: string; // ISO datetime of the (first) move attempt
+}
+
+/**
+ * One row per account: `head`, the number of the account's latest committed change. Every commit
+ * through `lib/commitEntityChanges.ts` raises it inside the transaction that writes the rows, so
+ * a reader that sees `head = 120` can rely on every change up to 120 being visible — and two
+ * commits of one account can never both succeed without one having seen the other's `head`.
+ */
+export interface UserSyncStateInterface {
+    /** The user id: one counter per account. */
+    _id: string;
+    /** Same value as `_id`, so deletion and export select it like every other collection. */
+    user: string;
+    head: number;
+}
+
+/**
+ * What is left of a synced row once it is gone from an account: deleted, or moved to another
+ * account. It carries the `rev` of that change, so a device that asks for "everything after rev N"
+ * hears about the removal the same way it hears about an edit. Written and removed only by
+ * `lib/commitEntityChanges.ts`, in the transaction of the change itself; a row that comes back
+ * (re-created, or moved back) takes its tombstone away.
+ */
+export interface EntityTombstoneInterface {
+    /** `entityTombstoneId(user, entityType, entityId)`: at most one tombstone per row and account. */
+    _id: string;
+    user: string;
+    entityType: EntityType;
+    entityId: string;
+    rev: number;
+    /** ISO datetime of the commit. For the expiry Phase 3 adds; nothing compares it. */
+    deletedTs: string;
+    /** `updatedTs` of the row when it was removed. A row that comes back under this id is stamped past it. */
+    lastUpdatedTs: string;
+}
+
+/** The tombstone key. The row's own id cannot be the key: after a move the same id is gone from one account and present in another. */
+export function entityTombstoneId(userId: string, entityType: EntityType, entityId: string): string {
+    return `${userId}::${entityType}::${entityId}`;
 }
 
 export interface DeviceSyncStateInterface {
@@ -858,6 +926,32 @@ export interface DeviceSyncStateInterface {
      * Absent until the device reports a recognizable hash (older clients, or a build stamped 'unknown').
      */
     appVersion?: string;
+    /**
+     * ISO datetime this device last proved it holds what the server holds: its fingerprint over
+     * `(type, id, updatedTs)` equalled the server's (`GET /sync/digest`), straight away or after a
+     * repair. Absent until the first match. Shown in Settings → Connected devices.
+     */
+    lastVerifiedTs?: string;
+    /** ISO datetime of the device's last replica-check report, whatever its outcome. Tells a first check from a later one. */
+    lastCheckReportTs?: string;
+    /** Rows the replica check has replaced, restored or removed on this device, summed over every check since the row was created. */
+    rowsRepaired?: number;
+    /** ISO datetime of the last check that repaired at least one row. */
+    lastRepairTs?: string;
+    /**
+     * ISO datetime of the device's first replica-check report. Drift reported by a device that has
+     * never matched (`lastVerifiedTs` absent) is expected for a week from here — it is clearing what
+     * it collected before the check existed — and an error after that.
+     */
+    firstCheckReportTs?: string;
+    /** ISO datetime a drift report of this device was last LOGGED; reports inside the next minute are counted, not logged. */
+    lastDriftLogTs?: string;
+    /** As `lastDriftLogTs`, for reports holding a repair that did not stick (`notSticking`): they have their own line a minute. */
+    lastNotStickingLogTs?: string;
+    /** Drift reports answered without a log line since the last logged one (the flood limit). */
+    driftReportsNotLogged?: number;
+    /** ISO datetime the device last had "cannot be checked: unsent changes have not drained" logged; logged once a day. */
+    lastBlockedReportTs?: string;
 }
 
 /**

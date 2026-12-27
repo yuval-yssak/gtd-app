@@ -13,6 +13,7 @@ import { ConnectedDevices } from '../../components/settings/ConnectedDevices';
 import { CLAUDE_ROUTINE_SETTINGS_ANCHOR } from '../../components/settings/claudeRoutineSectionLogic';
 import { PersonalApiTokens } from '../../components/settings/PersonalApiTokens';
 import { SettingsSection } from '../../components/settings/SettingsSection';
+import { SyncCheckSection } from '../../components/settings/SyncCheckSection';
 import { useAppData } from '../../contexts/AppDataProvider';
 import { getOrCreateDeviceId } from '../../db/deviceId';
 import { requestAndRegisterPushSubscription } from '../../db/pushSubscription';
@@ -81,6 +82,7 @@ function SettingsPage() {
                 description="Every device signed in to this account keeps its own sync position, and sync history is retained until the slowest device catches up. Remove a device you no longer use to free the history it is holding on to."
                 isDivided
             >
+                <SyncCheckSection db={db} />
                 <ConnectedDevices db={db} />
             </SettingsSection>
             {/* Connect Claude via the hosted MCP endpoint (OAuth, no token) */}

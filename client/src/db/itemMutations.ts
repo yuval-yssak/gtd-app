@@ -6,11 +6,11 @@ import { recordGhostSnapshot } from '../lib/listGhosts';
 import { rankSectionKeyOf } from '../lib/rankSections';
 import type { EnergyLevel, GCalOpMeta, MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
 import { ROUTINE_ITEMS_LOCK, withCrossContextLock } from './crossContextLock';
-import { deleteItemById, getItemsAcrossUsers, putItem, topRankForUser } from './itemHelpers';
+import { getItemsAcrossUsers, topRankForUser } from './itemHelpers';
+import { commitLocalChange, commitLocalChanges, rowCreated, rowRemoved, rowUpdated, rsvpRecorded } from './localWrite';
 import { getRoutineById } from './routineHelpers';
 import { createNextRoutineItem, hasOpenNonCalendarRoutineItem, isCalendarRoutineExhausted, RruleExhaustedError } from './routineItemHelpers';
 import { updateRoutine } from './routineMutations';
-import { queueDeleteThenRemove, queueSyncOp } from './syncHelpers';
 
 function nowIso(): string {
     return dayjs().toISOString();
@@ -55,8 +55,7 @@ export async function collectItem(db: IDBPDatabase<MyDB>, userId: string, { titl
     const base = { ...buildBaseItem(userId, title), rank: await topRankForUser(db, userId) };
     // exactOptionalPropertyTypes: omit key rather than assigning undefined
     const item = notes?.trim() ? { ...base, notes: notes.trim() } : base;
-    await putItem(db, item);
-    await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
+    await commitLocalChange(db, rowCreated('item', item));
     return item;
 }
 
@@ -94,8 +93,7 @@ export async function clarifyToNextAction(db: IDBPDatabase<MyDB>, item: StoredIt
     const rank = item.status === 'inbox' || item.rank === undefined ? await topRankForUser(db, item.userId) : item.rank;
     const updated: StoredItem = { ...rest, status: 'nextAction', ...meta, rank, updatedTs: nowIso() };
     recordGhostIfLeavingList(item, updated);
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -140,8 +138,7 @@ export async function clarifyToCalendar(db: IDBPDatabase<MyDB>, item: StoredItem
         updatedTs: nowIso(),
     };
     recordGhostIfLeavingList(item, updated);
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -175,8 +172,7 @@ export async function clarifyToWaitingFor(db: IDBPDatabase<MyDB>, item: StoredIt
     } = item;
     const updated: StoredItem = { ...rest, status: 'waitingFor', ...meta, updatedTs: nowIso() };
     recordGhostIfLeavingList(item, updated);
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -202,8 +198,7 @@ export async function clarifyToInbox(db: IDBPDatabase<MyDB>, item: StoredItem): 
     } = item;
     const updated: StoredItem = { ...rest, status: 'inbox', updatedTs: nowIso() };
     recordGhostIfLeavingList(item, updated);
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -236,8 +231,7 @@ export async function clarifyToSomedayMaybe(db: IDBPDatabase<MyDB>, item: Stored
     } = item;
     const updated: StoredItem = { ...rest, status: 'somedayMaybe', ...meta, updatedTs: nowIso() };
     recordGhostIfLeavingList(item, updated);
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -310,15 +304,7 @@ async function disposeItem(db: IDBPDatabase<MyDB>, item: StoredItem, { kind, gca
     const updated: StoredItem = { ...withCompletionRecord(item, kind), status: kind, updatedTs: nowIso() };
     recordGhostIfLeavingList(item, updated);
     const writeDisposal = async () => {
-        await putItem(db, updated);
-        await queueSyncOp(db, {
-            opType: 'update',
-            entityType: 'item',
-            entityId: updated._id,
-            snapshot: updated,
-            userId: updated.userId,
-            ...(gcalMeta ? { gcalMeta } : {}),
-        });
+        await commitLocalChange(db, rowUpdated('item', updated, gcalMeta));
         await maybeCreateNextRoutineItem(db, item, kind);
     };
     await (item.routineId ? withCrossContextLock(ROUTINE_ITEMS_LOCK, writeDisposal) : writeDisposal());
@@ -438,10 +424,10 @@ export interface ReorderRequest {
 async function rekeyRows(db: IDBPDatabase<MyDB>, orderedItems: readonly StoredItem[], keys: readonly string[]): Promise<StoredItem[]> {
     const now = nowIso();
     const rekeyed = orderedItems.map((item, idx) => ({ ...item, rank: rankAt(keys, idx), updatedTs: now }));
-    for (const item of rekeyed) {
-        await putItem(db, item);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
-    }
+    await commitLocalChanges(
+        db,
+        rekeyed.map((item) => rowUpdated('item', item)),
+    );
     return rekeyed;
 }
 
@@ -614,8 +600,7 @@ export async function reorderItem(db: IDBPDatabase<MyDB>, request: ReorderReques
         return rebalanceAround(db, [...ranked.values()], moved, below);
     }
     const updated: StoredItem = { ...moved, rank, updatedTs: nowIso() };
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -631,8 +616,7 @@ async function rebalanceAround(db: IDBPDatabase<MyDB>, others: readonly StoredIt
 
 export async function updateItem(db: IDBPDatabase<MyDB>, item: StoredItem): Promise<StoredItem> {
     const updated: StoredItem = { ...item, updatedTs: nowIso() };
-    await putItem(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('item', updated));
     return updated;
 }
 
@@ -650,15 +634,7 @@ export async function releaseFromTickler(db: IDBPDatabase<MyDB>, item: StoredIte
  */
 export async function updateItemWithGcalMeta(db: IDBPDatabase<MyDB>, item: StoredItem, gcalMeta: Pick<GCalOpMeta, 'sendUpdates'>): Promise<StoredItem> {
     const updated: StoredItem = { ...item, updatedTs: nowIso() };
-    await putItem(db, updated);
-    await queueSyncOp(db, {
-        opType: 'update',
-        entityType: 'item',
-        entityId: updated._id,
-        snapshot: updated,
-        userId: updated.userId,
-        gcalMeta,
-    });
+    await commitLocalChange(db, rowUpdated('item', updated, gcalMeta));
     return updated;
 }
 
@@ -670,8 +646,7 @@ export async function updateItemWithGcalMeta(db: IDBPDatabase<MyDB>, item: Store
  */
 export async function updateItemAttendees(db: IDBPDatabase<MyDB>, item: StoredItem, attendees: StoredItem['attendees']): Promise<StoredItem> {
     const next: StoredItem = attendees && attendees.length > 0 ? { ...item, attendees, updatedTs: nowIso() } : stripAttendees({ ...item, updatedTs: nowIso() });
-    await putItem(db, next);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: next._id, snapshot: next, userId: next.userId });
+    await commitLocalChange(db, rowUpdated('item', next));
     return next;
 }
 
@@ -703,20 +678,15 @@ export async function queueOfflineRsvp(
         ...(rsvp.attendees ? { attendees: rsvp.attendees } : {}),
         updatedTs: nowIso(),
     };
-    await putItem(db, next);
-    await queueSyncOp(db, {
-        opType: 'rsvp',
-        entityType: 'item',
-        entityId: item._id,
-        snapshot: null,
-        userId: item.userId,
-        rsvp: {
+    await commitLocalChange(
+        db,
+        rsvpRecorded(next, {
             itemId: item._id,
             calendarEventId: rsvp.calendarEventId,
             calendarIntegrationId: rsvp.calendarIntegrationId,
             responseStatus: rsvp.responseStatus,
-        },
-    });
+        }),
+    );
     return next;
 }
 
@@ -756,22 +726,12 @@ export async function recordRoutineInstanceModification(
 
 export async function removeItem(db: IDBPDatabase<MyDB>, itemId: string): Promise<void> {
     // Read the owning userId before delete so the queued op is scoped to the right account.
-    // Falling back to the active account (queueSyncOp's default) is wrong when the deleted
+    // Falling back to the active account (the helper's default) is wrong when the deleted
     // item belongs to a non-active session (unified-view world).
     const existing = await db.get('items', itemId);
     // Hard deletes leave a list too — record the ghost so the row fades out in place.
     if (existing) {
         recordGhostSnapshot(existing);
     }
-    await queueDeleteThenRemove(
-        db,
-        {
-            opType: 'delete',
-            entityType: 'item',
-            entityId: itemId,
-            snapshot: null,
-            ...(existing?.userId ? { userId: existing.userId } : {}),
-        },
-        () => deleteItemById(db, itemId),
-    );
+    await commitLocalChange(db, rowRemoved('item', itemId, existing?.userId));
 }

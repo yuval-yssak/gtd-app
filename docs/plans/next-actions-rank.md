@@ -29,7 +29,7 @@ This file is self-contained. Nothing below depends on the conversation that prod
   and jams the client queue); **op identity is stamped at insert time** (`lib/opIdentity.ts`,
   `toServerOperation`); and **every implementation step adds unit + e2e coverage**.
 - Prerequisites to run the checks: API tests need a local Mongo
-  (`docker run -d --rm --name gtd-test-mongo -p 27017:27017 mongo:8.0`); Playwright starts the API
+  (`./scripts/start-test-mongo.sh` — a single-node replica set since the commit door); Playwright starts the API
   with `TZ=UTC BRIEF_FAKE_MODEL=1` and reuses an already-running server **with its own env**, so
   restart any dev server under those vars first; check `lsof -i :4000 -i :4173` before a run. If
   working in a worktree, `./scripts/setup-worktree.sh` copies the gitignored `.env` files. The stop
@@ -48,8 +48,8 @@ This file is self-contained. Nothing below depends on the conversation that prod
   input order is IndexedDB's `userId` index order, i.e. by `_id`, not insertion time). The Weekly
   Review walks the same comparator (`reviewFlowState.ts` → `stageEligibleItems`, case
   `nextActions`). No manual ordering exists anywhere and no drag library is installed.
-- Sync facts the design leans on. Server apply is a whole-document `replaceById`
-  (`api-server/src/lib/applyEntityOp.ts`); LWW is `existing.updatedTs <= incoming.updatedTs`
+- Sync facts the design leans on. Server apply is a whole-document replace
+  (`api-server/src/lib/applyOpToStoredRow.ts`); LWW is `existing.updatedTs <= incoming.updatedTs`
   (ties go to the incoming snapshot, same on the client in `client/src/db/syncHelpers.ts`). Every
   server write path — `/sync/push`, v1 PATCH, `/v1/operations/batch`, routine generation,
   `ownerMove` — funnels through `stampSnapshot` in `api-server/src/lib/applyOperation.ts`.

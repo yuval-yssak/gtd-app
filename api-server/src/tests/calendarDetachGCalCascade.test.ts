@@ -199,7 +199,7 @@ describe('calendar → active-status transition cascades to GCal event removal',
 
         const op = await applyAndPublishOperation(
             userId,
-            // Stale op: updatedTs is older than the stored row's, so applyEntityOp won't replace it.
+            // Stale op: updatedTs is older than the stored row's, so applyOpToStoredRow won't replace it.
             { entityType: 'item', opType: 'update', entityId: 'item-cal-1', snapshot: detachedSnapshot('nextAction', { updatedTs: '2026-05-11T00:00:00Z' }) },
             { deviceId: 'api:tok-1' },
         );

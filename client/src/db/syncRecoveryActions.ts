@@ -1,7 +1,8 @@
 import type { IDBPDatabase } from 'idb';
 import { SYNC_RECOVERY_IDLE, setSyncRecoveryState } from '../contexts/syncRecoveryStore';
 import { triggerAppResourceRefresh } from '../data/appResource';
-import type { EntityType, MyDB } from '../types/MyDB';
+import { ENTITY_STORE_BY_TYPE } from '../lib/entityStores';
+import type { MyDB } from '../types/MyDB';
 import { withAccountSession } from './multiUserSync';
 import { bootstrapFromServerUnguarded, flushSyncQueue } from './syncHelpers';
 import { describeQueuedOp, errorMessageOf, readQueuedOpsForUser } from './syncRecovery';
@@ -80,27 +81,25 @@ async function runBootstrapPhase(db: IDBPDatabase<MyDB>, userId: string, task: (
     }
 }
 
-const ENTITY_STORE_BY_TYPE: Record<EntityType, 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks'> = {
-    item: 'items',
-    routine: 'routines',
-    person: 'people',
-    workContext: 'workContexts',
-    reviewInbox: 'reviewInboxes',
-    itemBrief: 'itemBriefs',
-    claudeAsk: 'claudeAsks',
-};
-
+/**
+ * Discards the account's queued ops, and with each discarded `create` the row it wrote at capture
+ * time: that entity never reached the server, so the put-only bootstrap that follows can neither
+ * remove nor overwrite it, and it would survive as a visible-but-unsyncable zombie. One
+ * transaction, so a tab that dies here leaves either the whole queue or none of it — never an op
+ * without its row. Not a local edit, hence not `commitLocalChanges`: nothing is queued.
+ */
 async function deleteQueuedOpsForUser(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
     const ops = await readQueuedOpsForUser(db, userId);
-    // Discarded `create` ops leave behind the entity rows they wrote at capture time (offline-first
-    // writes IDB before queueing). Those entities never reached the server, so the put-only
-    // bootstrap that follows can neither remove nor overwrite them — delete the rows here or they
-    // survive locally as visible-but-unsyncable zombies.
     const discardedCreates = ops.filter((op) => op.opType === 'create');
-    await Promise.all(discardedCreates.map((op) => db.delete(ENTITY_STORE_BY_TYPE[op.entityType], op.entityId)));
-    // id is always present on rows fetched from IDB; the type reflects pre-insert optionality.
-    const ids = ops.flatMap((op) => (op.id === undefined ? [] : [op.id]));
-    await Promise.all(ids.map((id) => db.delete('syncOperations', id)));
+    const stores = [...new Set(discardedCreates.map((op) => ENTITY_STORE_BY_TYPE[op.entityType]))];
+    const tx = db.transaction(['syncOperations', ...stores], 'readwrite');
+    const queue = tx.objectStore('syncOperations');
+    await Promise.all([
+        ...discardedCreates.map((op) => tx.objectStore(ENTITY_STORE_BY_TYPE[op.entityType]).delete(op.entityId)),
+        // id is always present on rows fetched from IDB; the type reflects pre-insert optionality.
+        ...ops.flatMap((op) => (op.id === undefined ? [] : [queue.delete(op.id)])),
+        tx.done,
+    ]);
 }
 
 /** Bootstrap → idle → refresh the UI so bootstrapped data appears without a manual reload. */

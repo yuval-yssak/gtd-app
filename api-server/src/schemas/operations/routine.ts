@@ -12,6 +12,7 @@ import {
     isoDateTime,
     nonEmptyString,
     rruleSchema,
+    storedRevision,
 } from './shared.js';
 
 const routineItemTemplateSchema = z
@@ -109,6 +110,8 @@ export const RoutineSnapshotSchema = z
         // unrecognized_keys, jamming the client's push queue ("Sync failed"). See entities.ts.
         lastSyncedFromGCalTs: isoDateTime.optional(),
         lastSyncedNotes: z.string().optional(),
+        // Server-only notes anchor — see the item schema.
+        notesEditedTs: isoDateTime.optional(),
         // GCal master-mirror fields — see entities.ts GCAL_OWNED_ROUTINE_KEYS.
         organizer: gcalPersonSchema.optional(),
         creator: gcalPersonSchema.optional(),
@@ -125,6 +128,7 @@ export const RoutineSnapshotSchema = z
         retiredByGCal: z.boolean().optional(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
         startDate: isoDate.optional(),
         calendarItemTemplate: calendarItemTemplateSchema.optional(),
         lastGeneratedDate: isoDateOrDateTime.optional(),

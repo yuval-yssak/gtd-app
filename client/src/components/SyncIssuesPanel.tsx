@@ -5,7 +5,7 @@ import { SYNC_ISSUES_REFRESH_EVENT } from '../contexts/syncIssuesEvents';
 import { Badge, Button, Dialog, DialogContent, DialogTitle, IconButton, Text, Tooltip } from '../designSystem';
 import { useOnline } from '../hooks/useOnline';
 import styles from './SyncIssuesPanel.module.css';
-import { syncIssueRowText } from './syncIssueRowLogic';
+import { collapseRepeatedPushes, type SyncIssueRowGroup, syncIssueRowText } from './syncIssueRowLogic';
 
 /** Polling fallback (ms) — covers the case where no sync activity has fired in a while. */
 const POLL_INTERVAL_MS = 30_000;
@@ -49,22 +49,23 @@ export function SyncIssuesPanel() {
         };
     }, [refetch, isOnline]);
 
-    if (issues.length === 0 && !isOpen) {
+    const rows = collapseRepeatedPushes(issues);
+    if (rows.length === 0 && !isOpen) {
         return null;
     }
-    const countLabel = `${issues.length} sync issue${issues.length === 1 ? '' : 's'}`;
+    const countLabel = `${rows.length} sync issue${rows.length === 1 ? '' : 's'}`;
 
     return (
         <>
             <Tooltip title={countLabel}>
                 <IconButton
                     size="sm"
-                    tone={issues.length > 0 ? 'warning' : 'neutral'}
+                    tone={rows.length > 0 ? 'warning' : 'neutral'}
                     aria-label={countLabel}
                     onClick={() => setIsOpen(true)}
                     data-testid="syncIssuesBadge"
                 >
-                    <Badge count={issues.length} tone="error">
+                    <Badge count={rows.length} tone="error">
                         <TriangleAlert />
                     </Badge>
                 </IconButton>
@@ -79,14 +80,14 @@ export function SyncIssuesPanel() {
                     </IconButton>
                 </div>
                 <DialogContent className={styles.content}>
-                    {issues.length === 0 ? (
+                    {rows.length === 0 ? (
                         <Text variant="bodySm" tone="secondary">
                             No sync issues right now.
                         </Text>
                     ) : (
                         <ul className={styles.list}>
-                            {issues.map((issue) => (
-                                <SyncIssueRow key={issue._id} issue={issue} onChanged={refetch} />
+                            {rows.map((row) => (
+                                <SyncIssueRow key={row.issue._id} row={row} onChanged={refetch} />
                             ))}
                         </ul>
                     )}
@@ -97,11 +98,11 @@ export function SyncIssuesPanel() {
 }
 
 interface SyncIssueRowProps {
-    issue: SyncIssue;
+    row: SyncIssueRowGroup;
     onChanged: () => Promise<void>;
 }
 
-function SyncIssueRow({ issue, onChanged }: SyncIssueRowProps) {
+function SyncIssueRow({ row: { issue, opIds }, onChanged }: SyncIssueRowProps) {
     // useTransition gives a pending flag without a hand-rolled boolean state. The Retry/Dismiss
     // buttons both route through `startAction` so concurrent clicks de-dupe automatically.
     const [isPending, startAction] = useTransition();
@@ -109,14 +110,18 @@ function SyncIssueRow({ issue, onChanged }: SyncIssueRowProps) {
 
     function onRetry() {
         startAction(async () => {
-            await retrySyncIssue(issue._id);
+            // One after another: each retry replays its op's push, and two at once would race to Google.
+            await opIds.reduce(async (earlier, opId) => {
+                await earlier;
+                await retrySyncIssue(opId);
+            }, Promise.resolve());
             await onChanged();
         });
     }
 
     function onDismiss() {
         startAction(async () => {
-            await dismissSyncIssue(issue._id);
+            await Promise.all(opIds.map(dismissSyncIssue));
             await onChanged();
         });
     }

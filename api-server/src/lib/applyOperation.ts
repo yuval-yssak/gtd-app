@@ -11,16 +11,18 @@ import type {
     RoutineInterface,
     RsvpOpPayload,
 } from '../types/entities.js';
-import { type ApplyEntityOpOutcome, applyEntityOp, hydrateCalendarDetachSnapshots, hydrateDeleteSnapshots } from './applyEntityOp.js';
+import type { ApplyEntityOpOutcome } from './applyEntityOp.js';
+import { applyOpToStoredRow } from './applyOpToStoredRow.js';
 import { maybeScheduleInlineBriefs } from './brief/briefInlineHook.js';
 import { buildCalendarProvider } from './buildCalendarProvider.js';
 import { stripDeprecatedFocus } from './deprecatedFocus.js';
-import { hydrateItemCarryForwards } from './itemCarryForward.js';
+import type { ItemCarryForwardOptions } from './itemCarryForward.js';
 import { type NotifyChangeOptions, notifyChange, notifyChanges } from './notifyChange.js';
 import { allocateOpIdentity } from './opIdentity.js';
 import { maybeCascadeReferenceRemoval } from './referenceCascades.js';
 import { withoutExceptionsPastSeriesEnd } from './routineExceptionPrune.js';
 import { replayRsvpOp } from './rsvpReplay.js';
+import { withoutNotesAnchor } from './serverOnlyFields.js';
 
 export interface RawOperation {
     entityType: EntityType;
@@ -75,7 +77,7 @@ export interface ApplyOptions {
      */
     serverStampUpdatedTs?: boolean;
     /**
-     * Skip the calendar-link half of `hydrateItemCarryForwards`. That carry-forward exists for CLIENT-built snapshots,
+     * Skip the calendar-link half of `carryForwardOntoItemOp`. That carry-forward exists for CLIENT-built snapshots,
      * which lack a server-owned calendar field only because the device has not pulled it yet. A
      * server path that builds its snapshots from the stored rows and omits such a field on purpose —
      * today the routine pause, which frees `calendarInstanceEventId` on the items it trashes so the
@@ -166,7 +168,8 @@ export interface OpStamp {
 function stampSnapshot(snapshot: EntitySnapshot, userId: string, stamp: OpStamp): EntitySnapshot {
     // The one place every write path funnels through — so the deprecated `focus` flag dies here
     // rather than at each of the ~40 call sites (see `lib/deprecatedFocus.ts`).
-    const owned = { ...stripDeprecatedFocus(snapshot), user: userId };
+    // So does the notes anchor a snapshot carries: no value from outside is kept (`lib/serverOnlyFields.ts`).
+    const owned = { ...withoutNotesAnchor(stripDeprecatedFocus(snapshot)), user: userId };
     if (!stamp.serverStampUpdatedTs) {
         return clampUpdatedTs(owned, stamp.now);
     }
@@ -186,7 +189,7 @@ function withoutDeadRoutineExceptions(entityType: EntityType, snapshot: EntitySn
  * Builds the server-authoritative op from a raw client op: server-assigned `_id` and `ts`, the
  * caller-supplied `user` stripped and re-stamped (the misroute guard in `/sync/push` rejects
  * mismatches up-front; this is defense in depth), and `updatedTs` clamped to server time.
- * Exported for `lib/ownerMove.ts`, which persists its ops directly (no `applyEntityOp` leg —
+ * Exported for `lib/ownerMove.ts`, which persists its ops directly (no `applyOpToStoredRow` leg —
  * the atomic owner flip already wrote the collection) but must stamp them identically.
  *
  * `stamp.now` governs only the snapshot's timestamp authority (`updatedTs` clamp / server-stamp).
@@ -218,9 +221,9 @@ export function toServerOperation(userId: string, raw: RawOperation, stamp: OpSt
  * Pipeline:
  *   1. Validate (Zod + status×field matrix). Permissive by default; `strict: true` throws.
  *   2. Build server `Operation` (assign _id, ts, server-authoritative user, deviceId).
- *   3. Hydrate delete-op snapshots from DB (so the GCal cascade and reference cascades have the
- *      pre-delete state for items, routines, people, and workContexts).
- *   4. `applyEntityOp` — last-write-wins persist into the target collection.
+ *   3. Hydrate the op from the stored row (pre-delete state for the GCal and reference cascades,
+ *      the detached calendar row, server-owned field carry-forwards) and
+ *   4. persist it last-write-wins, conditional on that same read — `applyOpToStoredRow`.
  *   5. Insert the op into the operations collection.
  *   6. `notifyChange` — SSE + web push + GCal pushback + webhook fan-out.
  *
@@ -231,7 +234,7 @@ export async function applyAndPublishOperation(userId: string, raw: RawOperation
     return op;
 }
 
-/** Return shape of `applyAndPublishOperationWithOutcome`: the persisted op plus what `applyEntityOp` reported. */
+/** Return shape of `applyAndPublishOperationWithOutcome`: the persisted op plus what `applyOpToStoredRow` reported. */
 export interface ApplyOperationResult {
     op: OperationInterface;
     outcome: ApplyEntityOpOutcome;
@@ -270,28 +273,12 @@ export async function applyAndPublishOperationWithOutcome(userId: string, raw: R
     const now = opts.now ?? dayjs().toISOString();
     const op = toServerOperation(userId, raw, { deviceId: opts.deviceId, now, ...(opts.serverStampUpdatedTs ? { serverStampUpdatedTs: true } : {}) });
 
-    // Step 3 — delete-op snapshot hydration. Mutates op.snapshot in place so the downstream
-    // notify fan-out (GCal pushback, person/workContext reference cascades) has the pre-delete
-    // state to work from. Covers items, routines, people, and workContexts uniformly.
-    await hydrateDeleteSnapshots(userId, [op]);
-
-    // Step 3b — calendar-detach hydration. An item update that moves a calendar item to an
-    // active non-calendar status arrives with the GCal linkage already stripped (status matrix);
-    // capture the pre-update row on `op.detachedCalendar` so pushback can remove the GCal event.
-    // Must also run before `applyEntityOp` — afterwards the linkage is gone from the DB too.
-    await hydrateCalendarDetachSnapshots(userId, [op]);
-
-    // Step 3c — server-owned field carry-forward. A snapshot that never learned the server-stamped
-    // Google link (the client edited/completed before pulling it) or the item's `rank` would erase
-    // them on apply; merge the stored row's server-owned fields into `op.snapshot` first, so the
-    // row, the op log and the GCal pushback all carry them. Must run before `applyEntityOp`.
-    await hydrateItemCarryForwards(userId, [op], { skipCalendarLink: opts.skipCalendarLinkCarryForward });
-
-    // Steps 4 + 5 — persist + log. Apply first so a failure in `applyEntityOp` leaves no op in
+    // Steps 3 + 4 — hydrate from the stored row and persist, as one conditional step (see
+    // `applyOpToStoredRow`): the pre-delete snapshot for the fan-out, the calendar row a status
+    // change detaches, and the server-owned fields a client snapshot lacks all come from the same
+    // read the write is conditional on. Apply before logging, so a failure here leaves no op in
     // the log; otherwise other devices would replay an op the server's collections never saw.
-    // (The batch path below runs these in parallel as an accepted compromise inherited from the
-    // `/sync/push` throughput target — single-batch ops should never target the same entityId.)
-    const outcome = await applyEntityOp(userId, op);
+    const outcome = await applyOpToStoredRow(userId, op, { skipCalendarLink: opts.skipCalendarLinkCarryForward });
     // Quarantine: an update whose row is gone, or whose snapshot claims a unique key another row
     // owns, was NOT applied. The op is still inserted (audit trail + SyncIssuesPanel surface) but
     // marked so `/sync/pull` never delivers it — other devices replaying it would resurrect an
@@ -336,8 +323,59 @@ export async function applyAndPublishOperationWithOutcome(userId: string, raw: R
     return { op, outcome };
 }
 
+/** What applying a batch produced: an outcome per op that was attempted, and the first failure if a row's ops stopped short. */
+interface BatchApply {
+    /** Index-aligned with the batch; a hole is an op never attempted because an earlier op of its row failed. */
+    outcomes: (ApplyEntityOpOutcome | undefined)[];
+    failure?: { error: unknown };
+}
+
+type IndexedOp = { op: OperationInterface; idx: number };
+
+/**
+ * Applies a batch: rows in parallel, the ops of one row one after the other in batch order.
+ *
+ * Each apply is a read of the row followed by a write, so two ops for one row run side by side
+ * both decide against the row as it stood before the batch — an older update could overwrite a
+ * newer one, a create-then-delete left the row behind, a create-then-update quarantined the
+ * update as "row missing". In order, each op meets the row the previous one left.
+ */
+async function applyInBatchOrderPerRow(userId: string, ops: OperationInterface[], opts: ItemCarryForwardOptions): Promise<BatchApply> {
+    const rowResults = await Promise.all(groupedByRow(ops).map((rowOps) => applyRowOpsInOrder(userId, rowOps, opts)));
+    const outcomes = ops.map((_, idx) => rowResults.flatMap((row) => row.settled).find((settled) => settled.idx === idx)?.outcome);
+    const failure = rowResults.find((row) => row.failure)?.failure;
+    return { outcomes, ...(failure ? { failure } : {}) };
+}
+
+/** The batch split per row, each row's ops in batch order. (`Map.groupBy` is ES2024; the build targets ES2023.) */
+function groupedByRow(ops: OperationInterface[]): IndexedOp[][] {
+    const perRow = ops.reduce((rows, op, idx) => {
+        const rowKey = `${op.entityType}:${op.entityId}`;
+        return rows.set(rowKey, [...(rows.get(rowKey) ?? []), { op, idx }]);
+    }, new Map<string, IndexedOp[]>());
+    return [...perRow.values()];
+}
+
+interface RowApply {
+    settled: { idx: number; outcome: ApplyEntityOpOutcome }[];
+    failure?: { error: unknown };
+}
+
+/** Stops at the first op that throws: a later op of the same row was queued on top of it. */
+async function applyRowOpsInOrder(userId: string, rowOps: IndexedOp[], opts: ItemCarryForwardOptions): Promise<RowApply> {
+    const settled: RowApply['settled'] = [];
+    for (const { op, idx } of rowOps) {
+        try {
+            settled.push({ idx, outcome: await applyOpToStoredRow(userId, op, opts) });
+        } catch (error) {
+            return { settled, failure: { error } };
+        }
+    }
+    return { settled };
+}
+
 /** `outcomes` is index-aligned with the batch by construction; a hole is a broken invariant, never "applied". */
-function outcomeAt(outcomes: ApplyEntityOpOutcome[], idx: number, op: OperationInterface): ApplyEntityOpOutcome {
+function outcomeAt(outcomes: (ApplyEntityOpOutcome | undefined)[], idx: number, op: OperationInterface): ApplyEntityOpOutcome {
     const outcome = outcomes[idx];
     if (!outcome) {
         throw new Error(`batch outcome missing for op ${idx} (${op.entityId})`);
@@ -400,7 +438,8 @@ async function runReferenceCascades(ops: OperationInterface[]): Promise<void> {
 
 /**
  * Batch variant — `/sync/push` receives an array of client ops in one request. Validates each,
- * builds server ops, hydrates routine deletes, persists, and fans out once.
+ * builds server ops, applies them (rows in parallel, one row's ops in batch order), logs them and
+ * fans out once.
  *
  * Permissive mode: validation failures are logged per-op and the batch proceeds. The audit
  * script + this log feed Phase 1 step 8.
@@ -408,7 +447,7 @@ async function runReferenceCascades(ops: OperationInterface[]): Promise<void> {
  * Strict mode (post-flip): the first failing op aborts the whole batch — returned as
  * `OperationValidationError`. No partial application: nothing is persisted on failure.
  *
- * Returns the persisted ops plus an index-aligned `outcomes` array (what `applyEntityOp`
+ * Returns the persisted ops plus an index-aligned `outcomes` array (what `applyOpToStoredRow`
  * reported per op) so the public batch route can surface per-op apply status.
  */
 export async function applyAndPublishOperations(userId: string, raws: RawOperation[], opts: ApplyOptions): Promise<ApplyOperationsResult> {
@@ -455,46 +494,79 @@ export async function applyAndPublishOperations(userId: string, raws: RawOperati
         toServerOperation(userId, raw, { deviceId: opts.deviceId, now, ...(opts.serverStampUpdatedTs ? { serverStampUpdatedTs: true } : {}) }),
     );
 
-    // Hydrate delete-op snapshots before the apply Promise.all races against the deletion.
-    // Covers items / routines / people / workContexts; needed so the downstream fan-out has the
-    // pre-delete state for GCal cancellation and reference cascades.
-    await hydrateDeleteSnapshots(userId, ops);
-
-    // Calendar-detach hydration — same before-apply constraint as the delete hydration above:
-    // the pre-update row must be captured before the Promise.all below overwrites it.
-    await hydrateCalendarDetachSnapshots(userId, ops);
-
-    // Server-owned field carry-forward — same before-apply constraint (see the single-op path).
-    await hydrateItemCarryForwards(userId, ops, { skipCalendarLink: opts.skipCalendarLinkCarryForward });
-
-    restampOpIdentities(ops);
-    const [, outcomes] = await Promise.all([operationsDAO.insertMany(ops), Promise.all(ops.map((op) => applyEntityOp(userId, op)))]);
-
-    // Quarantine skipped-missing / duplicate-key ops (see the single-op path). Rows were already
-    // inserted by the parallel insertMany above, so the markers are written back with an update;
-    // the in-memory op is stamped too so the notify/cascade filters below see the same state.
-    const quarantined = ops.flatMap((op, idx) => {
-        const reason = quarantineReasonFor(outcomeAt(outcomes, idx, op));
-        return reason ? [{ op, reason }] : [];
+    const { outcomes, failure } = await applyInBatchOrderPerRow(userId, ops, { skipCalendarLink: opts.skipCalendarLinkCarryForward });
+    const settled = ops.flatMap((op, idx) => {
+        const outcome = outcomes[idx];
+        return outcome ? [{ op, outcome }] : [];
     });
-    for (const { op, reason } of quarantined) {
-        markOpNotApplied(op, now, reason);
-        await operationsDAO.updateOne({ _id: op._id }, { $set: buildNotAppliedMarkers(now, reason) });
+    await logSettledOps(settled, now);
+    const publication: BatchPublication = { settled, opts };
+    // A row's op failed mid-batch (a Mongo error, a row that kept changing). The request fails, so
+    // a first-party client keeps the whole batch queued and pushes it again — but the rows that did
+    // settle have changed, and for some of them this is the only chance to act on it: a delete
+    // re-pushed later finds no row, so it has no Google link left to remove and nothing to cascade from.
+    if (failure) {
+        await publishBeforeFailing(publication);
+        throw failure.error;
     }
-    const appliedOps = ops.filter((op) => !op.notApplied);
-    // Stale ops (lost LWW) are delivered but must not reach Google Calendar — see the single-op path.
-    const staleOpIds = new Set(ops.filter((_, idx) => outcomes[idx] === 'skipped_stale').map((op) => op._id));
 
     // RSVP replay (offline-first). Awaited in queue order — every RSVP replays so the organizer
     // sees the full history, per plan ("do NOT coalesce queued RSVPs"). Sequential await (not
     // Promise.all) keeps the per-entity ordering deterministic when multiple RSVPs land on the
     // same item from a single flush batch.
-    for (const op of appliedOps) {
+    for (const op of appliedOpsOf(settled)) {
         if (op.opType === 'rsvp') {
             await replayRsvpOp(userId, op, buildCalendarProvider);
         }
     }
+    await fanOutAndCascade(publication);
+    maybeScheduleInlineBriefs(appliedOpsOf(settled), opts.deviceId);
 
+    return { ops, outcomes: ops.map((op, idx) => outcomeAt(outcomes, idx, op)) };
+}
+
+/** An op of a batch that reached its row, with what the apply decided. */
+interface SettledOp {
+    op: OperationInterface;
+    outcome: ApplyEntityOpOutcome;
+}
+
+/** The settled ops of one batch, to be announced, and how the caller wants them fanned out. */
+interface BatchPublication {
+    settled: SettledOp[];
+    opts: ApplyOptions;
+}
+
+const appliedOpsOf = (settled: SettledOp[]) => settled.map(({ op }) => op).filter((op) => !op.notApplied);
+
+/**
+ * Writes the batch's settled ops to the op log, quarantined ones marked first so the persisted row
+ * and the in-memory op (the notify/cascade filters) agree.
+ *
+ * The log is written after the apply: an op's snapshot is only final once it has met the row
+ * (carry-forwards, pre-delete state), and for the second op of a row that row is what the first
+ * op left. Identities are stamped in batch order, which is also the order each row's ops were
+ * applied in — a device replaying the log reaches the state the server holds.
+ */
+async function logSettledOps(settled: SettledOp[], now: string): Promise<void> {
+    for (const { op, outcome } of settled) {
+        const reason = quarantineReasonFor(outcome);
+        if (reason) {
+            markOpNotApplied(op, now, reason);
+        }
+    }
+    const settledOps = settled.map(({ op }) => op);
+    restampOpIdentities(settledOps);
+    if (settledOps.length) {
+        await operationsDAO.insertMany(settledOps);
+    }
+}
+
+/** Device notification, Google pushback and webhooks for the applied ops, then their reference cascades. */
+async function fanOutAndCascade({ settled, opts }: BatchPublication): Promise<void> {
+    const appliedOps = appliedOpsOf(settled);
+    // Stale ops (lost LWW) are delivered but must not reach Google Calendar — see the single-op path.
+    const staleOpIds = new Set(settled.filter(({ outcome }) => outcome === 'skipped_stale').map(({ op }) => op._id));
     const notifyOpts: NotifyChangeOptions = {
         ...(opts.deviceId.startsWith('api:') ? {} : { excludeDeviceId: opts.deviceId }),
         ...(opts.suppressGCalPushback ? { suppressGCalPushback: true } : {}),
@@ -505,8 +577,15 @@ export async function applyAndPublishOperations(userId: string, raws: RawOperati
     if (!opts.suppressReferenceCascade) {
         await runReferenceCascades(appliedOps);
     }
+}
 
-    maybeScheduleInlineBriefs(appliedOps, opts.deviceId);
-
-    return { ops, outcomes };
+/**
+ * The fan-out for a batch that is about to fail. RSVP replays are left to the retry: the client
+ * pushes the batch again and each replay can notify the organizer, so replaying here would do it
+ * twice. A fan-out error is logged, not thrown — the caller must see the apply error it is failing with.
+ */
+async function publishBeforeFailing(publication: BatchPublication): Promise<void> {
+    await fanOutAndCascade(publication).catch((err: unknown) => {
+        console.error('[apply-op] fan-out for the settled ops of a failing batch failed', { opIds: publication.settled.map(({ op }) => op._id), err });
+    });
 }

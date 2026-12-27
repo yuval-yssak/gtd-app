@@ -1,7 +1,7 @@
 /**
  * `rank` carry-forward: the apply pipeline is a whole-document replace, so a device that edits a
  * row before pulling its rank (after the backfill, after another device's drag) would erase it.
- * `hydrateItemCarryForwards` keeps the stored rank on a rank-less incoming item snapshot for EVERY
+ * `carryForwardOntoItemOp` keeps the stored rank on a rank-less incoming item snapshot for EVERY
  * status — unlike the calendar link, which detach statuses deliberately drop.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -70,7 +70,7 @@ describe('carryForwardRank (pure)', () => {
     });
 });
 
-describe('hydrateItemCarryForwards through the apply pipeline', () => {
+describe('carryForwardOntoItemOp through the apply pipeline', () => {
     it('a newer rank-less update keeps the stored rank on the row AND in the recorded op', async () => {
         await itemsDAO.insertOne(stored());
         const { rank: _r, ...rankless } = stored();

@@ -1,3 +1,4 @@
+import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,6 +8,8 @@ import {
     getIntendedActiveAccount,
     getLoggedInAccounts,
     getLoggedInUserIds,
+    pivotActiveAccount,
+    recoverInterruptedPivot,
     removeAccount,
     removeAccountAndData,
     removeAllAccountsAndData,
@@ -17,6 +20,7 @@ import {
 } from '../db/accountHelpers';
 import { resetAccountChoicesForTests, whilePivoting } from '../db/activeAccountChoice';
 import { SYNC_APPLY_LOCK } from '../db/crossContextLock';
+import { keepReplacedRows, readReplacedRows, readReplicaCheckState, wipeReplicaCheckData, writeReplicaCheckState } from '../db/replicaCheckStore';
 import { briefLengthCacheKey, getCachedBriefLength, setCachedBriefLength } from '../lib/briefDisplayLength';
 import type { MyDB, StoredAccount, StoredItem, StoredPerson, StoredRoutine, StoredWorkContext, SyncOperation } from '../types/MyDB';
 import { installBrowserGlobals, store } from './browserStorageStubs';
@@ -125,6 +129,141 @@ describe('setActiveAccount / getActiveAccount', () => {
     it('returns undefined when active points to a non-existent account', async () => {
         await setActiveAccount('ghost', db);
         expect(await getActiveAccount(db)).toBeUndefined();
+    });
+});
+
+describe('a sync pass pivoting the active account', () => {
+    const recordedBeforePivot = async () => (await db.get('activeAccount', 'beforePivot'))?.userId;
+
+    beforeEach(async () => {
+        await upsertAccount(makeAccount('alice', 1000), db);
+        await upsertAccount(makeAccount('bob', 2000), db);
+        await setActiveAccount('alice', db);
+    });
+
+    it('points the device at the account being synced and records the one the user is on', async () => {
+        await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+
+        expect((await getActiveAccount(db))?.id).toBe('bob');
+        expect(await recordedBeforePivot()).toBe('alice');
+    });
+
+    it('records nothing when the pass syncs the account the user is on', async () => {
+        await pivotActiveAccount(db, { toUserId: 'alice', fromUserId: 'alice' });
+
+        expect(await recordedBeforePivot()).toBeUndefined();
+    });
+
+    it('keeps the record of an older pass still in flight: that one names the user’s account', async () => {
+        await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+        await pivotActiveAccount(db, { toUserId: 'alice', fromUserId: 'bob' });
+
+        expect(await recordedBeforePivot()).toBe('alice');
+    });
+
+    it('each pivot of a pass moves the record’s target along, so it stays believed while the pass moves on', async () => {
+        await upsertAccount(makeAccount('carol', 3000), db);
+        await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+        await pivotActiveAccount(db, { toUserId: 'carol', fromUserId: 'bob' });
+
+        expect(await db.get('activeAccount', 'beforePivot')).toEqual({ userId: 'alice', toUserId: 'carol' });
+    });
+
+    // The pointer was moved by something that knows nothing of the record (an older build): the
+    // record describes a pivot that is over.
+    it('a record whose target the pointer has left does not outrank the pass that pivots now', async () => {
+        await setActiveAccount('bob', db);
+        await db.put('activeAccount', { userId: 'alice', toUserId: 'carol' }, 'beforePivot');
+
+        await pivotActiveAccount(db, { toUserId: 'alice', fromUserId: 'bob' });
+
+        expect(await db.get('activeAccount', 'beforePivot')).toEqual({ userId: 'bob', toUserId: 'alice' });
+    });
+
+    it('a pass that ends, or a pick by the user, ends the record', async () => {
+        await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+        await setActiveAccount('alice', db);
+
+        expect(await recordedBeforePivot()).toBeUndefined();
+    });
+
+    describe('the page died mid-pass', () => {
+        it('the next start puts the user’s account back and drops the record', async () => {
+            await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+
+            expect(await recoverInterruptedPivot(db)).toBe(true);
+
+            expect((await getActiveAccount(db))?.id).toBe('alice');
+            expect(await recordedBeforePivot()).toBeUndefined();
+        });
+
+        it('a start with no record changes nothing', async () => {
+            await setActiveAccount('bob', db);
+
+            expect(await recoverInterruptedPivot(db)).toBe(false);
+
+            expect((await getActiveAccount(db))?.id).toBe('bob');
+        });
+
+        it('an account that left the device meanwhile is not brought back', async () => {
+            await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+            await db.delete('accounts', 'alice');
+
+            expect(await recoverInterruptedPivot(db)).toBe(false);
+
+            expect((await getActiveAccount(db))?.id).toBe('bob');
+            expect(await recordedBeforePivot()).toBeUndefined();
+        });
+
+        // A phone app killed mid-pass is reopened hours or days later: age says nothing.
+        it('however long ago the page died', async () => {
+            await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+            vi.useFakeTimers({ toFake: ['Date'] });
+            vi.setSystemTime(dayjs().add(30, 'day').toDate());
+
+            expect(await recoverInterruptedPivot(db)).toBe(true);
+
+            vi.useRealTimers();
+            expect((await getActiveAccount(db))?.id).toBe('alice');
+        });
+
+        // A build rolled back and forward again: the older build knows nothing of the record and
+        // leaves it lying while it moves the pointer — back at the end of its own passes, or on at
+        // a switch by the user.
+        it('a record whose target the pointer has left is dropped without moving the device', async () => {
+            await upsertAccount(makeAccount('carol', 3000), db);
+            await db.put('activeAccount', { userId: 'carol' }, 'active');
+            await db.put('activeAccount', { userId: 'alice', toUserId: 'bob' }, 'beforePivot');
+
+            expect(await recoverInterruptedPivot(db)).toBe(false);
+
+            expect((await getActiveAccount(db))?.id).toBe('carol');
+            expect(await recordedBeforePivot()).toBeUndefined();
+        });
+
+        it('a record that names no target is not believed', async () => {
+            await db.put('activeAccount', { userId: 'bob' }, 'active');
+            await db.put('activeAccount', { userId: 'alice' }, 'beforePivot');
+
+            expect(await recoverInterruptedPivot(db)).toBe(false);
+
+            expect((await getActiveAccount(db))?.id).toBe('bob');
+        });
+
+        it('removing the recorded account removes the record with it', async () => {
+            await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+            await removeAccount('alice', db);
+
+            expect(await recordedBeforePivot()).toBeUndefined();
+            expect((await getActiveAccount(db))?.id).toBe('bob');
+        });
+
+        it('clearing every account clears the record', async () => {
+            await pivotActiveAccount(db, { toUserId: 'bob', fromUserId: 'alice' });
+            await clearAllAccounts(db);
+
+            expect(await recordedBeforePivot()).toBeUndefined();
+        });
     });
 });
 
@@ -509,11 +648,86 @@ describe('getIntendedActiveAccount', () => {
         expect((await readDuringPassStartedOn('user-a'))?.id).toBe('user-a');
     });
 
+    // The pointer is shared by every tab, the list of pivots in flight is not: a pass in another
+    // tab leaves this page with a pointer on the account being synced and no pivot of its own.
+    describe('while a pass in ANOTHER tab has the pointer on another account', () => {
+        const pivotedElsewhereTo = (toUserId: string) => db.put('activeAccount', { userId: 'user-a', toUserId }, 'beforePivot');
+
+        it('is the account that pass left: the one the user is on', async () => {
+            await seedTwoAccountsStoredOn('user-b');
+            await pivotedElsewhereTo('user-b');
+
+            expect((await getIntendedActiveAccount(db))?.id).toBe('user-a');
+        });
+
+        it('this page’s own pass counts first: it knows where it started', async () => {
+            await seedTwoAccountsStoredOn('user-b');
+            await pivotedElsewhereTo('user-b');
+
+            expect((await readDuringPassStartedOn('user-b'))?.id).toBe('user-b');
+        });
+
+        it('a record whose target the pointer has left is not believed: the pointer stands', async () => {
+            await seedTwoAccountsStoredOn('user-b');
+            await pivotedElsewhereTo('user-c');
+
+            expect((await getIntendedActiveAccount(db))?.id).toBe('user-b');
+        });
+
+        it('a record naming an account that left the device is not followed', async () => {
+            await seedTwoAccountsStoredOn('user-b');
+            await pivotedElsewhereTo('user-b');
+            await db.delete('accounts', 'user-a');
+
+            expect((await getIntendedActiveAccount(db))?.id).toBe('user-b');
+        });
+    });
+
     it('falls back to the stored account when the intended one was removed mid-pass', async () => {
         await seedTwoAccountsStoredOn('user-b');
 
         const intended = await readDuringPassStartedOn('user-a', () => db.delete('accounts', 'user-a'));
 
         expect(intended?.id).toBe('user-b');
+    });
+});
+
+// The replica check keeps the copies it replaced in a database of its own (replicaCheckStore.ts).
+// They hold the account's content, so they leave the device with it — on sign-out and on evaporation.
+describe('wipeUserData — what the replica check kept', () => {
+    const kept = (userId: string) => ({
+        userId,
+        entityType: 'item',
+        entityId: `item-of-${userId}`,
+        replacedAt: '2026-12-26T10:00:00.000Z',
+        reason: 'stale' as const,
+        row: { title: 'kept copy' },
+    });
+    const state = (userId: string) => ({ userId, lastCheckedAt: '2026-12-26T10:00:00.000Z', lastOutcome: 'verified' as const, rowsRepaired: 0, repairs: [] });
+
+    beforeEach(async () => {
+        await wipeReplicaCheckData();
+        await keepReplacedRows([kept('userA'), kept('userB')]);
+        await writeReplicaCheckState(state('userA'));
+        await writeReplicaCheckState(state('userB'));
+    });
+
+    it('removes the account’s kept copies and check state, and leaves another account’s', async () => {
+        await wipeUserData('userA', db);
+
+        expect(await readReplacedRows('userA')).toEqual([]);
+        expect(await readReplicaCheckState('userA')).toBeUndefined();
+        expect(await readReplacedRows('userB')).toHaveLength(1);
+        expect(await readReplicaCheckState('userB')).toBeDefined();
+    });
+
+    it('removeAllAccountsAndData removes every account’s', async () => {
+        await upsertAccount({ id: 'userA', email: 'a@example.com', name: 'A', image: null, provider: 'google', addedAt: 1 }, db);
+        await upsertAccount({ id: 'userB', email: 'b@example.com', name: 'B', image: null, provider: 'google', addedAt: 2 }, db);
+
+        await removeAllAccountsAndData(db);
+
+        expect(await readReplacedRows('userA')).toEqual([]);
+        expect(await readReplacedRows('userB')).toEqual([]);
     });
 });

@@ -8,14 +8,17 @@ import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
-vi.mock('../db/multiUserSync', () => ({
+// The rest of the module is real: the send of the user's own account (`unsentSends.ts`) lives there.
+vi.mock('../db/multiUserSync', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../db/multiUserSync')>()),
     syncSingleUser: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { pushSyncOps } from '#api/syncClient';
 import { dispatchOpFlush } from '../db/dispatchOpFlush';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
 import { syncSingleUser } from '../db/multiUserSync';
-import { queueSyncOp, waitForPendingFlush } from '../db/syncHelpers';
+import { waitForPendingFlush } from '../db/syncHelpers';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 

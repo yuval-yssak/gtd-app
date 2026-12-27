@@ -618,7 +618,7 @@ Each op carries `entityType`, `opType` (`create` / `update` / `delete`), `entity
 
 Snapshot restrictions:
 
-- Server-managed sync-integrity fields are rejected with `400 forbidden_field` — the set is every anchor field the public read projections never expose (so echoing a read back can never trip it): items — `contentHash`, `lastPushedToGCalTs`, `lastSyncedFromGCalTs`, `lastSyncedNotes`, `calendarInstanceEventId`, `cancelledByGCal`, and the four `lastKnownCalendar*` relink markers; routines — `lastPushedToGCalTs`, `lastSyncedFromGCalTs`, `lastSyncedNotes`, `retiredByGCal`, `calendarRebasedEventId`, and the four `lastKnownCalendar*` markers. Note this is a narrower guarantee than the per-entity routes' closed allowlists: publicly-readable server-managed routine fields (`routineExceptions`, `lastGeneratedDate`, `splitFromRoutineId`) remain writable on this full-snapshot surface (as on `/sync/push`), while `PATCH` rejects them.
+- Server-managed sync-integrity fields are rejected with `400 forbidden_field` — the set is every anchor field the public read projections never expose (so echoing a read back can never trip it): items — `contentHash`, `lastPushedToGCalTs`, `lastSyncedFromGCalTs`, `lastSyncedNotes`, `notesEditedTs`, `calendarInstanceEventId`, `cancelledByGCal`, and the four `lastKnownCalendar*` relink markers; routines — `lastPushedToGCalTs`, `lastSyncedFromGCalTs`, `lastSyncedNotes`, `notesEditedTs`, `retiredByGCal`, `calendarRebasedEventId`, and the four `lastKnownCalendar*` markers. Note this is a narrower guarantee than the per-entity routes' closed allowlists: publicly-readable server-managed routine fields (`routineExceptions`, `lastGeneratedDate`, `splitFromRoutineId`) remain writable on this full-snapshot surface (as on `/sync/push`), while `PATCH` rejects them.
 - `snapshot._id`, when present, must equal the op's `entityId` — a mismatch is rejected with `400 invalid_op_shape`.
 - `rank` (the Next Actions priority key) is **settable here** — the same trust this surface extends to `/sync/push`, and a `done_get_item` → batch-update echo must round-trip it. Batch `create` ops are **not minted a rank**: an unranked item sorts to the top of its expected-day section in the app, where a fresh item lands, and is minted one when it is next reordered or transitions into `nextAction` through `PATCH`. The deprecated `focus` is accepted and dropped.
 
@@ -630,7 +630,7 @@ Snapshot restrictions:
 
 - **Scope:** the route computes the union of scopes the ops need (per `scopeForOp` in `api-server/src/routes/v1/operations.ts`) and rejects with `403 forbidden_scope` *before any write* if any are missing. The response includes `requiredScope` (the first missing) and `allRequiredScopes`.
 - **Validation:** every op is validated up-front (Zod + status×field matrix). If any fails, the batch rejects with `400` and the corresponding code (`invalid_operation` / `status_field_violation`) — no partial writes.
-- **NOT atomic against mid-flight Mongo failures.** Once validation passes, ops are persisted in parallel; a Mongo outage between two ops can leave the batch half-applied. This is the same caveat that has always existed on `/sync/push` (the same pipeline backs both surfaces).
+- **NOT atomic against mid-flight Mongo failures.** Once validation passes, ops for different entities are persisted in parallel, and ops for the same entity one after another in the order sent; a Mongo outage between two ops can leave the batch half-applied. This is the same caveat that has always existed on `/sync/push` (the same pipeline backs both surfaces).
 
 **Limits.** 500 ops per request (returns `400 too_many_ops` over). Batch counts as a single write against the per-token rate limit.
 
@@ -793,6 +793,8 @@ function isValidSignature(secret, body, signatureHeader) {
     return a.length === b.length && timingSafeEqual(a, b);
 }
 ```
+
+**Delivery is at-least-once.** The same event can arrive more than once, and not only as a retry of one delivery: when a sync batch fails part-way, the changes that did settle are announced with the failing request and again when the client pushes the batch again. Such a repeat is a new delivery: a **different** `X-GTD-Delivery-Id` and a later `ts`, with the same `event` and the same `item`. A receiver that must act once should key on the event name and `item._id` (plus `item.updatedTs`, to tell a repeat from a later change), not on the delivery id alone.
 
 ### Retry & disable policy
 

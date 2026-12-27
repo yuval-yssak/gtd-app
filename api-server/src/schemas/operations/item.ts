@@ -12,6 +12,7 @@ import {
     isoDateTime,
     itemStatusSchema,
     nonEmptyString,
+    storedRevision,
 } from './shared.js';
 
 // Item snapshot schema — every persistable field. The status→field matrix runs as a separate
@@ -32,6 +33,7 @@ export const ItemSnapshotSchema = z
         title: nonEmptyString,
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
         notes: z.string().optional(),
         workContextIds: z.array(nonEmptyString).optional(),
         peopleIds: z.array(nonEmptyString).optional(),
@@ -57,6 +59,9 @@ export const ItemSnapshotSchema = z
         lastPushedToGCalTs: isoDateTime.optional(),
         lastSyncedFromGCalTs: isoDateTime.optional(),
         lastSyncedNotes: z.string().optional(),
+        // Server-only notes anchor (`lib/notesAnchor.ts`): never sent to a device, and the apply
+        // overwrites whatever arrives. Accepted so this schema stays a superset of `ItemInterface`.
+        notesEditedTs: isoDateTime.optional(),
         routineId: nonEmptyString.optional(),
         energy: energySchema.optional(),
         time: z.number().nonnegative().optional(),

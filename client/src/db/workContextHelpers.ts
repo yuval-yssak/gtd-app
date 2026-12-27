@@ -10,11 +10,3 @@ export async function getWorkContextsAcrossUsers(db: IDBPDatabase<MyDB>, userIds
     const perUser = await Promise.all(userIds.map((uid) => db.getAllFromIndex('workContexts', 'userId', uid)));
     return perUser.flat();
 }
-
-export async function putWorkContext(db: IDBPDatabase<MyDB>, workContext: StoredWorkContext): Promise<void> {
-    await db.put('workContexts', workContext);
-}
-
-export async function deleteWorkContextById(db: IDBPDatabase<MyDB>, _id: string): Promise<void> {
-    await db.delete('workContexts', _id);
-}

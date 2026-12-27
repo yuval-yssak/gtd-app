@@ -1285,7 +1285,7 @@ describe('calendar push-back — routines', () => {
             calendarSyncConfigId: 'sync-config-1',
         });
         // Routine is NOT inserted into the DB: the caller (sync.ts) captures the snapshot pre-delete
-        // and then applyEntityOp hard-deletes the doc. By the time maybePushToGCal runs, the routine
+        // and then applyOpToStoredRow hard-deletes the doc. By the time maybePushToGCal runs, the routine
         // is already gone — the push-back must work off the snapshot alone.
 
         const now = dayjs().toISOString();
@@ -2030,6 +2030,31 @@ describe('POST /calendar/items/:itemId/rsvp', () => {
             calendarIntegrationId: 'int-1',
             responseStatus: 'declined',
         });
+    });
+
+    it('records an update op holding the stored row, so other devices see the response', async () => {
+        const sessionCookie = await loginAsAlice();
+        const userId = await getUserId(sessionCookie);
+        await insertIntegrationWithConfig(userId);
+        await insertLinkedCalendarItem(userId);
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValueOnce('alice@example.com');
+        const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValueOnce(undefined);
+        const updateSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'updateEvent');
+
+        const res = await authenticatedRequest(app, {
+            method: 'POST',
+            path: '/calendar/items/item-rsvp-1/rsvp',
+            sessionCookie,
+            body: { responseStatus: 'accepted' },
+        });
+        expect(res.status).toBe(200);
+
+        const stored = await itemsDAO.findByOwnerAndId('item-rsvp-1', userId);
+        const updateOps = await operationsDAO.findArray({ user: userId, entityId: 'item-rsvp-1', opType: 'update' });
+        expect(updateOps.map((op) => op.snapshot)).toEqual([stored]);
+        // Google was told once, by the attendee patch; the snapshot op is not pushed back.
+        expect(patchSpy).toHaveBeenCalledOnce();
+        expect(updateSpy).not.toHaveBeenCalled();
     });
 
     it('appends a self attendee when none exists yet', async () => {

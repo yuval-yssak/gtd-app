@@ -31,6 +31,19 @@ export function isHoldingBackCleanup(device: Pick<ConnectedDevice, 'holdsPurgeFl
     return device.holdsPurgeFloor && device.opsBehind > 0;
 }
 
+/**
+ * "Last verified 2 hours ago · 3 entries corrected": when the device's rows last matched the server's
+ * (the replica check), and how many it has had repaired. `null` against a server that predates the check.
+ */
+export function describeDeviceVerification(device: Pick<ConnectedDevice, 'lastVerifiedTs' | 'rowsRepaired'>, now: dayjs.Dayjs = dayjs()): string | null {
+    if (device.rowsRepaired === undefined) {
+        return null;
+    }
+    const verified = device.lastVerifiedTs ? `Last verified ${now.to(dayjs(device.lastVerifiedTs))}` : 'Not verified yet';
+    const repaired = device.rowsRepaired > 0 ? ` · ${device.rowsRepaired === 1 ? '1 entry' : `${device.rowsRepaired} entries`} corrected` : '';
+    return `${verified}${repaired}`;
+}
+
 export function describeDeviceBuild(device: Pick<ConnectedDevice, 'appVersion'>): string {
     return device.appVersion ? `Build ${device.appVersion}` : 'Build not reported';
 }
@@ -255,6 +268,7 @@ interface DeviceRowProps {
 }
 
 function DeviceRow({ device, isCurrentDevice, isRemoving, onRemove, onRename }: DeviceRowProps) {
+    const verification = describeDeviceVerification(device);
     return (
         <li className={styles.row} data-testid="deviceRow">
             <div className={styles.rowText}>
@@ -269,6 +283,11 @@ function DeviceRow({ device, isCurrentDevice, isRemoving, onRemove, onRename }: 
                 <Text as="span" variant="bodySm" tone="secondary">
                     {describeDeviceActivity(device)}
                 </Text>
+                {verification && (
+                    <Text as="span" variant="bodySm" tone="secondary" data-testid="deviceVerification">
+                        {verification}
+                    </Text>
+                )}
                 <Text as="span" variant="caption" tone="secondary" data-testid="deviceBuild">
                     {describeDeviceBuild(device)}
                 </Text>

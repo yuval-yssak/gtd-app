@@ -1063,6 +1063,41 @@ test.describe('weekly review', () => {
         });
     });
 
+    // The review mirrors its stage into ?stage and follows ?stage for back/forward. The router commits
+    // a navigation some renders after it is asked for; the review used to read the URL it had not
+    // yet moved as the user going back, undo the jump, and count the next press from there — two
+    // presses 20 ms apart moved one stage.
+    test('presses of "next stage" faster than the URL follows each move one stage', async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `wr-fast-travel-${uniqueStamp()}@example.com`, async (page) => {
+            await page.goto('/weekly-review');
+            await page.getByTestId('startReviewButton').click();
+            await expect(page.getByTestId('reviewStageTitle')).toHaveText('Clear all inboxes');
+
+            // One frame apart, inside the page: the review has rendered the first jump, the URL has not followed.
+            const pressOneFrameApart = (testIds: string[]) =>
+                page.evaluate(async (presses) => {
+                    for (const testId of presses) {
+                        // Looked up at each press: every stage mounts its own action bar.
+                        document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)?.click();
+                        await new Promise((resolve) => requestAnimationFrame(resolve));
+                    }
+                }, testIds);
+
+            await pressOneFrameApart(['stageTravelNext', 'stageTravelNext']);
+            await expect(page.getByTestId('reviewStageTitle')).toHaveText('Calendar');
+            await expect(page).toHaveURL(/stage=calendar/);
+
+            // Forward two and back one: the URL ends where the review is, not on a stage passed through.
+            await pressOneFrameApart(['stageTravelNext', 'stageTravelNext', 'stageTravelPrev']);
+            await expect(page.getByTestId('reviewStageTitle')).toHaveText('Waiting For');
+            await expect(page).toHaveURL(/stage=waitingFor/);
+            // Nothing moves it afterwards: a late navigation must not drag the review along.
+            await page.waitForTimeout(300);
+            await expect(page.getByTestId('reviewStageTitle')).toHaveText('Waiting For');
+            await expect(page).toHaveURL(/stage=waitingFor/);
+        });
+    });
+
     test('calendar routines review ONCE as a routine card; pause/undo work; exceptions and nextAction routine items carry a banner', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `wr-routines-${uniqueStamp()}@example.com`, async (page) => {
             // Two calendar routines: a DAILY 06:00 one (always the earliest occurrence, so its card

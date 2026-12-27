@@ -36,20 +36,46 @@ interface ConnectionState<DB extends DBSchema> {
     reopen: () => Promise<IDBPDatabase<DB>>;
 }
 
-const statesByHandle = new WeakMap<object, { current: { close(): void } }>();
+// Keyed by the handle the app holds; the schema parameter is erased because the map serves every database.
+const statesByHandle = new WeakMap<object, ConnectionState<DBSchema>>();
 
 /**
  * A database handle that outlives its connection: when the browser drops the connection, the
  * next request reopens through `reopen` and a one-request shortcut that hit the loss runs once
  * more on the new connection. Explicit transactions are created synchronously, so the one that
- * discovers a loss still throws; it starts the reopen for the next caller.
+ * discovers a loss still throws; it starts the reopen for the next caller. Work that spans an
+ * explicit transaction and can run again goes through `withRetryAfterConnectionLoss`.
  */
 export function selfHealingConnection<DB extends DBSchema>(first: IDBPDatabase<DB>, reopen: () => Promise<IDBPDatabase<DB>>) {
     const state: ConnectionState<DB> = { current: first, reopening: null, isClosedByApp: false, reopen };
     watchForForcedClose(state, first);
     const handle = new Proxy(first, { get: (_target, prop) => resolveMember(state, prop) });
-    statesByHandle.set(handle, state);
+    // Cast: the state is only ever read back through members that do not depend on the schema.
+    statesByHandle.set(handle, state as unknown as ConnectionState<DBSchema>);
     return handle;
+}
+
+/**
+ * Runs `attempt` — work that opens its own transaction on `handle` — and, when it fails because
+ * the connection was lost, waits for the new connection and runs it once more (`isRetry`). The
+ * caller answers for running twice: a commit whose outcome the loss hid may have landed. A handle
+ * that is not self-healing just runs the attempt.
+ */
+export async function withRetryAfterConnectionLoss<T>(handle: object, attempt: (isRetry: boolean) => Promise<T>): Promise<T> {
+    const state = statesByHandle.get(handle);
+    if (!state) {
+        return attempt(false);
+    }
+    const attempted = state.current;
+    try {
+        return await attempt(false);
+    } catch (err) {
+        if (!shouldReconnect(state, err)) {
+            throw err;
+        }
+        await replaceConnection(state, attempted, err);
+        return attempt(true);
+    }
 }
 
 /** Dev/e2e harness: closes the live connection behind the handle's back, the way Safari drops it. */

@@ -5,6 +5,9 @@ import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { CalendarIntegrationInterface, GCalResponseStatus, ItemInterface, OperationInterface, RsvpOpPayload } from '../types/entities.js';
 import { categorizeGCalError } from './gcalErrorCategorization.js';
 import { retryWithBackoff } from './gcalRetry.js';
+import { writeStamped } from './monotonicStamp.js';
+import { notifyChange } from './notifyChange.js';
+import { recordOperation } from './operationHelpers.js';
 import { FAILURE_DETAIL_MAX_LEN, markOpFailed } from './opFailure.js';
 import { applyRsvpToAttendees, resolveSyncConfigForItem } from './rsvpHelpers.js';
 
@@ -117,27 +120,43 @@ async function pushRsvpToGCal(args: PushArgs): Promise<void> {
     }
 }
 
-/** Persists the post-push item state. Mirrors the online-fast-path endpoint's replaceById call. */
+/**
+ * Makes an RSVP write visible to every device: an `rsvp` op carries no snapshot, so the row the
+ * write stored is recorded as an ordinary update op and fanned out. Google is not pushed again —
+ * the attendee patch already told it (or, on a revert, refused it) — and no webhook fires: the op
+ * republishes the row, it is not an event of its own (on a `done` row it would read as a second
+ * `item.completed`).
+ */
+export async function publishRsvpWrite(userId: string, stored: ItemInterface | null): Promise<void> {
+    if (!stored?._id) {
+        return;
+    }
+    const op = await recordOperation(userId, { entityType: 'item', entityId: stored._id, snapshot: stored, opType: 'update', now: stored.updatedTs });
+    await notifyChange(op, { suppressGCalPushback: true, suppressWebhooks: true });
+}
+
+/**
+ * Persists the post-push item state. Mirrors the online-fast-path endpoint: only the RSVP's own
+ * fields are written, because `item` was read before the Google call and an edit made meanwhile
+ * must be neither overwritten nor stamped under.
+ */
 async function commitRsvpLocally(item: ItemInterface, attendees: ItemInterface['attendees'], responseStatus: GCalResponseStatus, now: string): Promise<void> {
     if (!item._id) {
         return;
     }
     // lastPushedToGCalTs lets the inbound webhook skip echoing this attendee patch back as an
     // external change (see calendar.ts ECHO_WINDOW_SECONDS guard).
-    const updated: ItemInterface = {
-        ...item,
-        ...(attendees !== undefined ? { attendees } : {}),
-        responseStatus,
-        lastPushedToGCalTs: now,
-        updatedTs: now,
-    };
-    await itemsDAO.replaceById(item._id, updated);
+    const stored = await writeStamped(itemsDAO, {
+        filter: { _id: item._id, user: item.user },
+        set: { ...(attendees !== undefined ? { attendees } : {}), responseStatus, lastPushedToGCalTs: now },
+        clock: now,
+    });
+    await publishRsvpWrite(item.user, stored);
 }
 
 /**
- * Reverts the item's `responseStatus` to its pre-replay value and bumps `updatedTs` so the next
- * pull picks it up. Per the plan, we don't emit a dedicated revert op — the bumped updatedTs is
- * enough for the standard pull diff to surface the rollback to all devices.
+ * Reverts the item's `responseStatus` to its pre-replay value, stamped and published like any
+ * other change so every device drops the response Google refused.
  *
  * No-op when prior and attempted statuses are equal: this happens in the rare update-then-rsvp
  * interleaving where an interleaved `update` op already wrote the new responseStatus to the item
@@ -154,15 +173,18 @@ async function revertLocalResponseStatus(
         return;
     }
     if (priorResponseStatus === attemptedResponseStatus) {
-        console.debug(
-            `[rsvp-replay] revert is a no-op | itemId=${itemId} priorResponseStatus=${priorResponseStatus} attempted=${attemptedResponseStatus} (likely an interleaved update op overwrote the prior state)`,
-        );
+        console.debug('[rsvp-replay] revert is a no-op (likely an interleaved update op overwrote the prior state)', {
+            itemId,
+            priorResponseStatus,
+            attemptedResponseStatus,
+        });
         return;
     }
     const now = dayjs().toISOString();
-    if (priorResponseStatus === undefined) {
-        await itemsDAO.updateOne({ _id: itemId, user: userId }, { $unset: { responseStatus: '' }, $set: { updatedTs: now } });
-        return;
-    }
-    await itemsDAO.updateOne({ _id: itemId, user: userId }, { $set: { responseStatus: priorResponseStatus, updatedTs: now } });
+    const stored = await writeStamped(itemsDAO, {
+        filter: { _id: itemId, user: userId },
+        ...(priorResponseStatus === undefined ? { unset: ['responseStatus'] } : { set: { responseStatus: priorResponseStatus } }),
+        clock: now,
+    });
+    await publishRsvpWrite(userId, stored);
 }

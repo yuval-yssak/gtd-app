@@ -5,6 +5,7 @@ import { validateOperation } from '../schemas/operations/index.js';
 import type { EntitySnapshot, EntityType, OperationInterface } from '../types/entities.js';
 import { OperationValidationError, toServerOperation } from './applyOperation.js';
 import { notifyChange } from './notifyChange.js';
+import { rowForDevice } from './serverOnlyFields.js';
 
 export interface OwnerMoveParams<S extends EntitySnapshot> {
     entityType: EntityType;
@@ -61,7 +62,11 @@ export async function applyAndPublishOwnerMove<S extends EntitySnapshot>(dao: Ab
         toUserId,
         ts: now,
     });
-    const matched = await dao.replaceByOwner(entityId, fromUserId, newSnapshot);
+    // No notes anchor crosses the move. The snapshot spreads the stored row and may carry edited
+    // notes, so a kept anchor could be older than them; and under its new owner the row is a new
+    // one, which has no anchor (`withNotesAnchor`) and is compared by its `updatedTs` — the time of
+    // the move, which can make older Google notes lose but never a local edit.
+    const matched = await dao.replaceByOwner(entityId, fromUserId, rowForDevice(newSnapshot));
     if (matched === 0) {
         return 'not-owned';
     }

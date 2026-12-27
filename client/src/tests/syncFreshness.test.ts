@@ -4,8 +4,13 @@ import {
     entityFreshness,
     forgetNetworkVerification,
     forgetNetworkVerificationFor,
+    forgetReplicaMatch,
+    hasReplicaMatched,
     isAnyAccountVerified,
+    isReplicaVerified,
     isVerifiedWithNetwork,
+    markReplicaCheckUnsupported,
+    markReplicaMatched,
     markVerifiedWithNetwork,
     notifySyncQueueChanged,
     subscribeToSyncFreshness,
@@ -110,5 +115,77 @@ describe('entityFreshness', () => {
     it('reports unsynced local changes ahead of verification — they are what the server lacks', () => {
         expect(entityFreshness({ isOwnerVerified: true, hasPendingLocalChanges: true })).toBe('unsynced');
         expect(entityFreshness({ isOwnerVerified: false, hasPendingLocalChanges: true })).toBe('unsynced');
+    });
+});
+
+// The badge's question. A finished pull says the server was reached; only a matching fingerprint
+// says the device holds what the server holds.
+describe('replica verification', () => {
+    it('a pull that landed is not enough: the fingerprint has not matched yet', () => {
+        markVerifiedWithNetwork('user-A');
+
+        expect(isReplicaVerified('user-A')).toBe(false);
+    });
+
+    it('a match that is not followed by a landed pull is not enough either (offline, or the pull failed)', () => {
+        markVerifiedWithNetwork('user-A');
+        markReplicaMatched('user-A');
+
+        forgetNetworkVerificationFor('user-A');
+
+        expect(isReplicaVerified('user-A')).toBe(false);
+        expect(hasReplicaMatched('user-A')).toBe(true);
+    });
+
+    it('holds once the pull landed and the fingerprint matched, for that account only', () => {
+        markVerifiedWithNetwork('user-A');
+        markVerifiedWithNetwork('user-B');
+        markReplicaMatched('user-A');
+
+        expect(isReplicaVerified('user-A')).toBe(true);
+        expect(isReplicaVerified('user-B')).toBe(false);
+    });
+
+    it('is lost when a later check finds the account different', () => {
+        markVerifiedWithNetwork('user-A');
+        markReplicaMatched('user-A');
+
+        forgetReplicaMatch('user-A');
+
+        expect(isReplicaVerified('user-A')).toBe(false);
+        expect(isVerifiedWithNetwork('user-A')).toBe(true);
+    });
+
+    // A server without the routes: no match is claimed (`hasReplicaMatched` stays false), and the
+    // badge means what it meant before the check existed.
+    it('falls back to "a pull landed" against a server that has no replica check', () => {
+        markVerifiedWithNetwork('user-A');
+
+        markReplicaCheckUnsupported();
+
+        expect(isReplicaVerified('user-A')).toBe(true);
+        expect(isReplicaVerified('user-B')).toBe(false);
+        expect(hasReplicaMatched('user-A')).toBe(false);
+    });
+
+    it('a server that starts answering ends the fallback for accounts that have not matched', () => {
+        markVerifiedWithNetwork('user-A');
+        markVerifiedWithNetwork('user-B');
+        markReplicaCheckUnsupported();
+
+        markReplicaMatched('user-A');
+
+        expect(isReplicaVerified('user-B')).toBe(false);
+    });
+
+    it('announces each change to subscribers', () => {
+        const listener = vi.fn();
+        subscribeToSyncFreshness(listener);
+
+        markReplicaMatched('user-A');
+        forgetReplicaMatch('user-A');
+        markReplicaCheckUnsupported();
+
+        expect(listener).toHaveBeenCalledTimes(3);
     });
 });

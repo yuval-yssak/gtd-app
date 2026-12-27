@@ -925,7 +925,7 @@ function dropDeprecatedPatchFields(raw: Record<string, unknown>): Record<string,
 // item stays `calendar` makes pushback (`handleItemPush`) treat the item as never-pushed and mint
 // a SECOND event, orphaning the first — and clearing only `calendarIntegrationId` would route the
 // next update to the default integration instead of the event's real one. Detaching from GCal is
-// a status transition (→ nextAction/etc.), which routes through `hydrateCalendarDetachSnapshots`
+// a status transition (→ nextAction/etc.), which routes through `calendarRowDetachedBy`
 // and deletes the event properly.
 const PATCH_CALENDAR_LINKAGE_FIELDS = new Set<keyof ItemInterface>(['calendarEventId', 'calendarIntegrationId', 'calendarSyncConfigId']);
 
@@ -1194,7 +1194,7 @@ function rejectInconsistentAllDayTimes(item: ItemInterface): PatchError | null {
  *
  * Status transitions are no longer restricted to inbox-only. The matrix in
  * `schemas/operations/item.ts` enforces the destination status's field set; the apply pipeline
- * stamps `user`/`updatedTs` and `applyEntityOp`'s LWW guard handles concurrent writes.
+ * stamps `user`/`updatedTs` and `applyOpToStoredRow`'s LWW guard handles concurrent writes.
  */
 async function patchItem(ctx: PatchContext): Promise<PatchResult> {
     const { userId, tokenId, itemId, raw } = ctx;

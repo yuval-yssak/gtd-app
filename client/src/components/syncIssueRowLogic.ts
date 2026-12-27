@@ -1,5 +1,6 @@
 import dayjs from 'dayjs';
 import type { SyncIssue, SyncIssueFailureReason } from '../api/syncApi';
+import type { NonEmptyArray } from '../lib/typeUtils';
 import type { EntityType } from '../types/MyDB';
 
 /**
@@ -61,4 +62,34 @@ export function syncIssueRowText(issue: SyncIssue) {
         // error worth reading. For terminal reasons it just restates the label.
         showDetail: issue.retryable && Boolean(issue.failureDetail),
     };
+}
+
+/** A panel row: the issue shown, and every failed op it stands for — Retry and Dismiss act on all of them. */
+export interface SyncIssueRowGroup {
+    issue: SyncIssue;
+    opIds: NonEmptyArray<string>;
+}
+
+/**
+ * Folds failed ops that are one push received twice into one row. A push whose answer is lost (the
+ * tab navigates, the request times out after the server applied it) is sent again, and the server
+ * logs a second failed op for the same snapshot. Ops are the same push when they agree on entity,
+ * op type, reason and the snapshot's `updatedTs`; an op whose snapshot time is unknown — an RSVP, a
+ * delete, any op from an older server — is never folded.
+ */
+export function collapseRepeatedPushes(issues: SyncIssue[]): SyncIssueRowGroup[] {
+    const isRepeatOf = (shown: SyncIssue) => (other: SyncIssue) => other !== shown && isSamePush(shown, other);
+    const shownIssues = issues.filter((issue, index) => !issues.slice(0, index).some(isRepeatOf(issue)));
+    return shownIssues.map((issue) => ({ issue, opIds: [issue._id, ...issues.filter(isRepeatOf(issue)).map((repeat) => repeat._id)] }));
+}
+
+function isSamePush(shown: SyncIssue, other: SyncIssue): boolean {
+    return (
+        shown.snapshotUpdatedTs !== undefined &&
+        shown.snapshotUpdatedTs === other.snapshotUpdatedTs &&
+        shown.entityType === other.entityType &&
+        shown.entityId === other.entityId &&
+        shown.opType === other.opType &&
+        shown.failureReason === other.failureReason
+    );
 }

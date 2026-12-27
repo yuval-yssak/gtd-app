@@ -9,7 +9,9 @@ import './designSystem/tokens/base.css';
 import App from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { RouteFallback } from './components/RouteFallback';
+import { recoverInterruptedPivot } from './db/accountHelpers';
 import { openAppDB } from './db/indexedDB';
+import { sweepKeptCopies } from './db/replicaCheckRunner';
 import { selfHealingConnection } from './db/selfHealingDB';
 import { ensureToastRegion } from './designSystem';
 import { APP_NAME } from './lib/appName';
@@ -44,10 +46,18 @@ async function main() {
     const openWithUpgradeNotice = () => openAppDB({ onUpgradeBlocked: showUpgradeBlockedNotice });
     const db = selfHealingConnection(await openWithUpgradeNotice(), openWithUpgradeNotice);
 
+    // Before anything reads the active account: a page killed in the middle of a sync pass (a
+    // reload, a closed tab) left the device pointed at the account that pass was syncing.
+    await recoverInterruptedPivot(db).catch((err: unknown) => console.warn('[accounts] could not check for an interrupted sync pass', { err }));
+
     if (import.meta.env.DEV || window.location.hostname === 'localhost') {
         const { mountDevTools } = await import('./db/devTools');
         mountDevTools(db);
     }
+
+    // Copies the sync check kept for an account that has since left this device have no check left
+    // to remove them (and none at all on the sign-in page): swept at every start, not awaited.
+    void sweepKeptCopies(db).catch((err: unknown) => console.warn('[replica-check] could not tidy the kept copies', { err }));
 
     const rootEl = document.getElementById('root');
     if (!rootEl) {

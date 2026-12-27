@@ -38,7 +38,7 @@ npm run typecheck    # tsrs --noEmit — source and src/tests
 npx vitest run src/tests/auth.test.ts   # single test file
 ```
 
-API tests need a local Mongo. Use a throwaway container: `docker run -d --rm --name gtd-test-mongo -p 27017:27017 mongo:8.0`.
+API tests and the e2e suite need a local Mongo that is a **replica set** (the commit door, `lib/commitEntityChanges.ts`, writes in transactions): `./scripts/start-test-mongo.sh` from the repo root starts — or restarts — the single-node `gtd-test-mongo` container. A standalone container from the old `docker run … mongo:8.0` command stops both suites up front with the command that replaces it.
 
 ### Client (`cd client`)
 ```bash
@@ -136,7 +136,7 @@ Account deletion (`DELETE /auth/me`, the admin CLI `api-server/src/scripts/delet
 - A **new collection** holding anything of the user's — content they wrote, metadata about them, state derived from their data — goes into `USER_DATA_COLLECTIONS` (deletion + export) or, only if it truly holds no per-user rows, into `NOT_USER_SCOPED_COLLECTIONS` with a reason. `api-server/src/tests/userDataInventory.test.ts` enumerates every DAO and the Better Auth collections and fails until the decision is made; `tests/userDataFixtures.ts` needs a matching fixture row.
 - **User-authored content is exported in full** (items, routines, people, work contexts, review inboxes, …). **Generated or derived content** (item briefs, device sync cursors) is still in the **deletion** scope — it must vanish with the account — and is exported when it is useful to the user; a transient replication log like `operations` may be `omitted`, never silently left out.
 - A **new field** on an existing collection that holds a credential, token, hash, push key or webhook secret must be added to that collection's `redacted` list, or the export leaks it. A new field holding the user's content needs nothing — `full` exports whole rows.
-- The **client mirror**: a new IndexedDB store holding user rows must be added to `wipeUserData` in `client/src/db/accountHelpers.ts` (sign-out **and** account evaporation) and to the local snapshot in `client/src/db/exportRecoveryData.ts`.
+- The **client mirror**: a new IndexedDB store holding user rows must be added to `wipeUserData` in `client/src/db/accountHelpers.ts` (sign-out **and** account evaporation) and to the local snapshot in `client/src/db/exportRecoveryData.ts`. That includes a store in another database: the replica check's `gtd-replica-check` (copies of rows it replaced) is wiped and exported through the same two functions.
 
 The tombstone (`deletedUsers`) carries only the user id and the deletion time — never the email — because the privacy policy promises that only the fact of the deletion is kept. Details: `api-server/README.md` § Account deletion & data export.
 
@@ -145,13 +145,15 @@ The tombstone (`deletedUsers`) carries only the user id and the deletion time �
 All mutations are recorded as `OperationInterface` documents on the server. Each operation stores the **full entity snapshot** at the time of the change (not a diff), making last-write-wins conflict resolution trivial: the operation with the latest `ts` wins.
 
 Client-side flow:
-1. Change written to IndexedDB → `SyncOperation` queued with `userId`, `entityType`, `entityId`, `opType`, and snapshot
+1. Change written to IndexedDB and its `SyncOperation` (`userId`, `entityType`, `entityId`, `opType`, snapshot) queued in **one transaction** — `commitLocalChanges` in `client/src/db/localWrite.ts` is the only door
 2. On reconnect → `flushSyncQueue()` replays ops to the server in `queuedAt` order
 3. Device pulls new ops from server since its sync cursor and applies them locally
 
+**Replica check:** the op log proves delivery, not equality, so each device also proves it holds what the server holds — a fingerprint over `(type, id, updatedTs)` compared after a complete pull (once per app start, hourly, and Settings → "Check sync now"), with differing rows re-fetched and repaired. It never overwrites a row with an unsent op and keeps a 30-day copy of what it replaces. Server: `api-server/src/routes/syncReplica.ts`; client: `client/src/db/verifyReplica.ts`; rules in the two package `CLAUDE.md` files.
+
 **Purge rule:** operations older than the purge floor (`min` cursor across all of a user's devices) are safe to delete.
 
-All entities carry `updatedTs` (ISO datetime) as the conflict-resolution anchor. Client IDs are stable UUIDs generated on first launch (`deviceId` in `DeviceSyncStateInterface`).
+All entities carry `updatedTs` (ISO datetime) as the conflict-resolution anchor. A server write a device should see always moves it (strictly) and records an op; fields devices never compare are listed in `api-server/src/lib/serverOnlyFields.ts`. Client IDs are stable UUIDs generated on first launch (`deviceId` in `DeviceSyncStateInterface`).
 
 **Op snapshot schemas (`api-server/src/schemas/operations/`) must stay a strict superset of the entity interface.** A schema narrower than the interface 400s the whole `/sync/push` batch and permanently jams the client's push queue.
 
@@ -344,7 +346,7 @@ After any code change — bug fix, feature, or refactor — run the following cy
 
 A stop hook (`scripts/post-change-checks.sh`) runs the client / api-server / e2e blocks **in parallel** after each Claude response. It exits 2 (blocking) on any failure so Claude is automatically re-invoked until everything is green. It skips entirely unless a PostToolUse hook wrote the `.claude/.edited-this-turn` sentinel (one edited path per line) — a manual rerun after the sentinel is consumed is a silent no-op.
 
-- **90-second cap.** Every block runs under one wall-clock budget (`GTD_HOOK_BUDGET_SECONDS`, default 90). A block that hits it is killed with its whole process group and reported as a failure. A healthy run takes about 20s (client ≈ 20s, one e2e spec ≈ 15s), so a timeout means something is broken — most often a stopped `gtd-test-mongo` container (every API write then 500s and each e2e test fails slowly), a spec that grew too big, or lost concurrency. Fix the cause; do not raise the budget.
+- **90-second cap.** Every block runs under one wall-clock budget (`GTD_HOOK_BUDGET_SECONDS`, default 90). A block that hits it is killed with its whole process group and reported as a failure. A healthy run takes about 20s (client ≈ 20s, one e2e spec ≈ 15s), so a timeout means something is broken — most often a stopped `gtd-test-mongo` container (every API write then 500s and each e2e test fails slowly; `./scripts/start-test-mongo.sh` brings it back), a spec that grew too big, or lost concurrency. Fix the cause; do not raise the budget.
 - **E2E runs only the specs edited this turn**, not every spec in the uncommitted diff (which on a long branch would rerun the same specs every turn). The client and api-server blocks still key off the whole diff, so edits made through shell commands are checked too.
 
 **Lint warnings count as failures.** Biome warnings printed by `lint:fix` (typically `noNonNullAssertion` and other "unsafe fix" categories) must be cleaned up in the same turn that surfaces them. Do not finish a turn while warnings remain, even if the script exits 0. The preferred fix for `arr[0]!` in tests is destructure-then-narrow:
@@ -392,7 +394,7 @@ cd client && npm run dev
 - **Push-triggered**: push to the `staging` or `production` branch when `api-server/**` changes → auto-runs `.github/workflows/deploy-api.yml`
 - **Manual**: `./scripts/deploy.sh api staging|production` — triggers the same workflow via `gh workflow run`
 - Track progress: https://github.com/yuval-yssak/gtd-app/actions/workflows/deploy-api.yml
-- CI (`.github/workflows/ci.yml`, on push to `main` and PRs) runs **only** the api-server typecheck/lint/test against a Mongo service container. Client, e2e and mcp-server checks run locally through the stop hook, not in CI. CI uses `npm install`, not `npm ci`, because macOS-generated lock files record unresolved optional WASM peers that `npm ci` rejects.
+- CI (`.github/workflows/ci.yml`, on push to `main` and PRs) runs **only** the api-server typecheck/lint/test against a single-node Mongo replica set that a workflow step starts with `scripts/start-test-mongo.sh`. Client, e2e and mcp-server checks run locally through the stop hook, not in CI. CI uses `npm install`, not `npm ci`, because macOS-generated lock files record unresolved optional WASM peers that `npm ci` rejects.
 
 `gh` write operations on this repo need the active account `yuval-yssak` (not `yuval-winn-ai`). A working `git push` does not imply `gh` is on the right account.
 

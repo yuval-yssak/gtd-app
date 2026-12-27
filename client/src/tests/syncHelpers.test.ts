@@ -8,7 +8,9 @@ vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts')
 
 // Mock the multiUserSync module so the cross-account dispatch tests can observe whether
 // `syncSingleUser` was called without driving the real Better Auth multi-session pivot.
-vi.mock('../db/multiUserSync', () => ({
+// The rest of the module is real: the send of the user's own account (`unsentSends.ts`) lives there.
+vi.mock('../db/multiUserSync', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../db/multiUserSync')>()),
     syncSingleUser: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -16,9 +18,9 @@ import dayjs from 'dayjs';
 import { BootstrapRequiredError, fetchBootstrap, fetchSyncOps, PUSH_BATCH_MAX, pushSyncOps, SessionUserMismatchError, SyncAuthError } from '#api/syncClient';
 import { removeAccountAndData } from '../db/accountHelpers';
 import { SYNC_APPLY_LOCK, SYNC_FLUSH_LOCK } from '../db/crossContextLock';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
 import { syncSingleUser } from '../db/multiUserSync';
 import {
-    __resetPushAttemptedForTests,
     bootstrapFromServer,
     bootstrapFromServerUnguarded,
     DEFAULT_FLUSH_LOCK_WAIT_MS,
@@ -26,8 +28,6 @@ import {
     flushSyncQueue,
     PULL_PAGE_SIZE,
     pullFromServer,
-    queueDeleteThenRemove,
-    queueSyncOp,
     setFlushLockWaitMs,
     setSessionGateTimeoutMs,
     waitForPendingFlush,
@@ -36,7 +36,7 @@ import {
 import { __resetUnconfirmedDeletesForTests, entityKey, isAwaitingDeleteEcho } from '../db/unconfirmedDeletes';
 import { _resetSyncFreshnessForTests, isVerifiedWithNetwork, subscribeToSyncFreshness } from '../lib/syncFreshness';
 // StoredPerson/Routine/WorkContext are still needed for the db.put() casts below
-import type { MyDB, StoredItem, StoredItemBrief, StoredPerson, StoredRoutine, StoredWorkContext, SyncOperation } from '../types/MyDB';
+import type { MyDB, StoredItem, StoredItemBrief, StoredPerson, StoredRoutine, StoredWorkContext } from '../types/MyDB';
 import { deferred } from './deferred';
 import { openTestDB, seedAccountOnDevice } from './openTestDB';
 
@@ -108,7 +108,6 @@ beforeEach(async () => {
 afterEach(() => {
     __resetUnconfirmedDeletesForTests();
     _resetSyncFreshnessForTests();
-    __resetPushAttemptedForTests();
     // clearAllMocks resets call history on vi.fn() instances while preserving their default
     // implementations (unlike restoreAllMocks which is for vi.spyOn() spies).
     vi.clearAllMocks();
@@ -241,8 +240,8 @@ function holdNextPushOpen() {
     // let: the executor is the only place the resolver is handed out (Promise.withResolvers is ES2024).
     let release: () => void = () => {};
     vi.mocked(pushSyncOps).mockReturnValueOnce(
-        new Promise<void>((resolve) => {
-            release = resolve;
+        new Promise((resolve) => {
+            release = () => resolve([]);
         }),
     );
     return () => release();
@@ -313,24 +312,6 @@ describe('queueSyncOp — userId field', () => {
 // route through `syncSingleUser`, which pivots the cookie before flushing — otherwise the
 // server's misroute guard rejects the push with a 400.
 
-describe('queueDeleteThenRemove', () => {
-    // A pull applying between the two steps must see the queued delete — with the row already gone
-    // and no op queued, it would find nothing to hold a stale re-delivery back with.
-    it('queues the delete op before the row is removed', async () => {
-        vi.mocked(pushSyncOps).mockReturnValue(new Promise(() => {})); // keep the op in the queue
-        const queuedWhenRemoving: SyncOperation[][] = [];
-
-        await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'itemBrief', entityId: 'item-1', snapshot: null, userId: USER_ID }, async () => {
-            queuedWhenRemoving.push(await db.getAll('syncOperations'));
-        });
-
-        expect(queuedWhenRemoving).toHaveLength(1);
-        const [queued] = queuedWhenRemoving;
-        if (!queued) throw new Error('expected the row removal to run');
-        expect(queued.map((op) => `${op.opType}:${op.entityType}:${op.entityId}`)).toEqual(['delete:itemBrief:item-1']);
-    });
-});
-
 describe('queueSyncOp — collapse is keyed on (entityType, entityId), not entityId alone', () => {
     // A sidecar entity (itemBrief) borrows its parent item's id. Matching on the id alone let a
     // brief delete drop a pending item CREATE (offline capture destroyed) and a brief update
@@ -342,7 +323,7 @@ describe('queueSyncOp — collapse is keyed on (entityType, entityId), not entit
     });
     afterEach(async () => {
         await waitForPendingFlush().catch(() => {});
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
     });
     const queuedOpKinds = async () => {
         await waitForPendingFlush().catch(() => {});
@@ -757,7 +738,7 @@ describe('flushSyncQueue — batch cap', () => {
         for (const id of ids) {
             await seedQueuedUpdate(id);
         }
-        vi.mocked(pushSyncOps).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('POST /sync/push 503'));
+        vi.mocked(pushSyncOps).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('POST /sync/push 503'));
 
         await expect(flushSyncQueue(db)).rejects.toThrow('503');
 
@@ -1694,7 +1675,7 @@ describe('pullFromServer — itemBrief ops', () => {
     // would pull again to remove the resurrected row.
     it('a pulled create does not resurrect a brief whose delete was pushed but not yet echoed back', async () => {
         await queueLocalDelete('itemBrief', 'item-9');
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
         await flushSyncQueue(db);
         expect(await db.count('syncOperations')).toBe(0);
         vi.mocked(fetchSyncOps).mockResolvedValueOnce({
@@ -1710,7 +1691,7 @@ describe('pullFromServer — itemBrief ops', () => {
 
     it('once the server echoes the delete back, a later re-create of the entity applies', async () => {
         await queueLocalDelete('itemBrief', 'item-10');
-        vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+        vi.mocked(pushSyncOps).mockResolvedValue([]);
         await flushSyncQueue(db);
         vi.mocked(fetchSyncOps).mockResolvedValueOnce({
             ops: [
@@ -1731,7 +1712,7 @@ describe('pullFromServer — itemBrief ops', () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         try {
             await queueLocalDelete('itemBrief', 'item-11');
-            vi.mocked(pushSyncOps).mockResolvedValue(undefined);
+            vi.mocked(pushSyncOps).mockResolvedValue([]);
             await flushSyncQueue(db);
             vi.setSystemTime(dayjs().add(10, 'minute').valueOf());
             vi.mocked(fetchSyncOps).mockResolvedValueOnce({

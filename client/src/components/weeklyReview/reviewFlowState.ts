@@ -462,15 +462,24 @@ export function shouldResumeRevisit(resume: RevisitResume | null, liveQueue: Sta
 }
 
 /**
- * Whether a snapshot undo's deferred phase-2 requeue may run: `wait` until the shared items
- * snapshot shows the restored write, `abort` if the row vanished entirely (hard-deleted
- * mid-restore — waiting would never resolve). ISO-string comparison is valid for `updatedTs`.
+ * Whether a snapshot undo's deferred phase-2 requeue may run, asked once the restore write has
+ * landed: `requeue` when the shared items snapshot (`shown`) holds the version of the row the
+ * device stores now (`stored`), `wait` while it holds any other, `abort` if the device no longer
+ * stores the row (hard-deleted mid-restore — waiting would never resolve).
+ *
+ * Compared against the store because nothing else tells a snapshot read after the restore from one
+ * read before it: the snapshot at the click may predate the decision itself, a pulled change can
+ * commit in between, and `updatedTs` order proves nothing — a local `updatedTs` can go DOWN (the
+ * restore is pushed at once, and a device whose clock runs fast then adopts the server's earlier
+ * timestamp). Version identity is `updatedTs` + `status`, by equality: every write stamps a new
+ * `updatedTs`, and comparing whole rows would never match under the pending-reassign overlay.
  */
-export function requeueReadiness(row: StoredItem | undefined, restoredTs: string): 'wait' | 'requeue' | 'abort' {
-    if (!row) {
+export function requeueReadiness(shown: StoredItem | undefined, stored: StoredItem | undefined): 'wait' | 'requeue' | 'abort' {
+    if (!stored) {
         return 'abort';
     }
-    return row.updatedTs < restoredTs ? 'wait' : 'requeue';
+    const showsStoredVersion = shown !== undefined && shown.updatedTs === stored.updatedTs && shown.status === stored.status;
+    return showsStoredVersion ? 'requeue' : 'wait';
 }
 
 /**

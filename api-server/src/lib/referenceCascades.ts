@@ -2,6 +2,7 @@ import dayjs from 'dayjs';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import type { ItemInterface, OperationInterface } from '../types/entities.js';
 import { cascadeItemSidecarRemoval } from './itemSidecarCascade.js';
+import { type StampedChange, writeStamped } from './monotonicStamp.js';
 import { notifyChange } from './notifyChange.js';
 import { recordOperation } from './operationHelpers.js';
 
@@ -80,26 +81,15 @@ async function applyPersonRemoval(item: ItemInterface, userId: string, personId:
     if (wasWaitingFor) {
         newTitle = appendBreadcrumb(newTitle, `was waiting for: ${personName}`);
     }
-    const now = dayjs().toISOString();
     // Title is recomputed from a stale read: a concurrent title edit landing between the
-    // findArray above and this updateOne will be clobbered. Title-race is the deliberate
+    // findArray above and this write will be clobbered. Title-race is the deliberate
     // trade-off for keeping the breadcrumb composition off the Mongo wire; concurrent edits on
-    // other fields (notes, status, etc.) survive because we only $set the fields we own.
-    const update: { $set: Record<string, unknown>; $pull?: Record<string, unknown>; $unset?: Record<string, ''> } = {
-        $set: { title: newTitle, updatedTs: now },
-    };
-    if (hadInArray) {
-        update.$pull = { peopleIds: personId };
-    }
-    if (wasWaitingFor) {
-        update.$unset = { waitingForPersonId: '' };
-    }
-    await itemsDAO.updateOne({ _id: item._id, user: userId } as never, update);
-    // Empty peopleIds arrays are not the same as missing — `$pull` of the last element leaves
-    // `peopleIds: []`. Remove the empty array so downstream consumers can do truthy checks.
-    await itemsDAO.updateOne({ _id: item._id, user: userId, peopleIds: { $size: 0 } } as never, { $unset: { peopleIds: '' } } as never);
-
-    await publishCascadeUpdate(userId, item._id, now);
+    // other fields (notes, status, etc.) survive because only the fields the cascade owns are written.
+    await writeCascadeAndPublish(userId, item._id, {
+        set: { title: newTitle },
+        ...(hadInArray ? { pull: { peopleIds: personId } } : {}),
+        ...(wasWaitingFor ? { unset: ['waitingForPersonId'] as const } : {}),
+    });
 }
 
 async function applyWorkContextRemoval(item: ItemInterface, userId: string, contextId: string, contextName: string): Promise<void> {
@@ -110,26 +100,25 @@ async function applyWorkContextRemoval(item: ItemInterface, userId: string, cont
         return;
     }
     const newTitle = appendBreadcrumb(item.title, `context removed: ${contextName}`);
-    const now = dayjs().toISOString();
-    await itemsDAO.updateOne(
-        { _id: item._id, user: userId } as never,
-        {
-            $set: { title: newTitle, updatedTs: now },
-            $pull: { workContextIds: contextId },
-        } as never,
-    );
-    await itemsDAO.updateOne({ _id: item._id, user: userId, workContextIds: { $size: 0 } } as never, { $unset: { workContextIds: '' } } as never);
-
-    await publishCascadeUpdate(userId, item._id, now);
+    await writeCascadeAndPublish(userId, item._id, { set: { title: newTitle }, pull: { workContextIds: contextId } });
 }
 
+/** What a cascade changes on one item: the breadcrumbed title and the reference it removes. */
+type CascadeChange = Pick<StampedChange<ItemInterface>, 'set' | 'pull' | 'unset'>;
+
 /**
- * Re-reads the item post-mutation and emits the standard `update` op + SSE/push fan-out so other
- * devices learn about the change. GCal pushback is suppressed — the breadcrumb is a GTD-side
- * artifact and shouldn't be echoed into Google Calendar event titles.
+ * Writes the cascade's change and its stamp as ONE update, then emits the standard `update` op +
+ * SSE/push fan-out from the row as stored, so other devices learn about the change. One update,
+ * because content written ahead of its stamp is — if the stamp never follows — a row that changed
+ * under an unchanged `updatedTs` with no op: no device would ever pull it. The stamp is computed
+ * from the stored `updatedTs`, so it never lands behind an edit made since the read.
+ *
+ * GCal pushback is suppressed — the breadcrumb is a GTD-side artifact and shouldn't be echoed into
+ * Google Calendar event titles.
  */
-async function publishCascadeUpdate(userId: string, itemId: string, now: string): Promise<void> {
-    const updated = await itemsDAO.findByOwnerAndId(itemId, userId);
+async function writeCascadeAndPublish(userId: string, itemId: string, change: CascadeChange): Promise<void> {
+    const now = dayjs().toISOString();
+    const updated = await writeStamped(itemsDAO, { ...change, filter: { _id: itemId, user: userId }, clock: now });
     if (!updated) {
         // Another device deleted this item between our find and update — nothing to publish.
         return;

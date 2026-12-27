@@ -3,6 +3,7 @@ import dayjs from 'dayjs';
 import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
 import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import type { ItemInterface, OperationInterface, WebhookDeliveryInterface, WebhookEvent, WebhookSubscriptionInterface } from '../types/entities.js';
+import { opForDevice } from './serverOnlyFields.js';
 
 /**
  * In-process webhook delivery worker.
@@ -84,7 +85,7 @@ export async function enqueueWebhookDeliveries(op: OperationInterface, nowIso: s
             user: op.user,
             subscriptionId: sub._id,
             event,
-            payload: { event, ts: op.ts, item: op.snapshot },
+            payload: { event, ts: op.ts, item: opForDevice(op).snapshot },
             attempts: 0,
             nextAttemptTs: now,
         }));

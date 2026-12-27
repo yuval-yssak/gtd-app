@@ -10,6 +10,7 @@ import type { CalendarIntegrationInterface, CalendarSyncConfigInterface } from '
 import { readBetterAuthToken } from './betterAuthTokenCrypto.js';
 import { buildCalendarProvider } from './buildCalendarProvider.js';
 import { drainCalendarSyncLocks } from './calendarSyncLock.js';
+import { closeAccountToCommits } from './commitEntityChanges.js';
 import { type GoogleTokenRevokeOutcome, revokeGoogleGrant } from './googleTokenRevoke.js';
 import { broadcastAccountDeletedAndClose } from './sseConnections.js';
 import { decrypt } from './tokenEncryption.js';
@@ -132,10 +133,26 @@ async function resolveOwner(userId: string): Promise<UserIdentity> {
     return { userId, email: user?.email?.toLowerCase() ?? null };
 }
 
+/**
+ * After the tombstone, before the sweep (`closeAccountToCommits` says why). Bounded, and a failure
+ * does not stop the deletion: the user is already signed out, and the user row and the sweep must
+ * still go. What a failure can leave behind is the rows of a commit that was running just then.
+ */
+async function closeToCommitsOrSayWhy(userId: string): Promise<void> {
+    try {
+        await closeAccountToCommits(userId, { timeoutMS: bestEffortStepTimeoutMs });
+    } catch (err) {
+        // The remedy is the same deletion again: it accepts an id that is already deleted, closes the account and sweeps once more.
+        const remedy = 'run the deleteUser CLI again for this user id (src/scripts/deleteUser.ts --user-id)';
+        console.error(`[delete-user] could not close the account to commits; a commit running now may leave rows behind — ${remedy}`, { userId, err });
+    }
+}
+
 /** Steps 5–7: data rows, tombstone, user row, then the sweep for rows written into the gap. */
 async function eraseAndTombstone(owner: UserIdentity): Promise<Record<string, number>> {
     const firstPass = await deleteOwnedRows(owner, (spec) => !ACCESS_COLLECTIONS.has(spec.collection));
     await deletedUsersDAO.upsertTombstone({ _id: owner.userId, deletedAt: dayjs().toISOString() });
+    await closeToCommitsOrSayWhy(owner.userId);
     const userRow = { [USER_ROW_SPEC.collection]: await deleteRows(USER_ROW_SPEC.collection, USER_ROW_SPEC.filter(owner)) };
     const sweep = await deleteOwnedRows(owner, () => true);
     return sumCounts(sumCounts(firstPass, userRow), sweep);

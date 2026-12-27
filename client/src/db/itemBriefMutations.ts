@@ -2,8 +2,8 @@ import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
 import { briefSourceHash } from '../lib/briefSource';
 import type { MyDB, StoredItem, StoredItemBrief } from '../types/MyDB';
-import { deleteItemBriefById, getItemBriefById, putItemBrief } from './itemBriefHelpers';
-import { queueDeleteThenRemove, queueSyncOp } from './syncHelpers';
+import { getItemBriefById } from './itemBriefHelpers';
+import { commitLocalChange, rowCreated, rowRemoved, rowUpdated } from './localWrite';
 
 function nowIso(): string {
     return dayjs().toISOString();
@@ -24,8 +24,7 @@ export async function setUserBrief(db: IDBPDatabase<MyDB>, item: StoredItem, tex
     }
     const existing = await getItemBriefById(db, item._id);
     const brief = buildUserBrief(item, trimmedText, existing);
-    await putItemBrief(db, brief);
-    await queueSyncOp(db, { opType: existing ? 'update' : 'create', entityType: 'itemBrief', entityId: brief._id, snapshot: brief, userId: brief.userId });
+    await commitLocalChange(db, existing ? rowUpdated('itemBrief', brief) : rowCreated('itemBrief', brief));
     return brief;
 }
 
@@ -51,7 +50,5 @@ export async function clearBrief(db: IDBPDatabase<MyDB>, itemId: string): Promis
     if (!existing) {
         return;
     }
-    await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'itemBrief', entityId: itemId, snapshot: null, userId: existing.userId }, () =>
-        deleteItemBriefById(db, itemId),
-    );
+    await commitLocalChange(db, rowRemoved('itemBrief', itemId, existing.userId));
 }

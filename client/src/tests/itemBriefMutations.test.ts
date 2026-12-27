@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
 
 import { clearBrief, setUserBrief } from '../db/itemBriefMutations';
-import { queueSyncOp, waitForPendingFlush } from '../db/syncHelpers';
+import { __queueOpWithoutRowForTests as queueSyncOp } from '../db/localWrite';
+import { waitForPendingFlush } from '../db/syncHelpers';
 import { briefSourceHash, briefState } from '../lib/briefSource';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';

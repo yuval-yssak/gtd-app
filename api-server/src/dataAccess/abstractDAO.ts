@@ -1,5 +1,19 @@
 import type { AggregateOptions, AnyBulkWriteOperation, Collection, Document, Filter, MongoClient, OptionalUnlessRequiredId, WithId } from 'mongodb';
 
+/**
+ * The index behind the replica check (`lib/replicaRows.ts`), on each of the seven synced
+ * collections. `_id` is IN the key so the `(id, updatedTs)` of every row of a user is answered
+ * from the index alone — a covered query, no document loaded. It also serves every query the
+ * `{ user, updatedTs }` index it replaced did (that one is its prefix).
+ */
+export const REPLICA_VERSION_INDEX = { user: 1, updatedTs: 1, _id: 1 } as const;
+
+/** A row as the replica check's fingerprint reads it. */
+export interface RowVersion {
+    _id: string;
+    updatedTs?: string | null;
+}
+
 class AbstractDAO<S extends Document> {
     databaseName!: string;
     dbClient!: MongoClient;
@@ -73,6 +87,20 @@ class AbstractDAO<S extends Document> {
         return await this._collection.updateMany(filter, update, updateOptions ?? {});
     }
 
+    /** Updates one document and returns it as stored afterwards, or null when nothing matched. Never upserts. */
+    async findOneAndUpdate(filter: Filter<S>, update: Parameters<Collection<S>['findOneAndUpdate']>[1]): Promise<WithId<S> | null> {
+        return await this._collection.findOneAndUpdate(filter, update, { returnDocument: 'after', upsert: false });
+    }
+
+    /**
+     * As `findOneAndUpdate`, but returns the document as it was BEFORE the update: for an update
+     * that takes a value and resets it in one step (a counter read and zeroed), where the
+     * post-image no longer holds what was taken.
+     */
+    async findOneAndUpdateReturningPrevious(filter: Filter<S>, update: Parameters<Collection<S>['findOneAndUpdate']>[1]): Promise<WithId<S> | null> {
+        return await this._collection.findOneAndUpdate(filter, update, { returnDocument: 'before', upsert: false });
+    }
+
     async insertOne(doc: OptionalUnlessRequiredId<S>, options?: Parameters<Collection<S>['insertOne']>[1]) {
         return await this._collection.insertOne(doc, options ?? {});
     }
@@ -101,6 +129,25 @@ class AbstractDAO<S extends Document> {
         return this._collection.findOne({ _id: entityId, user: userId } as never);
     }
 
+    /**
+     * `(id, updatedTs)` of every row the user owns, for the seven synced collections. Hinted to
+     * `REPLICA_VERSION_INDEX` and projected to its keys, so it reads no document — a large account's
+     * fingerprint must not page its rows into the cache. `tests/replicaRows.test.ts` holds the plan.
+     */
+    async findVersionsByOwner(userId: string): Promise<RowVersion[]> {
+        return this.versionsCursor(userId).toArray();
+    }
+
+    /** The cursor behind `findVersionsByOwner`, exposed so a test can ask Mongo how it runs. */
+    versionsCursor(userId: string) {
+        return this._collection.find<RowVersion>({ user: userId } as never, { projection: { _id: 1, updatedTs: 1 }, hint: REPLICA_VERSION_INDEX });
+    }
+
+    /** The rows among `entityIds` that the user owns. */
+    async findByOwnerAndIds(entityIds: readonly string[], userId: string): Promise<WithId<S>[]> {
+        return this._collection.find({ _id: { $in: entityIds }, user: userId } as never).toArray();
+    }
+
     async replaceById(entityId: string, doc: S): Promise<void> {
         await this._collection.replaceOne({ _id: entityId } as never, doc, { upsert: true });
     }
@@ -116,6 +163,17 @@ class AbstractDAO<S extends Document> {
     async replaceByOwner(entityId: string, ownerId: string, doc: S): Promise<number> {
         const result = await this._collection.replaceOne({ _id: entityId, user: ownerId } as never, doc, { upsert: false });
         return result.matchedCount;
+    }
+
+    /**
+     * Full-document replace of the one row matching `filter`, with NO upsert. The compare-and-set
+     * behind the apply pipeline: the filter names the row as it was read, so a write that landed
+     * in between makes this a miss instead of being overwritten, and a row deleted in between is
+     * not resurrected. Returns whether a row matched.
+     */
+    async replaceWhere(filter: Filter<S>, doc: S): Promise<boolean> {
+        const result = await this._collection.replaceOne(filter, doc, { upsert: false });
+        return result.matchedCount > 0;
     }
 
     // protected so subclasses can still access the raw collection for operations not covered

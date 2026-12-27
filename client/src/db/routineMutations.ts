@@ -3,15 +3,14 @@ import type { IDBPDatabase } from 'idb';
 import { sortByManualOrder } from '../lib/routineGrouping';
 import { planRoutineReorder, type RoutineMove } from '../lib/routineReorder';
 import type { MyDB, StoredRoutine } from '../types/MyDB';
-import { deleteRoutineById, putRoutine } from './routineHelpers';
+import { commitLocalChange, commitLocalChanges, rowCreated, rowRemoved, rowUpdated } from './localWrite';
 import {
     createFirstRoutineItem,
     generateCalendarItemsToHorizon,
     isFutureStartDate,
-    trashAllOpenItemsForRoutine,
+    openItemsTrashedForRoutine,
     trashFutureItemsFromDate,
 } from './routineItemHelpers';
-import { queueDeleteThenRemove, queueSyncOp } from './syncHelpers';
 
 function nowIso(): string {
     return dayjs().toISOString();
@@ -22,8 +21,7 @@ export type NewRoutineFields = Omit<StoredRoutine, '_id' | 'createdTs' | 'update
 export async function createRoutine(db: IDBPDatabase<MyDB>, fields: NewRoutineFields): Promise<StoredRoutine> {
     const now = nowIso();
     const routine: StoredRoutine = { ...fields, _id: crypto.randomUUID(), createdTs: now, updatedTs: now };
-    await putRoutine(db, routine);
-    await queueSyncOp(db, { opType: 'create', entityType: 'routine', entityId: routine._id, snapshot: routine, userId: routine.userId });
+    await commitLocalChange(db, rowCreated('routine', routine));
     return routine;
 }
 
@@ -57,30 +55,17 @@ async function seedFirstItems(db: IDBPDatabase<MyDB>, routine: StoredRoutine): P
 
 export async function updateRoutine(db: IDBPDatabase<MyDB>, routine: StoredRoutine): Promise<StoredRoutine> {
     const updated: StoredRoutine = { ...routine, updatedTs: nowIso() };
-    await putRoutine(db, updated);
-    await queueSyncOp(db, { opType: 'update', entityType: 'routine', entityId: updated._id, snapshot: updated, userId: updated.userId });
+    await commitLocalChange(db, rowUpdated('routine', updated));
     return updated;
 }
 
 export async function removeRoutine(db: IDBPDatabase<MyDB>, routineId: string): Promise<void> {
     // Read the owning userId before delete so the queued delete op is scoped to the right account.
     const existing = await db.get('routines', routineId);
-    // Trash open items BEFORE deleting the routine row — mirrors pauseRoutine's ordering so a
-    // crash mid-operation can't leave an orphaned item with no trace the cascade was attempted.
-    if (existing?.userId) {
-        await trashAllOpenItemsForRoutine(db, existing.userId, routineId);
-    }
-    await queueDeleteThenRemove(
-        db,
-        {
-            opType: 'delete',
-            entityType: 'routine',
-            entityId: routineId,
-            snapshot: null,
-            ...(existing?.userId ? { userId: existing.userId } : {}),
-        },
-        () => deleteRoutineById(db, routineId),
-    );
+    // One write, the trashed items queued ahead of the routine's delete: a tab that dies cannot
+    // leave open items of a routine that is gone, nor a routine whose items were trashed for nothing.
+    const itemsTrashed = existing?.userId ? await openItemsTrashedForRoutine(db, existing.userId, routineId) : [];
+    await commitLocalChanges(db, [...itemsTrashed, rowRemoved('routine', routineId, existing?.userId)]);
 }
 
 /**

@@ -105,6 +105,14 @@ describe('enqueueWebhookDeliveries', () => {
         expect(queued[0]!.subscriptionId).toBe('sub-1');
     });
 
+    it('leaves the server-internal notes anchor out of the payload', async () => {
+        await seedSubscription({ events: ['item.created'] });
+        await enqueueWebhookDeliveries({ ...SAMPLE_OP, snapshot: { ...SAMPLE_ITEM, notesEditedTs: '2026-05-01T00:00:00.000Z' } });
+        const [queued] = await webhookDeliveriesDAO.findArray({});
+        if (!queued) throw new Error('expected one delivery');
+        expect(queued.payload).toEqual({ event: 'item.created', ts: SAMPLE_OP.ts, item: SAMPLE_ITEM });
+    });
+
     it('skips disabled subscriptions', async () => {
         await webhookSubscriptionsDAO.insertOne({
             _id: 'sub-1',

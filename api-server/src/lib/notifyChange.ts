@@ -1,6 +1,7 @@
-import type { OperationInterface } from '../types/entities.js';
-import { buildCalendarProvider } from './buildCalendarProvider.js';
+import type { CalendarIntegrationInterface, OperationInterface } from '../types/entities.js';
+import { buildCalendarProvider, GCAL_PUSH_REQUEST_TIMEOUT_MS } from './buildCalendarProvider.js';
 import { maybePushToGCal } from './calendarPushback.js';
+import { KeyedMutex } from './keyedMutex.js';
 import { notifyUserViaSse } from './sseConnections.js';
 import { enqueueWebhookDeliveries } from './webhookDeliveryWorker.js';
 import { notifyViaWebPush } from './webPush.js';
@@ -26,6 +27,12 @@ export interface NotifyChangeOptions {
      * (`skipped_stale`) — their snapshot is older than the row and must not overwrite the event.
      */
     suppressGCalPushbackFor?: ReadonlySet<string>;
+    /**
+     * Skip the webhook fan-out. Set for an op that republishes a row to devices without being the
+     * event a subscriber listens for — today the snapshot op of an RSVP, which on a `done` row
+     * would read as a second `item.completed`. SSE and web push still fire.
+     */
+    suppressWebhooks?: boolean;
 }
 
 /**
@@ -33,11 +40,11 @@ export interface NotifyChangeOptions {
  * and the per-route `notifyChange` in `routes/v1/items.ts`. Fires:
  *
  *   1. SSE to the user's live tabs (with sourceDeviceId echo-suppression)
- *   2. Web push to the user's other devices (skips the originating device when provided)
- *   3. Google Calendar pushback (best-effort, fire-and-forget)
+ *   2. Google Calendar pushback (best-effort, fire-and-forget; one push at a time per row)
+ *   3. Web push to the user's other devices (skips the originating device when provided)
  *   4. Webhook deliveries — now also for `/sync/push`-driven ops (intentional contract change)
  *
- * Intentionally async-but-fire-and-forget for legs 3+4: a Mongo blip in webhook enqueue or a GCal
+ * Intentionally async-but-fire-and-forget for legs 2+4: a Mongo blip in webhook enqueue or a GCal
  * outage must not fail the originating request, since the operation is already persisted.
  */
 export async function notifyChange(op: OperationInterface, opts: NotifyChangeOptions = {}): Promise<void> {
@@ -46,6 +53,15 @@ export async function notifyChange(op: OperationInterface, opts: NotifyChangeOpt
     // SSE — synchronous in-process broadcast. Source device is echoed back so the originating
     // tab's listener can ignore the change it just pushed.
     notifyUserViaSse(op.user, { type: 'update', ts: op.ts, sourceDeviceId: excludeDeviceId ?? undefined });
+
+    // GCal pushback — fire-and-forget. A flaky calendar provider must not block the request.
+    // Suppressed when the caller has already managed the GCal side-effect inline (today: the
+    // cross-account calendar-item reassign in `lib/reassignEntity.ts`).
+    // Before the awaited web push: the push takes its place in the row's queue here, and a later
+    // request for the same row must not overtake this one while it waits on push services.
+    if (!opts.suppressGCalPushback) {
+        pushToGCalAndFanOutRecordedOps(op);
+    }
 
     // Web push — awaited so the request doesn't return before subscriptions have at least been
     // contacted. Each delivery is itself best-effort under the hood. A transient throw from the
@@ -57,18 +73,38 @@ export async function notifyChange(op: OperationInterface, opts: NotifyChangeOpt
         console.error('[notify-change] notifyViaWebPush failed; continuing', { opId: op._id, opType: op.opType, err });
     }
 
-    // GCal pushback — fire-and-forget. A flaky calendar provider must not block the request.
-    // Suppressed when the caller has already managed the GCal side-effect inline (today: the
-    // cross-account calendar-item reassign in `lib/reassignEntity.ts`).
-    if (!opts.suppressGCalPushback) {
-        pushToGCalAndFanOutRecordedOps(op);
+    if (!opts.suppressWebhooks) {
+        enqueueWebhooksInBackground(op);
     }
+}
 
-    // Webhook fan-out — fire-and-forget. A Mongo blip enqueueing deliveries should not fail the
-    // originating request; the worker will pick up rows on its next tick anyway.
+/**
+ * Webhook fan-out — fire-and-forget. A Mongo blip enqueueing deliveries should not fail the
+ * originating request; the worker will pick up rows on its next tick anyway.
+ */
+function enqueueWebhooksInBackground(op: OperationInterface): void {
     void enqueueWebhookDeliveries(op).catch((err) => {
         console.error('[notify-change] webhook enqueue failed', { opId: op._id, opType: op.opType, err });
     });
+}
+
+/**
+ * One Google push at a time per row, in the order the pushes were asked for. A push is
+ * fire-and-forget and takes a few hundred milliseconds, so two ops of one row (one batch, or two
+ * quick requests) otherwise race each other to Google: the older edit can land last, and Google's
+ * next change to that event writes it back into Done. In turn, each push also reads the row as
+ * the previous one left it — the link a create stamped, an event a detach removed. In-process,
+ * which is the whole story on one Cloud Run instance (see KeyedMutex).
+ */
+const gcalPushesPerRow = new KeyedMutex();
+
+/**
+ * The provider of a queued push. Its HTTP client cuts each request off after the timeout and tears
+ * it down, so a stalled request ends as an ordinary push failure (a retryable Sync issue). A timer
+ * around the push instead would free the row's queue with the request still on its way to Google.
+ */
+function buildQueuedPushProvider(integration: CalendarIntegrationInterface, userId: string) {
+    return buildCalendarProvider(integration, userId, { requestTimeoutMs: GCAL_PUSH_REQUEST_TIMEOUT_MS });
 }
 
 /**
@@ -79,7 +115,10 @@ export async function notifyChange(op: OperationInterface, opts: NotifyChangeOpt
  * stamp is bookkeeping with nothing to push, so its GCal leg is suppressed (no recursion).
  */
 function pushToGCalAndFanOutRecordedOps(op: OperationInterface): void {
-    void maybePushToGCal(op, buildCalendarProvider)
+    // The place in the row's queue is taken synchronously, here: callers reach this in apply order.
+    // A push that throws does not hold up the next one (the mutex runs it regardless).
+    void gcalPushesPerRow
+        .withLock(`${op.user}:${op.entityType}:${op.entityId}`, () => maybePushToGCal(op, buildQueuedPushProvider))
         .then((recordedOps) => notifyChanges(recordedOps, { suppressGCalPushback: true }))
         .catch((err) => {
             console.error('[notify-change] gcal pushback failed', { opId: op._id, opType: op.opType, err });
@@ -104,6 +143,14 @@ export async function notifyChanges(ops: OperationInterface[], opts: NotifyChang
         notifyUserViaSse(userId, { type: 'update', ts: latestTs, sourceDeviceId: excludeDeviceId ?? undefined });
     }
 
+    // GCal pushback per op, in batch order — which is the order each row's ops were applied in
+    // (see `gcalPushesPerRow`). Before the awaited web push, as in `notifyChange`.
+    for (const op of ops) {
+        if (!opts.suppressGCalPushback && !opts.suppressGCalPushbackFor?.has(op._id)) {
+            pushToGCalAndFanOutRecordedOps(op);
+        }
+    }
+
     // Web push: a single batch call keeps the per-device subscription lookup cheap. A transient
     // throw must not abort the caller mid-pipeline — log + continue (mirrors `notifyChange`).
     if (userId) {
@@ -115,13 +162,7 @@ export async function notifyChanges(ops: OperationInterface[], opts: NotifyChang
         }
     }
 
-    // GCal + webhook fan-out per op (each leg is fire-and-forget).
-    for (const op of ops) {
-        if (!opts.suppressGCalPushback && !opts.suppressGCalPushbackFor?.has(op._id)) {
-            pushToGCalAndFanOutRecordedOps(op);
-        }
-        void enqueueWebhookDeliveries(op).catch((err) => {
-            console.error('[notify-change] webhook enqueue failed', { opId: op._id, opType: op.opType, err });
-        });
+    if (!opts.suppressWebhooks) {
+        ops.forEach(enqueueWebhooksInBackground);
     }
 }

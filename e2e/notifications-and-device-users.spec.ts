@@ -201,13 +201,13 @@ test.describe('deviceUsers join — multi-account', () => {
             // middleware reads X-Device-Id from the header and upserts the (deviceId, secondary)
             // row. /sync/pull is cheap and is already covered by the auth middleware.
             await page.evaluate(
-                async ({ id, apiUrl }) => {
-                    await fetch(`${apiUrl}/sync/pull`, {
+                async ({ id, apiUrl, userId }) => {
+                    await fetch(`${apiUrl}/sync/pull?expectUserId=${encodeURIComponent(userId)}`, {
                         credentials: 'include',
                         headers: { 'X-Device-Id': id },
                     });
                 },
-                { id: deviceId, apiUrl: API_URL },
+                { id: deviceId, apiUrl: API_URL, userId: secondary.userId },
             );
 
             await waitForDeviceUserRow(deviceId, secondary.userId);

@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { Plus, Trash2 } from 'lucide-react';
-import { fn, userEvent, within } from 'storybook/test';
+import { expect, fn, userEvent, within } from 'storybook/test';
 import { Button } from './Button';
 
 const meta = {
@@ -22,6 +22,16 @@ export const Danger: Story = { args: { variant: 'solid', tone: 'danger', startIc
 export const DangerGhost: Story = { args: { tone: 'danger', children: 'Discard' } };
 export const Neutral: Story = { args: { variant: 'outline', tone: 'neutral', children: 'Cancel' } };
 export const Disabled: Story = { args: { variant: 'solid', disabled: true } };
+// Disabled while its own action runs, and still where the keyboard is: the focus ring shows on a disabled button.
+export const DisabledKeepingFocus: Story = {
+    args: { variant: 'outline', disabled: true, focusableWhenDisabled: true, children: 'Checking…' },
+    play: async ({ canvasElement }) => {
+        await userEvent.tab();
+        const button = await within(canvasElement).findByRole('button');
+        await expect(button).toHaveFocus();
+        await expect(button).toHaveAttribute('aria-disabled', 'true');
+    },
+};
 export const Loading: Story = { args: { variant: 'solid', loading: true } };
 export const FullWidth: Story = { args: { variant: 'solid', fullWidth: true }, parameters: { layout: 'padded' } };
 

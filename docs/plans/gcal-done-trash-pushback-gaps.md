@@ -155,8 +155,8 @@ Answer: copy Google's behaviour. C1 is a past occurrence → the sweep cancels i
   `makeRoutine`, `makeOp`, `mockBuildProvider`, `spyOnGCalEventsApi`, `useCalendarTestLifecycle`);
   sweep tests in `src/tests/missedPushSweep.test.ts`; pushback tests in
   `src/tests/calendar.pushback.test.ts`; exception tests in `src/tests/calendar.applyException.test.ts`.
-  Add to the topical file, not a new mega-file. Tests need `docker run -d --rm --name gtd-test-mongo
-  -p 27017:27017 mongo:8.0`; no outbound HTTP (unmocked provider methods reject with `AbortError`).
+  Add to the topical file, not a new mega-file. Tests need `./scripts/start-test-mongo.sh` (a single-node
+  replica set); no outbound HTTP (unmocked provider methods reject with `AbortError`).
 - E2E pattern for Google-side behaviour: dev endpoints under `/dev/calendar/*` with a stub provider
   that records calls (`simulate-relink-sweep` at `devLogin.ts:605` is the template); `seed-integration`
   (:321) creates an integration+configs. Specs live in `e2e/calendar-*.spec.ts`; `sync-issues-panel.spec.ts`

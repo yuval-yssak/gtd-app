@@ -62,7 +62,7 @@ function isDeviceRegisteredOnServer(page: Page): Promise<boolean> {
  * orchestrator's probe-before-flush with the op still queued.
  */
 async function stageReapedDeviceWithQueuedOp(page: Page, email: string, title: string): Promise<void> {
-    // Block the sync API so the fire-and-forget flush kicked off by queueSyncOp cannot reach the
+    // Block the sync API so the fire-and-forget flush kicked off by the local write cannot reach the
     // server — the create op must stay queued in IDB.
     await page.route(SYNC_GLOB, (route) => route.abort());
     await gtd.collect(page, title);

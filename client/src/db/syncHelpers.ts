@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import type { IDBPDatabase } from 'idb';
+import type { IDBPDatabase, IDBPTransaction } from 'idb';
 import type { OpCursor, PullPayload, ServerOp } from '#api/syncClient';
 import {
     BootstrapRequiredError,
@@ -13,22 +13,18 @@ import {
 } from '#api/syncClient';
 import type { ServerItemBriefSnapshot } from '../api/briefApi';
 import type { ServerClaudeAskSnapshot } from '../api/claudeRoutineApi';
+import type { RestampedRow } from '../api/restampedRows';
 import { describeDevice } from '../lib/deviceLabel';
+import { ENTITY_STORE_BY_TYPE, type EntityStoreName } from '../lib/entityStores';
 import { forgetNetworkVerificationFor, markVerifiedWithNetwork, notifySyncQueueChanged } from '../lib/syncFreshness';
-import { hasAtLeastOne } from '../lib/typeUtils';
 import type {
-    EntityType,
-    GCalOpMeta,
     MyDB,
-    OpType,
     StoredClaudeAsk,
-    StoredEntity,
     StoredItem,
     StoredItemBrief,
     StoredPerson,
     StoredReviewInbox,
     StoredRoutine,
-    StoredRsvpOpPayload,
     StoredWorkContext,
     SyncOperation,
 } from '../types/MyDB';
@@ -36,198 +32,17 @@ import { getActiveAccount, getIntendedActiveAccount, isAccountOnDevice } from '.
 import { mergeServerOwnedCalendarFields } from './calendarLinkMerge';
 import { hasWebLocks, SYNC_APPLY_LOCK, SYNC_FLUSH_LOCK, withCrossContextLock } from './crossContextLock';
 import { getOrCreateDeviceId, getSyncCursor, setSyncCursor } from './deviceId';
-import { dispatchOpFlush } from './dispatchOpFlush';
-import { bulkPutItems } from './itemHelpers';
+import { announcePullCompleted } from './pullCompleted';
+import { markPushAttempted, queuedOpIds } from './pushAttempts';
 import { mergeServerOwnedRank } from './rankMerge';
-import { confirmDelete, entityKey, isAwaitingDeleteEcho, rememberPushedDeletes, rememberQueuedDelete } from './unconfirmedDeletes';
+import { confirmDelete, entityKey, isAwaitingDeleteEcho, rememberPushedDeletes } from './unconfirmedDeletes';
 
-interface BaseSyncOpParams {
-    entityType: EntityType;
-    entityId: string;
-    /**
-     * Owning user id. Optional — defaults to the active account so existing call sites that
-     * always queue under the active session don't need to be updated. Pass explicitly when
-     * the entity belongs to a non-active session (e.g. the future reassign flow).
-     */
-    userId?: string;
-}
-
-interface EntityWriteOpParams extends BaseSyncOpParams {
-    opType: Exclude<OpType, 'rsvp'>;
-    // Snapshot of the entity at the moment of the change; null for deletes.
-    // Stored at queue-time so flush can send it directly without re-reading IndexedDB.
-    snapshot: StoredEntity | null;
-    /**
-     * Optional GCal sidecar captured at edit time from SendUpdatesDialog. When present the value
-     * is stored on the queued op and replayed through pushback when the queue flushes so the
-     * organizer-notification decision survives offline → reconnect.
-     */
-    gcalMeta?: GCalOpMeta;
-}
-
-interface RsvpOpParams extends BaseSyncOpParams {
-    opType: 'rsvp';
-    /** rsvp ops carry no entity snapshot — the rsvp sidecar drives the server-side replay. */
-    snapshot: null;
-    /**
-     * RSVP payload — required when `opType === 'rsvp'`. Stored as a sidecar (not in `snapshot`)
-     * so the server replay can drive `events.patch` without rebuilding entity state from the op log.
-     */
-    rsvp: StoredRsvpOpPayload;
-}
-
-/** Discriminated union on opType: rsvp ops must carry a `rsvp` payload; all others carry a snapshot. */
-export type SyncOpParams = EntityWriteOpParams | RsvpOpParams;
-
-function remapUser<T extends Record<string, unknown>>(doc: T & { user: string }) {
+export function remapUser<T extends Record<string, unknown>>(doc: T & { user: string }) {
     const { user, ...rest } = doc;
     return { ...rest, userId: user } as Omit<T, 'user'> & { userId: string };
 }
 
-// Update the snapshot on the pending 'create' rather than adding a second op.
-// The single create will carry the latest state to the server.
-async function mergeUpdateIntoCreate(db: IDBPDatabase<MyDB>, existing: SyncOperation[], op: SyncOpParams, userId: string) {
-    // id is always present on records fetched from IDB; the type reflects pre-insert optionality
-    const pendingCreates = existing.filter((q): q is SyncOperation & { id: number } => q.opType === 'create' && q.id !== undefined);
-    // Invariant: at most one pending create per entity. Extra creates would be a queue
-    // corruption bug — ignore them to avoid producing duplicate server creates.
-    if (!hasAtLeastOne(pendingCreates)) return;
-    const [queued] = pendingCreates;
-    await db.delete('syncOperations', queued.id);
-    // Only entity-write ops carry gcalMeta — `mergeUpdateIntoCreate` is the create/update collapse path,
-    // not the rsvp stream, so this branch never sees `opType: 'rsvp'`.
-    const gcalMeta = op.opType !== 'rsvp' ? op.gcalMeta : undefined;
-    const mergedId = await db.add('syncOperations', {
-        userId,
-        opType: 'create',
-        entityType: op.entityType,
-        entityId: op.entityId,
-        queuedAt: queued.queuedAt,
-        snapshot: op.snapshot,
-        // gcalMeta is meaningful for calendar edits, not for the create itself, but if a caller
-        // ever attaches it here we forward it onto the merged op so nothing is silently dropped.
-        ...(gcalMeta ? { gcalMeta } : {}),
-    });
-    // The merged row replaces a create a push may already have carried: it must stay "attempted"
-    // so a delete after it is still kept (see pushAttemptedOpIds). Re-pushing the merged create is
-    // safe either way — the server applies a create as a last-write-wins upsert.
-    if (wasPushAttempted(queued)) {
-        forgetPushAttempted([queued]);
-        pushAttemptedOpIds.add(mergedId);
-    }
-}
-
-async function clearExistingOps(db: IDBPDatabase<MyDB>, existing: SyncOperation[]) {
-    // id is always present on records fetched from IDB; the type reflects pre-insert optionality
-    const withId = existing.filter((q): q is SyncOperation & { id: number } => q.id !== undefined);
-    await Promise.all(withId.map((q) => db.delete('syncOperations', q.id)));
-}
-
-// Background Sync API isn't in the standard TS DOM lib — cast through unknown.
-// Chrome/Edge only; Safari/Firefox fall back to the immediate flush in queueSyncOp.
-function registerBackgroundSync(): void {
-    if (!('serviceWorker' in navigator) || !('sync' in ServiceWorkerRegistration.prototype)) {
-        return;
-    }
-    navigator.serviceWorker.ready
-        .then((reg) => (reg as unknown as { sync: { register(tag: string): Promise<void> } }).sync.register('gtd-sync-queue'))
-        .catch((e) => console.error('Failed to register background sync', e));
-}
-
-export async function queueSyncOp(db: IDBPDatabase<MyDB>, op: SyncOpParams): Promise<void> {
-    const { opType, entityType, entityId, snapshot } = op;
-    const userId = await resolveQueueUserId(db, op.userId);
-    // RSVP ops are their own coalescing stream — per plan they NEVER collapse with each other
-    // (the organizer gets every state change so the email log matches what the user did) and they
-    // do NOT interact with the create/update/delete stream for the same entity. Filter out rsvp
-    // ops up-front so the entity-level collapse rules below don't see them.
-    // Keyed on the (entityType, entityId) PAIR: an entityId is not globally unique — a sidecar
-    // entity (itemBrief) deliberately borrows its parent item's id, and matching on the id alone
-    // let a brief delete/update collapse away a pending item create (offline data loss).
-    const existing = (await db.getAll('syncOperations')).filter((q) => q.entityType === entityType && q.entityId === entityId && q.opType !== 'rsvp');
-    const hasPendingCreate = existing.some((q) => q.opType === 'create');
-
-    // An update always folds into a pending create, even one a push has carried: the server applies
-    // a create as a last-write-wins upsert, so re-pushing the merged snapshot is safe — whereas a
-    // lone update for a row the server does not hold yet is quarantined (`skipped_missing`), which
-    // a create + update pair in one batch can hit.
-    if (opType === 'update' && hasPendingCreate) {
-        await mergeUpdateIntoCreate(db, existing, op, userId);
-        return;
-    }
-
-    if (opType === 'delete') {
-        // Collapse the unsent prior ops. If the create itself is among them, the entity never reached
-        // the server — drop everything. A create a push has carried (acknowledged or not — a timed-out
-        // request may have committed) is different: the server may hold the row, so the delete must go
-        // out and hold the entity back until its echo, or the next pull re-delivers the create into
-        // the empty slot and resurrects the row. The attempted create stays queued ahead of it.
-        await clearExistingOps(
-            db,
-            existing.filter((q) => !wasPushAttempted(q)),
-        );
-        if (existing.some(isUnsentCreate)) {
-            return;
-        }
-        rememberQueuedDelete(entityKey(entityType, entityId));
-    }
-
-    await db.add('syncOperations', {
-        userId,
-        opType,
-        entityType,
-        entityId,
-        queuedAt: dayjs().toISOString(),
-        snapshot,
-        // Forward the GCal sidecars verbatim. Without this the destructure at the top silently
-        // dropped sendUpdates / rsvp payloads, which was the bug Phase 1a's reviewer flagged.
-        // The discriminated union ensures rsvp is present iff opType === 'rsvp', and gcalMeta is
-        // only readable on the entity-write arm.
-        ...(op.opType === 'rsvp' ? { rsvp: op.rsvp } : op.gcalMeta ? { gcalMeta: op.gcalMeta } : {}),
-    });
-    // The early returns above skip this on purpose: a merge leaves the entity's op queued (its badge
-    // already says unsynced), and an annihilated create means the entity is gone.
-    notifySyncQueueChanged();
-
-    // Attempt an immediate flush. Safari and Firefox don't support the Background Sync API,
-    // so without this the op would sit in IDB until the next mount or online event.
-    // Fire-and-forget — errors are non-fatal; the online handler and mount effect will retry.
-    // The dispatch routes through `syncSingleUser` whenever the queued op belongs to a different
-    // account than the currently-active Better Auth session — without that pivot, the server's
-    // misroute guard rejects the push with a 400 because session.user.id wouldn't match the
-    // snapshot's userId. Same-account ops keep the lightweight path.
-    void dispatchOpFlush(db, userId).catch((e) => console.warn('Failed to flush sync queue after adding op', e));
-    registerBackgroundSync();
-}
-
-/**
- * Hard-deletes a synced row: the delete op is queued BEFORE the row goes. A pull applying between
- * the two steps then sees the queued delete and holds back stale re-deliveries of the entity; in
- * the other order it finds neither row nor op and resurrects what the user just deleted. Should the
- * context die in between, the server still deletes and the pulled-back delete removes the row.
- */
-export async function queueDeleteThenRemove(db: IDBPDatabase<MyDB>, op: SyncOpParams, removeRow: () => Promise<void>): Promise<void> {
-    await queueSyncOp(db, op);
-    await removeRow();
-}
-
-/**
- * Resolves the userId to attach to a queued op. Caller-provided wins; otherwise we infer the
- * active account. Throws if neither is available — that would mean we'd write an op with no
- * owner, which the multi-account flush would silently drop.
- */
-async function resolveQueueUserId(db: IDBPDatabase<MyDB>, explicitUserId: string | undefined): Promise<string> {
-    if (explicitUserId) {
-        return explicitUserId;
-    }
-    const active = await getActiveAccount(db);
-    if (!active) {
-        throw new Error('queueSyncOp: no active account and no explicit userId provided');
-    }
-    return active.id;
-}
-
-// Per-filter in-context guard so concurrent callers (queueSyncOp fire-and-forget, mount effect,
+// Per-filter in-context guard so concurrent callers (a local write's fire-and-forget flush, mount effect,
 // online handler, service worker message) collapse into a single in-flight pass per scope.
 // Without this, two simultaneous flushes read the same queued ops and POST them twice,
 // causing the server to send duplicate push notifications for the same change.
@@ -362,7 +177,7 @@ async function pushQueuedOpsUntilEmpty(db: IDBPDatabase<MyDB>, options: FlushOpt
     if (!(await db.get('deviceMeta', 'local'))) {
         return;
     }
-    // Loop until empty: a fire-and-forget flush from queueSyncOp may have started before
+    // Loop until empty: a fire-and-forget flush from a local write may have started before
     // a subsequent mutation added more ops. Without the loop, those late-arriving ops
     // stay in IDB because the in-flight flush already read its batch before they existed.
     while (true) {
@@ -374,61 +189,132 @@ async function pushQueuedOpsUntilEmpty(db: IDBPDatabase<MyDB>, options: FlushOpt
     }
 }
 
-async function pushBatch(db: IDBPDatabase<MyDB>, ops: SyncOperation[], options: FlushOptions): Promise<void> {
-    // First, before any await: the batch is already read, so a queueSyncOp interleaving with the
-    // device-id read below would otherwise still see these ops as unsent and collapse them.
-    markPushAttempted(ops);
+async function pushBatch(db: IDBPDatabase<MyDB>, batch: SyncOperation[], options: FlushOptions): Promise<void> {
+    // Before the request: from here on a local write in ANY context must treat these rows as sent.
+    // The batch pushed is the rows as the mark found them, not as they were read a moment ago.
+    const ops = await markPushAttempted(db, batch);
+    if (!ops.length) {
+        return;
+    }
     console.log(
         `[sync-flush] pushing ${ops.length} ops to server (filter=${options.userIdFilter ?? 'all'})`,
         ops.map((op) => `${op.opType}:${op.entityType}:${op.entityId}`),
     );
     const deviceId = await getOrCreateDeviceId(db);
-    await pushSyncOps(deviceId, ops);
+    const restamped = await pushSyncOps(deviceId, ops);
     // Before dequeuing: from here until its echo is pulled, the delete is held only in memory.
     rememberPushedDeletes(ops);
     console.log(`[sync-flush] push succeeded, removed ${ops.length} ops from queue`);
-    await deleteSentOps(db, ops);
+    await settleAcknowledgedPush(db, { sent: ops, restamped });
+}
+
+/** A batch the server accepted, and the rows it says it stored under another `updatedTs` than the one sent. */
+interface AcknowledgedPush {
+    sent: SyncOperation[];
+    restamped: RestampedRow[];
+}
+
+type PushSettlement = IDBPTransaction<MyDB, ('syncOperations' | EntityStoreName)[], 'readwrite'>;
+
+/**
+ * Batch succeeded — in ONE transaction, remove the sent ops and adopt the `updatedTs` the server
+ * stored for each row it restamped. One transaction so a context dying mid-way can neither leave
+ * half the ops to be re-pushed nor drop the ops while keeping a timestamp the server never stored:
+ * once the ops are gone no later push would name those rows again. If the request failed, the ops
+ * stay for retry.
+ *
+ * When the adoption cannot be written at all (storage full), the ops are removed without it. The
+ * server has them; keeping them would push the same batch again on every flush, jamming the queue
+ * behind it and re-sending a snapshot that only gets staler. The rows keep their future timestamp
+ * until they are edited again — the lesser harm.
+ */
+async function settleAcknowledgedPush(db: IDBPDatabase<MyDB>, acknowledged: AcknowledgedPush): Promise<void> {
+    await removeSentOpsAndAdopt(db, acknowledged).catch(async (err: unknown) => {
+        // An IndexedDB error names the failure, never row content.
+        console.warn('[sync-flush] stored timestamps not adopted; acknowledged ops removed without them', {
+            opCount: acknowledged.sent.length,
+            restampedCount: acknowledged.restamped.length,
+            err,
+        });
+        await removeSentOps(db, acknowledged.sent);
+    });
+    notifySyncQueueChanged();
+}
+
+/** Both or neither: rejects with the write's own error after rolling the transaction back. */
+async function removeSentOpsAndAdopt(db: IDBPDatabase<MyDB>, { sent, restamped }: AcknowledgedPush): Promise<void> {
+    const adoptable = restampedRowsPushedIn(sent, restamped);
+    const stores = [...new Set(adoptable.map(({ row }) => ENTITY_STORE_BY_TYPE[row.entityType]))];
+    const tx: PushSettlement = db.transaction(['syncOperations', ...stores], 'readwrite');
+    const queue = tx.objectStore('syncOperations');
+    try {
+        await Promise.all([...queuedOpIds(sent).map((id) => queue.delete(id)), ...adoptable.map((pushed) => adoptStoredUpdatedTs(tx, pushed))]);
+    } catch (err) {
+        // A write that throws (rather than failing as a request) does not abort the transaction by
+        // itself: the removals already issued would commit without the adoption.
+        await rollBack(tx);
+        throw err;
+    }
+    await tx.done;
 }
 
 /**
- * Queue rows some push request has carried, acknowledged or not. They stay in IDB until a request
- * succeeds, so `queueSyncOp` cannot tell them from unsent ops by the queue alone — and a request
- * that timed out or lost its connection may have committed, so the mark outlives a failed push and
- * is dropped only when the op leaves the queue. In memory, per context: a request another context
- * sent (a Service Worker's) is invisible here, and a reload forgets the marks — the same residual
- * as unconfirmedDeletes.ts.
+ * Aborts a transaction and waits for it to end, never throwing: `abort()` itself throws on a
+ * transaction that already finished, and `done` rejects with the abort — neither may replace the
+ * error the caller is about to report.
  */
-const pushAttemptedOpIds = new Set<number>();
-
-/** The ids of queue rows — present on every record read from IDB; the type reflects pre-insert optionality. */
-const queuedOpIds = (ops: SyncOperation[]) => ops.flatMap((op) => (op.id !== undefined ? [op.id] : []));
-
-function markPushAttempted(ops: SyncOperation[]) {
-    for (const id of queuedOpIds(ops)) {
-        pushAttemptedOpIds.add(id);
+async function rollBack(tx: PushSettlement): Promise<void> {
+    try {
+        tx.abort();
+    } catch {
+        // Already finished or aborted: nothing left to roll back.
     }
+    await tx.done.catch(() => undefined);
 }
 
-function forgetPushAttempted(ops: SyncOperation[]) {
-    for (const id of queuedOpIds(ops)) {
-        pushAttemptedOpIds.delete(id);
-    }
-}
-
-const wasPushAttempted = (op: SyncOperation) => op.id !== undefined && pushAttemptedOpIds.has(op.id);
-const isUnsentCreate = (op: SyncOperation) => op.opType === 'create' && !wasPushAttempted(op);
-
-/** Test-only: a fresh fake-indexeddb database restarts its ids at 1, so a mark left by one test would land on the next test's op. */
-export function __resetPushAttemptedForTests() {
-    pushAttemptedOpIds.clear();
-}
-
-/** Batch succeeded — remove the sent ops in ONE transaction, so a context dying mid-way cannot leave half of them to be re-pushed. If the request failed, they stay for retry. */
-async function deleteSentOps(db: IDBPDatabase<MyDB>, sent: SyncOperation[]): Promise<void> {
+async function removeSentOps(db: IDBPDatabase<MyDB>, sent: SyncOperation[]): Promise<void> {
     const tx = db.transaction('syncOperations', 'readwrite');
     await Promise.all([...queuedOpIds(sent).map((id) => tx.store.delete(id)), tx.done]);
-    forgetPushAttempted(sent);
-    notifySyncQueueChanged();
+}
+
+/** A restamped row together with the account whose batch pushed it. */
+interface PushedRestamp {
+    row: RestampedRow;
+    userId: string;
+}
+
+/** Only rows this batch pushed are adopted: the answer is trusted for what was sent, not for arbitrary rows. */
+function restampedRowsPushedIn(sent: SyncOperation[], restamped: RestampedRow[]): PushedRestamp[] {
+    const pushedBy = new Map(sent.map((op) => [`${op.entityType}:${op.entityId}`, op.userId]));
+    return restamped.flatMap((row) => {
+        const userId = pushedBy.get(`${row.entityType}:${row.entityId}`);
+        return userId === undefined ? [] : [{ row, userId }];
+    });
+}
+
+/**
+ * Replaces a local row's `updatedTs` with the one the server stored — only while the row still
+ * carries the timestamp that was pushed. A row edited (or pulled) since holds another timestamp
+ * and is left alone: its newer edit has its own queued op, whose push gets its own answer.
+ *
+ * Only ever downwards. The server restamps by clamping a future timestamp to its clock, so the
+ * stored value is the earlier one; an answer naming a later one is not a clamp this build knows,
+ * and taking it would plant the future stamp this exists to remove.
+ *
+ * Without this, a device whose clock runs fast keeps a future `updatedTs` on the row and
+ * last-write-wins rejects every later edit from other devices until its clock is passed —
+ * `isPoisonedWatermark` only rescues stamps more than five minutes ahead.
+ */
+async function adoptStoredUpdatedTs(tx: PushSettlement, { row, userId }: PushedRestamp): Promise<void> {
+    if (row.updatedTs >= row.pushedUpdatedTs) {
+        return;
+    }
+    const store = tx.objectStore(ENTITY_STORE_BY_TYPE[row.entityType]);
+    const local = await store.get(row.entityId);
+    if (!local || local.userId !== userId || local.updatedTs !== row.pushedUpdatedTs) {
+        return;
+    }
+    await store.put({ ...local, updatedTs: row.updatedTs });
 }
 
 /**
@@ -515,11 +401,13 @@ async function runBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<voi
     // And for claudeAsks — servers predating "Ask Claude" omit it.
     const mappedClaudeAsks = (claudeAsks ?? []).map((doc) => remapUser(doc) as unknown as StoredClaudeAsk);
 
-    await withCrossContextLock(SYNC_APPLY_LOCK, async () => {
+    const outcome = await withCrossContextLock(SYNC_APPLY_LOCK, async () => {
         if (await isRemovedFromDevice(db, userId)) {
-            return;
+            return 'accountRemoved';
         }
-        await bulkPutItems(db, mappedItems);
+        const itemsTx = db.transaction('items', 'readwrite');
+        // tx.done belongs in the Promise.all — awaited separately after the puts it would miss writes still pending.
+        await Promise.all([...mappedItems.map((item) => itemsTx.store.put(item)), itemsTx.done]);
 
         const routinesTx = db.transaction('routines', 'readwrite');
         await Promise.all([...mappedRoutines.map((r) => routinesTx.store.put(r)), routinesTx.done]);
@@ -547,7 +435,12 @@ async function runBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<voi
         // fires — the legacy MAX_OP_ID sentinel would skip that ms, the exact loss the holdback closes.
         await setSyncCursor(db, userId, serverTs, serverId ?? '');
         markVerifiedWithNetwork(userId);
+        return 'stored';
     });
+    // Outside the apply lock: what listens (the replica check) takes that lock itself.
+    if (outcome === 'stored') {
+        announcePullCompleted(db, userId);
+    }
 }
 
 // Operations that depend on the active session (sync passes, bootstraps, pushes for another account)
@@ -714,7 +607,7 @@ async function doPull(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
         forgetNetworkVerificationFor(userId);
         throw err;
     });
-    recordPullOutcome(userId, outcome);
+    recordPullOutcome(db, userId, outcome);
 }
 
 /**
@@ -785,9 +678,10 @@ async function reasonNotToRequestNextPage(db: IDBPDatabase<MyDB>, userId: string
     return stored.ts === requestedFrom.ts && stored.id === requestedFrom.id ? 'cursorStalled' : undefined;
 }
 
-function recordPullOutcome(userId: string, outcome: PullOutcome): void {
+function recordPullOutcome(db: IDBPDatabase<MyDB>, userId: string, outcome: PullOutcome): void {
     if (outcome === 'complete') {
         markVerifiedWithNetwork(userId);
+        announcePullCompleted(db, userId);
         return;
     }
     if (outcome !== 'accountRemoved') {
@@ -912,9 +806,6 @@ async function applyServerOp(db: IDBPDatabase<MyDB>, pullUserId: string, op: Ser
         }
     }
 }
-
-/** The IDB stores that back syncable entities. */
-type EntityStoreName = 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks';
 
 /**
  * Applies a brief row the server handed straight back to this device (the on-demand generate

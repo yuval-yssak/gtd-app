@@ -12,6 +12,7 @@ import deletedUsersDAO from '../dataAccess/deletedUsersDAO.js';
 import deviceSyncStateDAO from '../dataAccess/deviceSyncStateDAO.js';
 import deviceUsersDAO from '../dataAccess/deviceUsersDAO.js';
 import entityMovesDAO from '../dataAccess/entityMovesDAO.js';
+import entityTombstonesDAO from '../dataAccess/entityTombstonesDAO.js';
 import itemBriefsDAO from '../dataAccess/itemBriefsDAO.js';
 import itemsDAO from '../dataAccess/itemsDAO.js';
 import oauthAuthCodesDAO from '../dataAccess/oauthAuthCodesDAO.js';
@@ -24,6 +25,7 @@ import reviewInboxesDAO from '../dataAccess/reviewInboxesDAO.js';
 import routinesDAO from '../dataAccess/routinesDAO.js';
 import sentEmailsDAO from '../dataAccess/sentEmailsDAO.js';
 import userPreferencesDAO from '../dataAccess/userPreferencesDAO.js';
+import userSyncStateDAO from '../dataAccess/userSyncStateDAO.js';
 import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
 import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
@@ -101,6 +103,8 @@ async function loadDataAccess(customDBName?: string) {
         deviceSyncStateDAO.init(dbClient, resolvedDBName),
         deviceUsersDAO.init(dbClient, resolvedDBName),
         entityMovesDAO.init(dbClient, resolvedDBName),
+        userSyncStateDAO.init(dbClient, resolvedDBName),
+        entityTombstonesDAO.init(dbClient, resolvedDBName),
         pushSubscriptionsDAO.init(dbClient, resolvedDBName),
         routinesDAO.init(dbClient, resolvedDBName),
         peopleDAO.init(dbClient, resolvedDBName),

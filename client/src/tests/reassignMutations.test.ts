@@ -7,7 +7,9 @@ vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts')
 
 // Stub out the multi-user orchestrator — we just need to assert it gets called once after a
 // successful reassign. The full per-user pull path is exercised in multiUserSync.test.ts.
-vi.mock('../db/multiUserSync', () => ({
+// The rest of the module is real: the send of the user's own account (`unsentSends.ts`) lives there.
+vi.mock('../db/multiUserSync', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../db/multiUserSync')>()),
     syncAllLoggedInUsers: vi.fn(async () => undefined),
 }));
 

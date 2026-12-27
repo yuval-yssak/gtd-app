@@ -1,6 +1,6 @@
 import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
 vi.mock('../lib/calendarHorizon', () => ({
@@ -10,7 +10,7 @@ vi.mock('../lib/calendarHorizon', () => ({
 import { deleteFutureItemsFromDate } from '../db/routineItemHelpers';
 import { splitRoutine } from '../db/routineSplit';
 import { waitForPendingFlush } from '../db/syncHelpers';
-import type { MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
+import type { MyDB, StoredItem, StoredRoutine, SyncOperation } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
 const USER_ID = 'user-1';
@@ -55,6 +55,18 @@ afterEach(async () => {
     db.close();
     vi.clearAllMocks();
 });
+
+/** Makes the queue refuse ops of one kind, as a tab dying before that step would leave them unwritten. */
+function refuseQueueing(isRefused: (op: SyncOperation) => boolean) {
+    const add = IDBObjectStore.prototype.add;
+    const refusing = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value: SyncOperation, key?: IDBValidKey) {
+        if (isRefused(value)) {
+            throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        }
+        return add.call(this, value, key);
+    });
+    onTestFinished(() => refusing.mockRestore());
+}
 
 // ── deleteFutureItemsFromDate ────────────────────────────────────────────────
 
@@ -523,5 +535,66 @@ describe('splitRoutine — nextAction head cleanup', () => {
 
         const transformed = await db.get('items', 'transformed-wf');
         expect(transformed?.status).toBe('waitingFor');
+    });
+});
+
+describe('splitRoutine — one local write', () => {
+    it('writes neither the cap nor the deletions when the tail cannot be created', async () => {
+        const original = buildRoutine();
+        await db.put('routines', original);
+        await db.put('items', buildItem({ _id: 'future', timeStart: '2099-03-20T09:00:00Z' }));
+        refuseQueueing((op) => op.entityType === 'routine' && op.opType === 'create');
+
+        await expect(splitRoutine(db, USER_ID, original, { ...original, title: 'Edited' }, '2099-03-10')).rejects.toThrow(/quota/i);
+
+        expect(await db.get('routines', 'routine-1')).toEqual(original);
+        expect(await db.get('items', 'future')).toBeDefined();
+        expect(await db.getAll('syncOperations')).toEqual([]);
+    });
+
+    it("writes nothing at all when one of the calendar tail's horizon items cannot be queued", async () => {
+        const original = buildRoutine();
+        await db.put('routines', original);
+        refuseQueueing((op) => op.entityType === 'item' && op.opType === 'create');
+
+        await expect(splitRoutine(db, USER_ID, original, { ...original, title: 'Edited' }, dayjs().format('YYYY-MM-DD'))).rejects.toThrow(/quota/i);
+
+        expect(await db.getAll('routines')).toEqual([original]);
+        expect(await db.getAll('syncOperations')).toEqual([]);
+    });
+
+    it('a calendar tail is created together with its horizon items, already knowing the last date generated', async () => {
+        const original = buildRoutine();
+        await db.put('routines', original);
+
+        const tail = await splitRoutine(db, USER_ID, original, { ...original, title: 'Edited' }, dayjs().format('YYYY-MM-DD'));
+
+        const queued = await db.getAll('syncOperations');
+        const tailItems = (await db.getAll('items')).filter((item) => item.routineId === tail._id);
+        expect(tailItems.length).toBeGreaterThan(0);
+        expect(new Set(queued.map((op) => op.writeIds?.join())).size).toBe(1);
+        expect(queued.filter((op) => op.entityType === 'routine').map((op) => op.opType)).toEqual(['update', 'create']);
+        expect((await db.get('routines', tail._id))?.lastGeneratedDate).toBe(
+            tailItems
+                .map((item) => item.timeStart?.slice(0, 10))
+                .sort()
+                .at(-1),
+        );
+    });
+
+    it('queues the cap, the deletions and the tail in that order', async () => {
+        const original = buildRoutine({ active: false });
+        await db.put('routines', original);
+        await db.put('items', buildItem({ _id: 'future', timeStart: '2099-03-20T09:00:00Z' }));
+
+        const tail = await splitRoutine(db, USER_ID, original, { ...original, title: 'Edited' }, '2099-03-10');
+
+        const queued = (await db.getAll('syncOperations')).filter((op) => op.entityId !== tail._id || op.opType === 'create');
+        expect(queued.slice(0, 3).map((op) => `${op.opType}:${op.entityType}:${op.entityId}`)).toEqual([
+            'update:routine:routine-1',
+            'delete:item:future',
+            `create:routine:${tail._id}`,
+        ]);
+        expect(new Set(queued.slice(0, 3).map((op) => op.queuedAt)).size).toBe(1);
     });
 });

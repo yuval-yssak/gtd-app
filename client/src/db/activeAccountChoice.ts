@@ -27,6 +27,10 @@ export function recordAccountChoice(userId: string): void {
 /** The pick's reload will not happen (the switch failed): this page syncs and restores as before. */
 export function withdrawAccountChoice(): void {
     pendingChoice.userId = null;
+    // Sends that stood back for the reload may go out from here after all.
+    if (pivotsInFlight.size === 0) {
+        announcePivotsEnded();
+    }
 }
 
 export function isPivotAllowed(): boolean {
@@ -46,7 +50,31 @@ export async function whilePivoting<T>(startingUserId: string | undefined, pivot
         return await pivot();
     } finally {
         pivotsInFlight.delete(entry);
+        if (pivotsInFlight.size === 0) {
+            announcePivotsEnded();
+        }
     }
+}
+
+const pivotsEndedListeners = new Set<() => void>();
+
+/** Calls `listener` whenever the last sync pass in flight in this page has ended, or a pick that held sync back is withdrawn. Returns the unsubscribe. */
+export function onPivotsEnded(listener: () => void): () => void {
+    pivotsEndedListeners.add(listener);
+    return () => {
+        pivotsEndedListeners.delete(listener);
+    };
+}
+
+function announcePivotsEnded(): void {
+    for (const listener of pivotsEndedListeners) {
+        listener();
+    }
+}
+
+/** A sync pass in this page has the active pointer — and the session cookie — away from the user's account right now. */
+export function isPivotInFlight(): boolean {
+    return pivotsInFlight.size > 0;
 }
 
 /**

@@ -247,6 +247,30 @@ function runningMaster() {
     };
 }
 
+/** Everything a device that has pulled nothing yet would be sent — the pull query itself. */
+const opsADeviceCanStillPull = (userId: string) => operationsDAO.findOpsAfter(userId, { ts: '', id: '' });
+
+async function issueIds(sessionCookie: string): Promise<string[]> {
+    const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/issues', sessionCookie });
+    const body = (await res.json()) as { issues: Array<{ _id: string }> };
+    return body.issues.map((issue) => issue._id);
+}
+
+/** A failed rsvp op on a linked calendar item, with the integration it pushes through. */
+async function seedFailedRsvpOp(userId: string, responseStatus: 'accepted' | 'declined' = 'accepted'): Promise<OperationInterface> {
+    const itemId = `item-${crypto.randomUUID()}`;
+    await calendarIntegrationsDAO.insertEncrypted(makeIntegration(userId));
+    await calendarSyncConfigsDAO.insertOne(makeSyncConfig(userId));
+    await itemsDAO.insertOne(makeCalendarItem(userId, itemId));
+    const op = makeFailedOp(userId, {
+        entityId: itemId,
+        failureReason: 'scope_missing',
+        rsvp: { itemId, calendarEventId: 'gcal-evt-1', calendarIntegrationId: 'int-issues', responseStatus },
+    });
+    await operationsDAO.insertOne(op);
+    return op;
+}
+
 // ─── GET /sync/issues ──────────────────────────────────────────────────────
 
 describe('GET /sync/issues', () => {
@@ -310,6 +334,35 @@ describe('GET /sync/issues', () => {
         expect(rowById.get(snapshotOp._id)?.failedTs).toBe(snapshotOp.failedTs);
     });
 
+    // One push that reached the server twice (its first answer was lost) logs two failed ops with
+    // one snapshot; the panel folds them into one row by this field.
+    it('names the updatedTs of the snapshot each op carries, and leaves it out for an op without a snapshot', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const snapshot: ItemInterface = {
+            _id: 'item-twice',
+            user: userId,
+            status: 'inbox',
+            title: 'Pushed twice',
+            createdTs: '2026-01-01T00:00:00.000Z',
+            updatedTs: '2026-01-02T00:00:00.000Z',
+        };
+        await operationsDAO.insertMany([
+            makeFailedOp(userId, { entityId: 'item-twice', opType: 'update', snapshot, failureReason: 'entity_missing' }),
+            makeFailedOp(userId, { entityId: 'item-twice', opType: 'update', snapshot, failureReason: 'entity_missing' }),
+            makeFailedOp(userId, { entityId: 'item-gone', opType: 'delete', snapshot: null, failureReason: 'terminal' }),
+        ]);
+
+        const res = await authenticatedRequest(app, { method: 'GET', path: '/sync/issues', sessionCookie: cookie });
+
+        const { issues } = (await res.json()) as { issues: Array<{ entityId: string; snapshotUpdatedTs?: string }> };
+        expect(issues.filter((issue) => issue.entityId === 'item-twice').map((issue) => issue.snapshotUpdatedTs)).toEqual([
+            snapshot.updatedTs,
+            snapshot.updatedTs,
+        ]);
+        expect(issues.find((issue) => issue.entityId === 'item-gone')).not.toHaveProperty('snapshotUpdatedTs');
+    });
+
     it("does not leak another user's item title into the live-title fallback (tenant isolation)", async () => {
         const aliceCookie = await loginAsAlice();
         const bobCookie = await loginAsBob();
@@ -360,7 +413,7 @@ describe('GET /sync/issues', () => {
 // ─── POST /sync/issues/:opId/dismiss ───────────────────────────────────────
 
 describe('POST /sync/issues/:opId/dismiss', () => {
-    it('deletes the op row for the session user', async () => {
+    it('clears the issue but keeps the op in the log, so a device that has not pulled it yet still receives it', async () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
         const op = makeFailedOp(userId, { failureReason: 'terminal' });
@@ -368,7 +421,47 @@ describe('POST /sync/issues/:opId/dismiss', () => {
 
         const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/dismiss`, sessionCookie: cookie });
         expect(res.status).toBe(200);
-        expect(await operationsDAO.findOne({ _id: op._id })).toBeNull();
+
+        expect(await issueIds(cookie)).toEqual([]);
+        const { syncFailed: _sf, failureReason: _fr, failureDetail: _fd, failedTs: _ft, ...opWithoutFailure } = op;
+        expect(await opsADeviceCanStillPull(userId)).toEqual([opWithoutFailure]);
+    });
+
+    it('keeps a dismissed quarantined op out of every pull and out of the issues list', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const quarantined = { ...makeFailedOp(userId, { failureReason: 'entity_missing' }), notApplied: true as const };
+        await operationsDAO.insertOne(quarantined);
+
+        const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${quarantined._id}/dismiss`, sessionCookie: cookie });
+        expect(res.status).toBe(200);
+
+        expect(await issueIds(cookie)).toEqual([]);
+        expect(await opsADeviceCanStillPull(userId)).toEqual([]);
+        expect((await operationsDAO.findOne({ _id: quarantined._id }))?.notApplied).toBe(true);
+    });
+
+    it('answers 404 to a second dismiss, and to an op that is not an issue, and leaves the op alone', async () => {
+        const cookie = await loginAsAlice();
+        const userId = await getUserId(cookie);
+        const op = makeFailedOp(userId, { failureReason: 'terminal' });
+        const {
+            syncFailed: _sf,
+            failureReason: _fr,
+            failureDetail: _fd,
+            failedTs: _ft,
+            ...healthyFields
+        } = makeFailedOp(userId, { failureReason: 'terminal' });
+        const healthy: OperationInterface = { ...healthyFields, _id: 'op-never-failed' };
+        await operationsDAO.insertMany([op, healthy]);
+        const dismiss = (opId: string) => authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${opId}/dismiss`, sessionCookie: cookie });
+
+        expect((await dismiss(op._id)).status).toBe(200);
+        expect((await dismiss(op._id)).status).toBe(404);
+        expect((await dismiss(healthy._id)).status).toBe(404);
+
+        expect(await operationsDAO.findOne({ _id: healthy._id })).toEqual(healthy);
+        expect(await opsADeviceCanStillPull(userId)).toHaveLength(2);
     });
 
     it("returns 404 when dismissing another user's op (tenant isolation)", async () => {
@@ -391,7 +484,7 @@ describe('POST /sync/issues/:opId/dismiss', () => {
 // ─── POST /sync/issues/:opId/retry ─────────────────────────────────────────
 
 describe('POST /sync/issues/:opId/retry', () => {
-    it('clears the row + re-runs replayRsvpOp + deletes the op on success', async () => {
+    it('re-runs replayRsvpOp and, on success, clears the issue while the op stays in the log', async () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
         const itemId = `item-${crypto.randomUUID()}`;
@@ -412,7 +505,7 @@ describe('POST /sync/issues/:opId/retry', () => {
         });
         await operationsDAO.insertOne(op);
 
-        // This time the provider succeeds — replayRsvpOp should clear the op row.
+        // This time the provider succeeds — the issue clears.
         vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
         const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
 
@@ -421,8 +514,10 @@ describe('POST /sync/issues/:opId/retry', () => {
         const body = (await res.json()) as { ok: boolean };
         expect(body.ok).toBe(true);
         expect(patchSpy).toHaveBeenCalledOnce();
-        // Successful retry → op row is gone, panel entry clears on next fetch.
-        expect(await operationsDAO.findOne({ _id: op._id })).toBeNull();
+        // Successful retry → the panel entry clears, and the op is still there for a device that
+        // has not pulled it yet (deleting it lost that device the change for good).
+        expect(await issueIds(cookie)).toEqual([]);
+        expect((await opsADeviceCanStillPull(userId)).map((pullable) => pullable._id)).toContain(op._id);
     });
 
     it('a retried create fans the server-stamped link op out to every device (the originating one included)', async () => {
@@ -475,70 +570,130 @@ describe('POST /sync/issues/:opId/retry', () => {
         expect(res.status).toBe(200);
         const body = (await res.json()) as { ok: boolean; failureReason?: string };
         expect(body.ok).toBe(false);
-        // Retry republishes under a FRESH (ts, _id) — the original row is gone and the re-failed
-        // row carries the markers under its new id, so the panel re-surfaces it on next fetch.
-        expect(await operationsDAO.findOne({ _id: op._id })).toBeNull();
+        // The same op carries the markers again, so the panel re-surfaces it — and nothing was
+        // added to or removed from the log.
         const failedRows = await operationsDAO.findArray({ user: userId, entityId: itemId, syncFailed: true });
         expect(failedRows).toHaveLength(1);
         const [refreshed] = failedRows;
         if (!refreshed) throw new Error('expected the re-failed retried op to persist');
-        expect(refreshed._id).not.toBe(op._id);
+        expect(refreshed._id).toBe(op._id);
         expect(refreshed.failureReason).toBe('scope_missing');
         expect(body.failureReason).toBe('scope_missing');
+        expect(await operationsDAO.findArray({ user: userId })).toHaveLength(1);
     });
 
-    it('republishes the retried op under a fresh (ts, _id) so devices whose cursor passed the original still receive it', async () => {
-        // Regression: the old retry bumped `ts` in place while keeping the original `_id`, whose
-        // ms-prefix anchors the op at its ORIGINAL position in the (ts, _id) sort — below cursors
-        // that already passed it, i.e. permanently undelivered (the stale-run-clock skip through
-        // another door).
+    it.each([
+        // A response Google accepted changes the item, and that row follows as an ordinary snapshot op.
+        { outcome: 'succeeds', patch: () => Promise.resolve(undefined), opsAfterTheRetriedOp: ['update'] },
+        { outcome: 'fails again', patch: () => Promise.reject(new Error('invalid_grant')), opsAfterTheRetriedOp: [] },
+    ])('a retry that $outcome leaves the op at its place in the log: no device loses it and none is sent it twice', async ({ patch, opsAfterTheRetriedOp }) => {
+        // An op is delivered by its (ts, _id) position. Retry used to republish it under a fresh
+        // identity and delete the original — and, on success, the republished row too — so a device
+        // that had not pulled it yet never received the change.
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
-        const itemId = `item-${crypto.randomUUID()}`;
-        await calendarIntegrationsDAO.insertEncrypted(makeIntegration(userId));
-        await calendarSyncConfigsDAO.insertOne(makeSyncConfig(userId));
-        await itemsDAO.insertOne(makeCalendarItem(userId, itemId));
-
-        const op = makeFailedOp(userId, {
-            entityId: itemId,
-            failureReason: 'scope_missing',
-            rsvp: { itemId, calendarEventId: 'gcal-evt-1', calendarIntegrationId: 'int-issues', responseStatus: 'accepted' },
-        });
-        await operationsDAO.insertOne(op);
-
-        // A device's cursor has already advanced past the failed op's original position. The small
-        // delay guarantees the retry's fresh identity lands in a strictly later millisecond than
-        // this cursor capture (same-ms would tie on ts and compare against the max-id sentinel).
-        const advancedCursor = { ts: dayjs().toISOString(), id: '￿' };
-        await new Promise((resolve) => setTimeout(resolve, 5));
-
+        const op = await seedFailedRsvpOp(userId);
+        const cursorBehindTheOp = { ts: '', id: '' };
+        const cursorPastTheOp = { ts: op.ts, id: op._id };
         vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
-        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockRejectedValue(new Error('invalid_grant'));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockImplementation(patch);
 
         const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
         expect(res.status).toBe(200);
 
-        // The re-failed row (still quarantine-visible via syncFailed, not notApplied) must sort
-        // AFTER the advanced cursor — a fresh identity guarantees it; the in-place ts bump did not.
-        const [retried] = await operationsDAO.findArray({ user: userId, entityId: itemId, syncFailed: true });
-        if (!retried) throw new Error('expected the retried op to persist after failure');
-        const sortsAfterCursor = retried.ts > advancedCursor.ts || (retried.ts === advancedCursor.ts && retried._id > advancedCursor.id);
-        expect(sortsAfterCursor).toBe(true);
-        // Fresh-identity invariant: the id's ms-prefix agrees with the new ts, not the original one.
-        expect(retried._id.startsWith(String(dayjs(retried.ts).valueOf()).padStart(14, '0'))).toBe(true);
+        const behind = (await operationsDAO.findOpsAfter(userId, cursorBehindTheOp)).filter((pullable) => pullable.opType === 'rsvp');
+        expect(behind.map((pullable) => ({ _id: pullable._id, ts: pullable.ts }))).toEqual([{ _id: op._id, ts: op.ts }]);
+        expect((await operationsDAO.findOpsAfter(userId, cursorPastTheOp)).map((pullable) => pullable.opType)).toEqual(opsAfterTheRetriedOp);
     });
 
-    it('returns 400 when the op is terminal (not retryable)', async () => {
+    it('a second retry of an issue that the first one cleared is refused and pushes nothing more', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedFailedRsvpOp(await getUserId(cookie));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        const retry = () => authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect((await retry()).status).toBe(200);
+        expect((await retry()).status).toBe(400);
+
+        expect(patchSpy).toHaveBeenCalledOnce();
+    });
+
+    it('two retries racing for one issue push to Google once', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedFailedRsvpOp(await getUserId(cookie));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        const retry = () => authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        const statuses = (await Promise.all([retry(), retry()])).map((res) => res.status);
+
+        expect(statuses.toSorted()).toEqual([200, 400]);
+        expect(patchSpy).toHaveBeenCalledOnce();
+    });
+
+    it('a retry that fails again can be dismissed, and the op still reaches devices', async () => {
         const cookie = await loginAsAlice();
         const userId = await getUserId(cookie);
-        const op = makeFailedOp(userId, { failureReason: 'terminal' });
-        await operationsDAO.insertOne(op);
+        const op = await seedFailedRsvpOp(userId, 'declined');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockRejectedValue(new Error('invalid_grant'));
+
+        await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+        expect(await issueIds(cookie)).toEqual([op._id]);
+        const dismissed = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/dismiss`, sessionCookie: cookie });
+
+        expect(dismissed.status).toBe(200);
+        expect(await issueIds(cookie)).toEqual([]);
+        expect((await opsADeviceCanStillPull(userId)).map((pullable) => pullable._id)).toEqual([op._id]);
+    });
+
+    it.each(['terminal', 'entity_missing', 'entity_conflict'] as const)(
+        'returns 400 when the op is %s (not retryable) and leaves it as it was',
+        async (failureReason) => {
+            const cookie = await loginAsAlice();
+            const userId = await getUserId(cookie);
+            const op = makeFailedOp(userId, { failureReason });
+            await operationsDAO.insertOne(op);
+
+            const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+            expect(res.status).toBe(400);
+            // Left untouched — dismiss is the only path forward.
+            expect(await operationsDAO.findOne({ _id: op._id })).toEqual(op);
+        },
+    );
+
+    it('puts the issue back when the replay itself breaks, so the claim does not leave it cleared and unpushed', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedFailedRsvpOp(await getUserId(cookie));
+        const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        // Not a Google failure (those are recorded on the op by the replay): the replay never got that far.
+        vi.spyOn(itemsDAO, 'findByOwnerAndId').mockRejectedValueOnce(new Error('mongo went away'));
+        vi.spyOn(console, 'error').mockImplementation(() => {});
 
         const res = await authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
-        expect(res.status).toBe(400);
-        // Terminal op left untouched — dismiss is the only path forward.
-        const refreshed = await operationsDAO.findOne({ _id: op._id });
-        expect(refreshed?.syncFailed).toBe(true);
+
+        expect(res.status).toBe(500);
+        expect(patchSpy).not.toHaveBeenCalled();
+        expect(await operationsDAO.findOne({ _id: op._id })).toEqual(op);
+        expect(await issueIds(cookie)).toEqual([op._id]);
+    });
+
+    it('can be retried again after a replay that broke', async () => {
+        const cookie = await loginAsAlice();
+        const op = await seedFailedRsvpOp(await getUserId(cookie));
+        vi.spyOn(GoogleCalendarProvider.prototype, 'getMyEmail').mockResolvedValue('me@example.com');
+        const patchSpy = vi.spyOn(GoogleCalendarProvider.prototype, 'patchEventAttendees').mockResolvedValue(undefined);
+        vi.spyOn(itemsDAO, 'findByOwnerAndId').mockRejectedValueOnce(new Error('mongo went away'));
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const retry = () => authenticatedRequest(app, { method: 'POST', path: `/sync/issues/${op._id}/retry`, sessionCookie: cookie });
+
+        expect((await retry()).status).toBe(500);
+        expect((await retry()).status).toBe(200);
+
+        expect(patchSpy).toHaveBeenCalledOnce();
+        expect(await issueIds(cookie)).toEqual([]);
     });
 
     it('retries a rate-limited routine-instance cancellation via the generic pushback and clears the row on success', async () => {
@@ -558,7 +713,8 @@ describe('POST /sync/issues/:opId/retry', () => {
         expect(body.ok).toBe(true);
         expect(cancelSpy).toHaveBeenCalledOnce();
         expect(cancelSpy.mock.calls[0]?.[0]).toBe('recurring-master-issues');
-        expect(await operationsDAO.findOne({ _id: op._id })).toBeNull();
+        expect(await issueIds(cookie)).toEqual([]);
+        expect(await operationsDAO.findOne({ _id: op._id })).not.toBeNull();
     });
 
     it('re-marks a routine-instance cancellation retry that is rate-limited again', async () => {

@@ -58,6 +58,15 @@ export const rruleSchema = z.string().regex(/FREQ=/, { message: 'rrule must cont
 export const nonEmptyString = z.string().min(1);
 
 /**
+ * `rev` — the account-wide revision the commit door stamps on a row (`lib/commitEntityChanges.ts`).
+ * Every snapshot schema accepts it for the reason they accept the other server-owned fields: the
+ * server validates rows it read from Mongo (a `/v1` edit, a server-originated op), and a strict
+ * schema narrower than the stored row refuses them. A value from outside is never kept —
+ * `rowForDevice` drops it on the way in and on the way out.
+ */
+export const storedRevision = z.number().int().nonnegative().optional();
+
+/**
  * GCal-mirror schemas (organizer/creator/attendees/responseStatus/eventType). Shared between item
  * and routine snapshot validators so the strict-mode round-trip accepts the same shape on both
  * surfaces. Mirrors `GCalPerson` / `GCalAttendee` / `GCalResponseStatus` / `GCalEventType` in

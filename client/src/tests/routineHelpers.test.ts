@@ -1,6 +1,6 @@
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deleteRoutineById, getRoutineById, getRoutinesAcrossUsers, getRoutinesByUser, putRoutine } from '../db/routineHelpers';
+import { getRoutineById, getRoutinesAcrossUsers, getRoutinesByUser } from '../db/routineHelpers';
 import type { MyDB, StoredRoutine } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -56,24 +56,6 @@ describe('getRoutineById', () => {
 
     it('returns undefined when the routine does not exist', async () => {
         expect(await getRoutineById(db, 'nonexistent')).toBeUndefined();
-    });
-});
-
-describe('putRoutine', () => {
-    it('stores a routine in the database', async () => {
-        const routine = makeRoutine('r1');
-        await putRoutine(db, routine);
-
-        expect(await db.get('routines', 'r1')).toEqual(routine);
-    });
-});
-
-describe('deleteRoutineById', () => {
-    it('removes a routine from the database', async () => {
-        await db.put('routines', makeRoutine('r1'));
-        await deleteRoutineById(db, 'r1');
-
-        expect(await db.get('routines', 'r1')).toBeUndefined();
     });
 });
 

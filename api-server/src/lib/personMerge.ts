@@ -5,6 +5,7 @@ import routinesDAO from '../dataAccess/routinesDAO.js';
 import type { EntityType, ItemInterface, PersonInterface, RoutineInterface } from '../types/entities.js';
 import { applyAndPublishOperation } from './applyOperation.js';
 import { isMissedPush } from './calendarPushback.js';
+import { writeStamped } from './monotonicStamp.js';
 import { notifyChange } from './notifyChange.js';
 import { recordOperation } from './operationHelpers.js';
 
@@ -108,12 +109,13 @@ async function deleteMergedPerson(ctx: PersonMergeContext, personId: string): Pr
 async function repointItems(userId: string, merge: PersonMerge): Promise<number> {
     const items = await itemsDAO.findArray({ user: userId, $or: [{ peopleIds: merge.fromId }, { waitingForPersonId: merge.fromId }] });
     for (const item of items) {
-        const now = dayjs().toISOString();
-        await itemsDAO.updateOne(
-            { _id: item._id, user: userId },
-            { $set: { ...repointedPersonFields(item, merge.fromId, merge.intoId), updatedTs: now, ...keptInSyncWithGoogle(item, now) } },
-        );
-        await publishRepoint(userId, 'item', await itemsDAO.findByOwnerAndId(item._id, userId));
+        const repointed = await writeStamped(itemsDAO, {
+            filter: { _id: item._id, user: userId },
+            set: repointedPersonFields(item, merge.fromId, merge.intoId),
+            stampedWithUpdatedTs: isInSyncWithGoogle(item) ? ['lastPushedToGCalTs'] : [],
+            clock: dayjs().toISOString(),
+        });
+        await publishRepoint(userId, 'item', repointed);
     }
     return items.length;
 }
@@ -124,17 +126,24 @@ async function repointItems(userId: string, merge: PersonMerge): Promise<number>
  * repoint as an edit Google never got and re-patch every linked event. An item already behind keeps its
  * anchor, so its real pending edit is still pushed.
  */
-function keptInSyncWithGoogle(item: ItemInterface, now: string): Pick<ItemInterface, 'lastPushedToGCalTs'> {
+function isInSyncWithGoogle(item: ItemInterface): boolean {
     const hasPushAnchor = Boolean(item.lastPushedToGCalTs || item.lastSyncedFromGCalTs);
-    return hasPushAnchor && !isMissedPush(item) ? { lastPushedToGCalTs: now } : {};
+    return hasPushAnchor && !isMissedPush(item);
 }
 
 async function repointRoutineTemplates(userId: string, merge: PersonMerge): Promise<number> {
     const routines = await routinesDAO.findArray({ user: userId, 'template.peopleIds': merge.fromId });
     for (const routine of routines) {
         const { peopleIds } = repointedPersonFields(routine.template, merge.fromId, merge.intoId);
-        await routinesDAO.updateOne({ _id: routine._id, user: userId }, { $set: { 'template.peopleIds': peopleIds, updatedTs: dayjs().toISOString() } });
-        await publishRepoint(userId, 'routine', await routinesDAO.findByOwnerAndId(routine._id, userId));
+        // One update for the list and its stamp: a list written ahead of a stamp that never follows is
+        // a template that changed with no op for any device. `setPath` keeps the write scoped to the
+        // people list, so an edit made to the rest of the template since the read survives.
+        const repointed = await writeStamped(routinesDAO, {
+            filter: { _id: routine._id, user: userId },
+            setPath: { 'template.peopleIds': peopleIds },
+            clock: dayjs().toISOString(),
+        });
+        await publishRepoint(userId, 'routine', repointed);
     }
     return routines.length;
 }

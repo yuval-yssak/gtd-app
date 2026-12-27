@@ -24,6 +24,7 @@ import {
     startReviewFlow,
     unreviewedStageArrivals,
 } from '../../components/weeklyReview/reviewFlowState';
+import { observeUrlStage, requestUrlStage, stageUrlMirrorAt } from '../../components/weeklyReview/stageUrlMirror';
 import { WeeklyReviewWizard } from '../../components/weeklyReview/WeeklyReviewWizard';
 import { useAppData } from '../../contexts/AppDataProvider';
 import { seedDefaultReviewInboxesIfEmpty } from '../../db/reviewInboxMutations';
@@ -112,10 +113,14 @@ function WeeklyReviewPage() {
     const activeStageId = phase.kind === 'active' ? (currentStage(phase.flow)?.id ?? null) : null;
 
     // URL → flow: browser back/forward or a hand-edited ?stage jumps the active review there.
-    // The mirror direction (flow → URL) is written imperatively inside onFlowChange, so this pair
-    // can't ping-pong: each side no-ops once the two agree.
+    // The mirror direction (flow → URL) is written imperatively inside onFlowChange. The router
+    // commits those navigations some renders later, so until then the URL names a stage the review
+    // already left: only a URL change this page did not ask for is the user's (stageUrlMirror.ts).
+    const stageUrlMirrorRef = useRef(stageUrlMirrorAt(urlStageId));
     useEffect(() => {
-        if (phase.kind !== 'active' || !urlStageId || urlStageId === activeStageId) {
+        const { isUserMove, mirror } = observeUrlStage(stageUrlMirrorRef.current, urlStageId);
+        stageUrlMirrorRef.current = mirror;
+        if (!isUserMove || phase.kind !== 'active' || !urlStageId || urlStageId === activeStageId) {
             return;
         }
         onFlowChange((prev) => jumpToStage(prev, stageIndexOf(urlStageId)));
@@ -141,7 +146,9 @@ function WeeklyReviewPage() {
     }
 
     function syncStageToUrl(stageId: ReviewStageId | undefined) {
-        if (urlStageId !== stageId) {
+        const { shouldNavigate, mirror } = requestUrlStage(stageUrlMirrorRef.current, stageId);
+        stageUrlMirrorRef.current = mirror;
+        if (shouldNavigate) {
             void navigate({ to: '/weekly-review', search: stageId ? { stage: stageId } : {}, replace: true });
         }
     }

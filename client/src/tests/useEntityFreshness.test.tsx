@@ -4,7 +4,7 @@ import type { IDBPDatabase } from 'idb';
 import { Suspense } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { _resetEntityFreshnessCacheForTests, type OwnedEntityRef, useEntityFreshness } from '../hooks/useEntityFreshness';
-import { _resetSyncFreshnessForTests, markVerifiedWithNetwork, notifySyncQueueChanged } from '../lib/syncFreshness';
+import { _resetSyncFreshnessForTests, markReplicaMatched, markVerifiedWithNetwork, notifySyncQueueChanged } from '../lib/syncFreshness';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -66,6 +66,12 @@ afterEach(() => {
     db.close();
 });
 
+/** A pull landed and the replica check matched: the two facts the badge needs to call a copy current. */
+function markCheckedWithServer(userId: string): void {
+    markVerifiedWithNetwork(userId);
+    markReplicaMatched(userId);
+}
+
 describe('useEntityFreshness', () => {
     it('is unverified before any pull from the server has landed', async () => {
         await mountLabel();
@@ -73,16 +79,25 @@ describe('useEntityFreshness', () => {
         expect(await screen.findByText('freshness: unverified')).toBeTruthy();
     });
 
-    it('turns current once the owner account has been checked with the server', async () => {
+    // "Verified" means the fingerprint matched, not that a pull finished.
+    it('stays unverified after a pull landed, until the replica check has matched', async () => {
         await mountLabel();
 
         await act(async () => markVerifiedWithNetwork(ITEM.userId));
+
+        expect(await screen.findByText('freshness: unverified')).toBeTruthy();
+    });
+
+    it('turns current once the owner account has been checked with the server', async () => {
+        await mountLabel();
+
+        await act(async () => markCheckedWithServer(ITEM.userId));
 
         expect(await screen.findByText('freshness: current')).toBeTruthy();
     });
 
     it('is unsynced while a change to the item waits in the queue, and current once the push drained it', async () => {
-        markVerifiedWithNetwork(ITEM.userId);
+        markCheckedWithServer(ITEM.userId);
         await mountLabel();
 
         const opId = await queueChangeToItem();
@@ -94,7 +109,7 @@ describe('useEntityFreshness', () => {
     });
 
     it('keeps showing the last answer while it re-reads the queue — the badge never blinks out', async () => {
-        markVerifiedWithNetwork(ITEM.userId);
+        markCheckedWithServer(ITEM.userId);
         const fallbackRenders = await mountLabel();
         await screen.findByText('freshness: current');
         const fallbackRendersBeforeChange = fallbackRenders.count;
@@ -106,7 +121,7 @@ describe('useEntityFreshness', () => {
     });
 
     it('reads the queue for the entity type it is given — a routine page reports its own pending change', async () => {
-        markVerifiedWithNetwork('user-A');
+        markCheckedWithServer('user-A');
         await db.add('syncOperations', {
             userId: 'user-A',
             entityType: 'routine',
@@ -123,7 +138,7 @@ describe('useEntityFreshness', () => {
 
     // A brief borrows its item's id: a queued brief change is not a change to the item.
     it("does not mark the item unsynced for a queued change to the item's brief", async () => {
-        markVerifiedWithNetwork(ITEM.userId);
+        markCheckedWithServer(ITEM.userId);
         await db.add('syncOperations', {
             userId: ITEM.userId,
             entityType: 'itemBrief',

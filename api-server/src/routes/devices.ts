@@ -26,6 +26,10 @@ interface ConnectedDevice {
     appVersion?: string;
     lastSeenTs: string;
     lastSyncedTs: string;
+    /** When the device last proved it holds what the server holds (the replica check). Absent until it has. */
+    lastVerifiedTs?: string;
+    /** Rows the replica check has repaired on the device so far. */
+    rowsRepaired: number;
     /** Operations recorded after this device's pull cursor — what it would have to catch up on. */
     opsBehind: number;
     /** True when this row IS the compound purge floor — the device holding back op-log cleanup. */
@@ -45,6 +49,8 @@ async function presentConnectedDevice(row: DeviceSyncStateInterface, userId: str
         ...(row.appVersion ? { appVersion: row.appVersion } : {}),
         lastSeenTs: row.lastSeenTs,
         lastSyncedTs: row.lastSyncedTs,
+        ...(row.lastVerifiedTs ? { lastVerifiedTs: row.lastVerifiedTs } : {}),
+        rowsRepaired: row.rowsRepaired ?? 0,
         opsBehind,
         holdsPurgeFloor: isFloorHolder(row, floor),
     };

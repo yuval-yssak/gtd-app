@@ -1,6 +1,6 @@
 import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
 
@@ -8,7 +8,7 @@ import { partitionPastItemsByDoneness } from '../db/routineItemHelpers';
 import { createRoutine, pauseRoutine, pauseRoutineById, removeRoutine, reorderRoutine, updateRoutine } from '../db/routineMutations';
 import { waitForPendingFlush } from '../db/syncHelpers';
 import { compareRank } from '../lib/itemRank';
-import type { MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
+import type { MyDB, StoredItem, StoredRoutine, SyncOperation } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
 const USER_ID = 'user-1';
@@ -90,7 +90,33 @@ describe('updateRoutine', () => {
     });
 });
 
+/** Makes the queue refuse ops of one kind, as a tab dying before that step would leave them unwritten. */
+function refuseQueueing(isRefused: (op: SyncOperation) => boolean) {
+    const add = IDBObjectStore.prototype.add;
+    const refusing = vi.spyOn(IDBObjectStore.prototype, 'add').mockImplementation(function (this: IDBObjectStore, value: SyncOperation, key?: IDBValidKey) {
+        if (isRefused(value)) {
+            throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        }
+        return add.call(this, value, key);
+    });
+    onTestFinished(() => refusing.mockRestore());
+}
+
 describe('removeRoutine', () => {
+    it('trashes no item when the routine itself cannot be removed: both go in one write', async () => {
+        const routine = await createRoutine(db, routineFields());
+        await db.clear('syncOperations');
+        const openItem = nextActionOccurrence(routine._id, 'open-1', '2099-01-01');
+        await db.put('items', openItem);
+        refuseQueueing((op) => op.entityType === 'routine' && op.opType === 'delete');
+
+        await expect(removeRoutine(db, routine._id)).rejects.toThrow(/quota/i);
+
+        expect(await db.get('items', 'open-1')).toEqual(openItem);
+        expect(await db.get('routines', routine._id)).toBeDefined();
+        expect(await db.getAll('syncOperations')).toEqual([]);
+    });
+
     it('deletes the routine from IDB and queues a delete op', async () => {
         const routine = await createRoutine(db, routineFields());
         // Simulate the entity already being on the server

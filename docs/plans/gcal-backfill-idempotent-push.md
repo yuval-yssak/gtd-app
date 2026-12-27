@@ -221,8 +221,8 @@ Add to `api-server/src/tests/calendar.test.ts` inside the existing
 
 From repo `CLAUDE.md`. **Local MongoDB must be running** for the test suite
 (`globalTeardown.ts` connects to `127.0.0.1:27017`; if down, `npm run test` fails on teardown only —
-start mongo, e.g. `docker run -d -p 27017:27017 --name gtd-mongo mongo:7`, or `brew services start
-mongodb-community`).
+start mongo with `./scripts/start-test-mongo.sh` — a single-node replica set; a standalone, such as a
+plain `brew services start mongodb-community`, no longer does).
 
 ```bash
 cd api-server

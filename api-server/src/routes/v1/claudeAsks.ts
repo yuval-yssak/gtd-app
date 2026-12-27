@@ -4,6 +4,7 @@ import { authenticateBearer, type BearerVariables } from '../../auth/bearerMiddl
 import { authenticatedRateLimit } from '../../auth/rateLimitMiddleware.js';
 import { requireScope } from '../../auth/scopeMiddleware.js';
 import { type ClaudeAskReport, reportClaudeAskResult } from '../../lib/claudeAsks.js';
+import { rowForDevice } from '../../lib/serverOnlyFields.js';
 import { CLAUDE_ASK_SUMMARY_MAX_CHARS, claudeAskOutcomeSchema } from '../../schemas/operations/claudeAsk.js';
 
 const ClaudeAskReportSchema = z.object({
@@ -36,5 +37,5 @@ export const v1ClaudeAsksRoutes = new Hono<{ Variables: BearerVariables }>()
         if (!ask) {
             return c.json({ error: 'claude ask not found', code: 'not_found' }, 404);
         }
-        return c.json(ask);
+        return c.json(rowForDevice(ask));
     });

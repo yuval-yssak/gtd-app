@@ -189,7 +189,7 @@ async function stampRetirementMarker(routine: RoutineInterface, now: string): Pr
 }
 
 /**
- * Mirrors `updateItemsAndRecordOps`: write through the ORIGINAL filter (so an item trashed concurrently
+ * Mirrors `trashItemsAndRecordOps`: write through the ORIGINAL filter (so an item trashed concurrently
  * isn't re-stamped), then snapshot the post-write state by stable id.
  */
 async function trashPhantomItems(routine: RoutineInterface, phantoms: ItemInterface[], now: string): Promise<void> {

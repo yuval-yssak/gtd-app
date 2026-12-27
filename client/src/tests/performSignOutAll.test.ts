@@ -6,7 +6,6 @@ vi.mock('../api/pushApi', () => ({ signOutDevice: vi.fn(async () => undefined) }
 vi.mock('../lib/authClient', () => ({ authClient: { signOut: vi.fn(async () => undefined) } }));
 
 import { setActiveAccount, upsertAccount } from '../db/accountHelpers';
-import { putItem } from '../db/itemHelpers';
 import { withSessionGate } from '../db/syncHelpers';
 import { performSignOutAll } from '../hooks/useAccounts';
 import type { MyDB, StoredItem } from '../types/MyDB';
@@ -34,7 +33,7 @@ describe('performSignOutAll', () => {
         const releasePass = deferred();
         const pass = withSessionGate(async () => {
             await releasePass.promise;
-            await putItem(db, inboxItem('user-a'));
+            await db.put('items', inboxItem('user-a'));
         });
 
         const signOut = performSignOutAll(db);

@@ -2,6 +2,7 @@ import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
 import { APP_NAME } from '../lib/appName';
 import type { MyDB, SyncOperation } from '../types/MyDB';
+import { readReplacedRows } from './replicaCheckStore';
 import { describeQueuedOp, readQueuedOpsForUser } from './syncRecovery';
 
 /**
@@ -61,6 +62,10 @@ export async function buildLocalSnapshotExportFile(db: IDBPDatabase<MyDB>, userI
         db.get('calendarOptions', userId),
     ]);
     const calendarOptions = storedCalendars?.options ?? [];
+    // Copies of rows the sync check replaced or removed in the last 30 days: the only place an edit
+    // the server never received can still be. Their database is separate; an unreadable one must
+    // not cost the user the rest of the export.
+    const replacedBySyncCheck = await readReplacedRows(userId).catch(() => []);
     const summaryLines = [
         `${APP_NAME} local data snapshot export`,
         `User: ${userId}`,
@@ -73,11 +78,48 @@ export async function buildLocalSnapshotExportFile(db: IDBPDatabase<MyDB>, userI
         `itemBriefs: ${itemBriefs.length}`,
         `claudeAsks: ${claudeAsks.length}`,
         `calendarOptions: ${calendarOptions.length}`,
+        `replacedBySyncCheck: ${replacedBySyncCheck.length}`,
     ];
     return {
         filename: `gtd-local-snapshot-${userId}-${dayjs().format('YYYY-MM-DD')}.txt`,
-        content: buildExportContent(summaryLines, { items, routines, people, workContexts, reviewInboxes, itemBriefs, claudeAsks, calendarOptions }),
+        content: buildExportContent(summaryLines, {
+            items,
+            routines,
+            people,
+            workContexts,
+            reviewInboxes,
+            itemBriefs,
+            claudeAsks,
+            calendarOptions,
+            replacedBySyncCheck,
+        }),
     };
+}
+
+/**
+ * The copies the sync check kept of entries it replaced or removed, for the accounts named — the
+ * one file that can hold text this device had and the server never received. Null when there are none.
+ */
+export async function buildReplacedRowsExportFile(userIds: readonly string[]): Promise<RecoveryExportFile | null> {
+    const copies = (await Promise.all(userIds.map((userId) => readReplacedRows(userId)))).flat();
+    if (copies.length === 0) {
+        return null;
+    }
+    const summaryLines = [
+        `${APP_NAME} entries replaced by the sync check`,
+        `Exported: ${dayjs().toISOString()}`,
+        `Entries replaced or removed by the sync check: ${copies.length}`,
+        "Each entry below is the version this device held before the check replaced it with the server's (or removed it).",
+    ];
+    return { filename: `done-replaced-by-sync-check-${dayjs().format('YYYY-MM-DD')}.txt`, content: buildExportContent(summaryLines, copies) };
+}
+
+/** Downloads that file, if there is anything to put in it. */
+export async function downloadReplacedRows(userIds: readonly string[]): Promise<void> {
+    const file = await buildReplacedRowsExportFile(userIds);
+    if (file) {
+        downloadTextFile(file);
+    }
 }
 
 function downloadTextFile({ filename, content }: RecoveryExportFile): void {

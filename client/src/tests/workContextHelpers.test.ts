@@ -1,6 +1,6 @@
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deleteWorkContextById, getWorkContextsAcrossUsers, getWorkContextsByUser, putWorkContext } from '../db/workContextHelpers';
+import { getWorkContextsAcrossUsers, getWorkContextsByUser } from '../db/workContextHelpers';
 import type { MyDB, StoredWorkContext } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -40,24 +40,6 @@ describe('getWorkContextsByUser', () => {
 
     it('returns empty array when no work contexts exist', async () => {
         expect(await getWorkContextsByUser(db, USER_ID)).toEqual([]);
-    });
-});
-
-describe('putWorkContext', () => {
-    it('stores a work context in the database', async () => {
-        const wc = makeWorkContext('wc1');
-        await putWorkContext(db, wc);
-
-        expect(await db.get('workContexts', 'wc1')).toEqual(wc);
-    });
-});
-
-describe('deleteWorkContextById', () => {
-    it('removes a work context from the database', async () => {
-        await db.put('workContexts', makeWorkContext('wc1'));
-        await deleteWorkContextById(db, 'wc1');
-
-        expect(await db.get('workContexts', 'wc1')).toBeUndefined();
     });
 });
 

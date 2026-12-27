@@ -1,6 +1,6 @@
 import type { MongoClient } from 'mongodb';
 import type { ItemBriefInterface } from '../types/entities.js';
-import AbstractDAO from './abstractDAO.js';
+import AbstractDAO, { REPLICA_VERSION_INDEX } from './abstractDAO.js';
 
 class ItemBriefsDAO extends AbstractDAO<ItemBriefInterface> {
     override COLLECTION_NAME = 'itemBriefs';
@@ -9,7 +9,7 @@ class ItemBriefsDAO extends AbstractDAO<ItemBriefInterface> {
         await super.init(client, dbName);
         // `_id` (=== item._id) is the implicit unique key. `{ user, sourceHash }` serves the
         // generation sweep's "is this brief still current" lookups once Phase 2 lands.
-        await this._collection.createIndexes([{ key: { user: 1 } }, { key: { user: 1, sourceHash: 1 } }]);
+        await this._collection.createIndexes([{ key: { user: 1 } }, { key: { user: 1, sourceHash: 1 } }, { key: REPLICA_VERSION_INDEX }]);
     }
 
     /**

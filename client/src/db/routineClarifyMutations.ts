@@ -1,9 +1,10 @@
+import dayjs from 'dayjs';
 import type { IDBPDatabase } from 'idb';
+import { recordGhostSnapshot } from '../lib/listGhosts';
 import type { MyDB, StoredItem, StoredRoutine } from '../types/MyDB';
-import { clarifyToTrash, removeItem, updateItem } from './itemMutations';
-import { deleteRoutineById } from './routineHelpers';
+import { clarifyToTrash } from './itemMutations';
+import { commitLocalChanges, rowRemoved, rowUpdated } from './localWrite';
 import { createRoutineWithFirstItems, type NewRoutineFields } from './routineMutations';
-import { queueDeleteThenRemove } from './syncHelpers';
 
 /**
  * Clarify-to-routine mutations: an inbox item is consumed (trashed) and reborn as a recurring
@@ -32,31 +33,23 @@ export async function clarifyToRoutine(
 
 /**
  * Undo for clarify-to-routine: hard-delete the just-created routine and every item it generated
- * (they never meaningfully existed — trashing them would leave confusing rows), then restore the
- * item's pre-clarify snapshot. The delete ops cascade server-side exactly like a routines-page
- * delete, so a pushed GCal series is cleaned up too.
+ * (they never meaningfully existed — trashing them would leave confusing rows; each leaves its list
+ * ghost the way `removeItem` does) and restore the item's pre-clarify snapshot — in one write, so
+ * a tab that dies cannot leave the routine gone and the capture still in the trash. The delete ops
+ * cascade server-side exactly like a routines-page delete, so a pushed GCal series is cleaned up
+ * too; same routine-delete op protocol as `removeRoutine` (routineMutations.ts), which must change
+ * with it.
  */
 export async function undoClarifyToRoutine(db: IDBPDatabase<MyDB>, routine: StoredRoutine, preClarifyItem: StoredItem): Promise<void> {
-    await hardDeleteRoutineWithGeneratedItems(db, routine);
-    await updateItem(db, preClarifyItem);
-}
-
-/**
- * Sibling of `removeRoutine` (routineMutations.ts) — same routine-delete op protocol, but the
- * generated items are HARD-deleted instead of trashed (undo semantics: they never existed).
- * Kept separate rather than parameterising `removeRoutine` because importing `removeItem` there
- * would add an itemMutations ↔ routineMutations module cycle; if `removeRoutine`'s op shape
- * changes, this must change with it.
- */
-async function hardDeleteRoutineWithGeneratedItems(db: IDBPDatabase<MyDB>, routine: StoredRoutine): Promise<void> {
     const items = await db.getAllFromIndex('items', 'userId', routine.userId);
     const generated = items.filter((candidate) => candidate.routineId === routine._id);
-    // Items go first so their delete ops reach the server while the routine row still exists —
-    // the server's per-item GCal cascade checks the owning routine before touching the series.
-    for (const generatedItem of generated) {
-        await removeItem(db, generatedItem._id);
-    }
-    await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'routine', entityId: routine._id, snapshot: null, userId: routine.userId }, () =>
-        deleteRoutineById(db, routine._id),
-    );
+    generated.forEach(recordGhostSnapshot);
+    await commitLocalChanges(db, [
+        // Items go first so their delete ops reach the server while the routine row still exists —
+        // the server's per-item GCal cascade checks the owning routine before touching the series.
+        ...generated.map((item) => rowRemoved('item', item._id, item.userId)),
+        rowRemoved('routine', routine._id, routine.userId),
+        // A fresh `updatedTs`: the restore must beat the trash snapshot under last-write-wins.
+        rowUpdated('item', { ...preClarifyItem, updatedTs: dayjs().toISOString() }),
+    ]);
 }

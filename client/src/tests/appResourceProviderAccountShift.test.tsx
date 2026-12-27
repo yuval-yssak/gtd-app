@@ -5,7 +5,6 @@ import { Suspense, use } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AppResourceProvider, useAppResource } from '../data/AppResourceProvider';
 import { _resetAppResourceCacheForTests, getAppResource } from '../data/appResource';
-import { putItem } from '../db/itemHelpers';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -59,8 +58,8 @@ beforeEach(async () => {
     _resetAppResourceCacheForTests();
     shownFrames = [];
     db = await openTestDB();
-    await putItem(db, inboxItem(USER_A));
-    await putItem(db, inboxItem(USER_B));
+    await db.put('items', inboxItem(USER_A));
+    await db.put('items', inboxItem(USER_B));
 });
 
 afterEach(cleanup);

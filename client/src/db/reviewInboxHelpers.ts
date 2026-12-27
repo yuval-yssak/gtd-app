@@ -15,11 +15,3 @@ export async function getReviewInboxesAcrossUsers(db: IDBPDatabase<MyDB>, userId
     const perUser = await Promise.all(userIds.map((uid) => db.getAllFromIndex('reviewInboxes', 'userId', uid)));
     return perUser.flat().sort(byOrder);
 }
-
-export async function putReviewInbox(db: IDBPDatabase<MyDB>, reviewInbox: StoredReviewInbox): Promise<void> {
-    await db.put('reviewInboxes', reviewInbox);
-}
-
-export async function deleteReviewInboxById(db: IDBPDatabase<MyDB>, _id: string): Promise<void> {
-    await db.delete('reviewInboxes', _id);
-}

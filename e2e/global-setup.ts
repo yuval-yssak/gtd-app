@@ -26,8 +26,21 @@ function buildMcp(): void {
     }
 }
 
+// The API commits synced rows in transactions, which need a replica set. The suite's API runs with
+// its output discarded, so a standalone mongod (a container started with the old `docker run`)
+// would surface as timeouts in whichever specs write first. The check prints the fix itself.
+function assertMongoRunsTransactions(): void {
+    const cwd = path.resolve(__dirname, '../api-server');
+    try {
+        execSync('npx tsx src/scripts/checkMongoForTransactions.ts', { cwd, stdio: 'inherit' });
+    } catch {
+        throw new Error('[global-setup] the e2e MongoDB cannot run transactions — see the line above');
+    }
+}
+
 // The client bundle is built by its web server command (playwright.config.ts): Playwright starts web
 // servers before global setup, so a build here would come too late for the preview's health check.
 export default function globalSetup(): void {
+    assertMongoRunsTransactions();
     buildMcp();
 }

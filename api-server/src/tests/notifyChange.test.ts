@@ -6,6 +6,8 @@
  * continues so SSE / GCal / webhook fan-out still fire and the caller still resolves.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import webhookDeliveriesDAO from '../dataAccess/webhookDeliveriesDAO.js';
+import webhookSubscriptionsDAO from '../dataAccess/webhookSubscriptionsDAO.js';
 import * as calendarPushback from '../lib/calendarPushback.js';
 import { notifyChange, notifyChanges } from '../lib/notifyChange.js';
 import * as sseConnections from '../lib/sseConnections.js';
@@ -127,5 +129,46 @@ describe('notifyChange — fan-out of ops the GCal push recorded server-side (th
         await Promise.resolve();
         await Promise.resolve();
         expect(sseSpy).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('notifyChange — suppressWebhooks', () => {
+    const doneOp: OperationInterface = { ...sampleOp, opType: 'update', snapshot: { ...sampleItem, status: 'done' } };
+
+    beforeEach(async () => {
+        await webhookSubscriptionsDAO.insertOne({
+            _id: 'sub-completed',
+            user: sampleOp.user,
+            url: 'https://hooks.example/in',
+            events: ['item.completed'],
+            secret: 'test-secret',
+            createdTs: '2026-05-01T00:00:00.000Z',
+        });
+    });
+
+    it('an update op of a done item fires item.completed', async () => {
+        await notifyChange(doneOp);
+
+        await vi.waitFor(async () => expect(await webhookDeliveriesDAO.findArray({})).toMatchObject([{ event: 'item.completed' }]));
+    });
+
+    // The enqueue is fire-and-forget, so an empty collection could just mean "not landed yet". Its
+    // first step, the subscription lookup, starts before `notifyChange` resolves: no lookup, no webhook.
+    it('fires nothing for an op published with suppressWebhooks, and still notifies the devices', async () => {
+        const subscriptionLookup = vi.spyOn(webhookSubscriptionsDAO, 'listActiveForEvent');
+        const sseSpy = vi.spyOn(sseConnections, 'notifyUserViaSse');
+
+        await notifyChange(doneOp, { suppressWebhooks: true });
+
+        expect(sseSpy).toHaveBeenCalledTimes(1);
+        expect(subscriptionLookup).not.toHaveBeenCalled();
+    });
+
+    it('the batch variant fires nothing either', async () => {
+        const subscriptionLookup = vi.spyOn(webhookSubscriptionsDAO, 'listActiveForEvent');
+
+        await notifyChanges([doneOp, { ...doneOp, _id: 'op-2' }], { suppressWebhooks: true });
+
+        expect(subscriptionLookup).not.toHaveBeenCalled();
     });
 });

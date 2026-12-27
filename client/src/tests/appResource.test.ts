@@ -1,7 +1,6 @@
 import type { IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { _resetAppResourceCacheForTests, appResourceKey, getAppResource, invalidateAppResource, shouldAdoptSnapshotDuringRender } from '../data/appResource';
-import { putItem } from '../db/itemHelpers';
 import type { MyDB, StoredItem } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -24,8 +23,8 @@ let db: IDBPDatabase<MyDB>;
 beforeEach(async () => {
     _resetAppResourceCacheForTests();
     db = await openTestDB();
-    await putItem(db, makeItem(USER_A, '1'));
-    await putItem(db, makeItem(USER_B, '1'));
+    await db.put('items', makeItem(USER_A, '1'));
+    await db.put('items', makeItem(USER_B, '1'));
 });
 
 afterEach(() => {
@@ -113,7 +112,7 @@ describe('invalidateAppResource', () => {
     it('returns fresh data for users whose store changed between calls', async () => {
         const initial = await getAppResource(db, [USER_A]).items;
         expect(initial).toHaveLength(1);
-        await putItem(db, makeItem(USER_A, '2'));
+        await db.put('items', makeItem(USER_A, '2'));
         // Without invalidation, the cached promise still resolves to the original snapshot.
         const stale = await getAppResource(db, [USER_A]).items;
         expect(stale).toHaveLength(1);

@@ -113,6 +113,8 @@ export interface SyncIssue {
     entityTitle?: string;
     /** When the op was marked failed — the display timestamp (`ts` mutates on retry). Absent on legacy rows. */
     failedTs?: string;
+    /** `updatedTs` of the snapshot the op carries; absent for an op without one, and from a server that predates the field. */
+    snapshotUpdatedTs?: string;
     failureReason: SyncIssueFailureReason;
     failureDetail?: string;
     /** False for `terminal` reasons; true for retryable buckets surfaced as Retry button. */

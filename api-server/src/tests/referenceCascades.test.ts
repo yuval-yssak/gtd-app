@@ -274,4 +274,45 @@ describe('cascade vs concurrent edits', () => {
         // The concurrent notes edit survives — the cascade only touches title + refs.
         expect(after!.notes).toBe('edited concurrently');
     });
+
+    // The references, the breadcrumb and the stamp used to be three writes. A failure after the
+    // first left a row whose content had changed under an unchanged `updatedTs`, with no op — no
+    // device would ever learn of it.
+    it.each([
+        ['person', () => cascadePersonReferenceRemoval(userId, 'p-jane', 'Jane Doe')],
+        ['work context', () => cascadeWorkContextReferenceRemoval(userId, 'ctx-phone', 'Phone')],
+    ])('%s: a write that fails leaves the row exactly as it was, never changed without its stamp', async (_kind, cascade) => {
+        const before = itemOf({ _id: 'i-1', title: 'call Jane', peopleIds: ['p-jane'], waitingForPersonId: 'p-jane', workContextIds: ['ctx-phone'] });
+        await itemsDAO.insertOne(before);
+        vi.spyOn(itemsDAO, 'findOneAndUpdate').mockRejectedValueOnce(new Error('mongo went away'));
+
+        await expect(cascade()).rejects.toThrow('mongo went away');
+
+        expect(await itemsDAO.findByOwnerAndId('i-1', userId)).toMatchObject(before);
+        expect(await operationsDAO.findArray({ user: userId })).toEqual([]);
+    });
+
+    it('stamps past an edit made since the read, in the same write as the references', async () => {
+        await itemsDAO.insertOne(itemOf({ _id: 'i-1', title: 'call Jane', peopleIds: ['p-jane'], waitingForPersonId: 'p-jane' }));
+        const editedTs = '2099-01-01T00:00:00.000Z';
+        const realFind = itemsDAO.findArray.bind(itemsDAO);
+        vi.spyOn<ItemRowsFinder, 'findArray'>(itemsDAO, 'findArray').mockImplementationOnce(async (...args) => {
+            const result = await realFind(...args);
+            await itemsDAO.updateOne({ _id: 'i-1', user: userId } as never, { $set: { notes: 'edited concurrently', updatedTs: editedTs } });
+            return result;
+        });
+
+        await cascadePersonReferenceRemoval(userId, 'p-jane', 'Jane Doe');
+
+        const after = await itemsDAO.findByOwnerAndId('i-1', userId);
+        expect(after).toMatchObject({
+            title: 'call Jane [person removed: Jane Doe] [was waiting for: Jane Doe]',
+            notes: 'edited concurrently',
+            updatedTs: '2099-01-01T00:00:00.001Z',
+        });
+        expect(after).not.toHaveProperty('peopleIds');
+        expect(after).not.toHaveProperty('waitingForPersonId');
+        const [op] = await operationsDAO.findArray({ user: userId });
+        expect(op?.snapshot).toMatchObject({ updatedTs: '2099-01-01T00:00:00.001Z', notes: 'edited concurrently' });
+    });
 });

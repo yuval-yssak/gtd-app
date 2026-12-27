@@ -216,7 +216,7 @@ function buildCappedHead(head: RoutineInterface, splitDate: string, now: string)
     // exception rows otherwise drift forever through sync.
     const keptExceptions = (head.routineExceptions ?? []).filter((exc) => exc.date < splitDate);
     const { routineExceptions: _existing, ...rest } = head;
-    // Bump updatedTs so LWW (in `applyEntityOp`) accepts the cap. Without this, a concurrent
+    // Bump updatedTs so LWW (in `applyOpToStoredRow`) accepts the cap. Without this, a concurrent
     // unrelated routine.update with a later updatedTs would silently drop our cap when both
     // ops replay against the same row.
     return {

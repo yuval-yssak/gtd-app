@@ -10,11 +10,3 @@ export async function getPeopleAcrossUsers(db: IDBPDatabase<MyDB>, userIds: stri
     const perUser = await Promise.all(userIds.map((uid) => db.getAllFromIndex('people', 'userId', uid)));
     return perUser.flat();
 }
-
-export async function putPerson(db: IDBPDatabase<MyDB>, person: StoredPerson): Promise<void> {
-    await db.put('people', person);
-}
-
-export async function deletePersonById(db: IDBPDatabase<MyDB>, _id: string): Promise<void> {
-    await db.delete('people', _id);
-}

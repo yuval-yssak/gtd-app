@@ -98,3 +98,19 @@ export const AllResolved: Story = {
         await waitFor(() => expect(within(panel).getByText('No sync issues right now.')).toBeVisible());
     },
 };
+
+/** One push the server received twice logged two failed ops: the panel shows one row, and Dismiss clears both. */
+export const RepeatedPushCollapsed: Story = {
+    beforeEach: () =>
+        stubSyncIssuesApi([
+            { ...terminalIssue, _id: 'op-first', opType: 'update', snapshotUpdatedTs: '2026-10-21T14:39:00.000Z' },
+            { ...terminalIssue, _id: 'op-again', opType: 'update', snapshotUpdatedTs: '2026-10-21T14:39:00.000Z' },
+        ]),
+    play: async (context) => {
+        await openPanel(context);
+        const panel = within(document.body).getByTestId('syncIssuesPanel');
+        await expect(within(panel).getAllByTestId('syncIssueEntry')).toHaveLength(1);
+        await userEvent.click(within(panel).getByTestId('syncIssueDismiss'));
+        await waitFor(() => expect(within(panel).getByText('No sync issues right now.')).toBeVisible());
+    },
+};

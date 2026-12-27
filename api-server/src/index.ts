@@ -23,6 +23,7 @@ import { mcpPrivateRoutes, mcpRoutes } from './routes/mcp.js';
 import { authorizationServerMetadata, mcpOAuthRoutes, protectedResourceMetadata } from './routes/mcpOAuth.js';
 import { pushRoutes } from './routes/push.js';
 import { syncRoutes } from './routes/sync.js';
+import { syncReplicaRoutes } from './routes/syncReplica.js';
 import { tokensRoutes } from './routes/tokens.js';
 import { v1Routes } from './routes/v1/index.js';
 import { v1BriefGenerateRoutes } from './routes/v1/itemBriefGenerate.js';
@@ -56,6 +57,7 @@ const app = new Hono()
     .route('/export', exportRoutes)
     .use('/sync/*', strictCors())
     .route('/sync', syncRoutes)
+    .route('/sync', syncReplicaRoutes)
     .use('/push/*', strictCors())
     .route('/push', pushRoutes)
     .use('/devices/*', strictCors())

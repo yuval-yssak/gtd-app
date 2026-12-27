@@ -10,9 +10,9 @@ import type { GCalOpMeta, GCalOwnedRoutineKey, MyDB, StoredItem, StoredRoutine }
 import { GCAL_OWNED_EXCEPTION_KEYS, GCAL_OWNED_ROUTINE_KEYS } from '../types/MyDB';
 import { writeIfAccountOnDevice } from './accountHelpers';
 import { ROUTINE_ITEMS_LOCK, withCrossContextLock } from './crossContextLock';
-import { putItem, topRankForUser } from './itemHelpers';
+import { topRankForUser } from './itemHelpers';
+import { commitLocalChange, commitLocalChanges, type LocalChange, rowCreated, rowRemoved, rowUpdated } from './localWrite';
 import { updateRoutine } from './routineMutations';
-import { queueDeleteThenRemove, queueSyncOp } from './syncHelpers';
 
 dayjs.extend(utc);
 
@@ -74,8 +74,7 @@ async function persistRoutineItem(db: IDBPDatabase<MyDB>, userId: string, routin
         updatedTs: now,
     };
 
-    await putItem(db, item);
-    await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
+    await commitLocalChange(db, rowCreated('item', item));
 }
 
 /**
@@ -217,8 +216,7 @@ export async function persistRoutineTextEdit(db: IDBPDatabase<MyDB>, live: Store
 
 /** Persist an updated open item and queue its sync op — the standard write pair. */
 async function persistOpenItemUpdate(db: IDBPDatabase<MyDB>, item: StoredItem): Promise<void> {
-    await putItem(db, item);
-    await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
+    await commitLocalChange(db, rowUpdated('item', item));
 }
 
 /**
@@ -326,8 +324,7 @@ export async function createNextCalendarItem(db: IDBPDatabase<MyDB>, userId: str
     // shapes, including the all-day branch.
     const item = buildCalendarItem(userId, routine, nextDate, now, calendarItemTemplate);
 
-    await putItem(db, item);
-    await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
+    await commitLocalChange(db, rowCreated('item', item));
 
     // Record the generated date so the next completion can advance from here without scanning items
     await updateRoutine(db, { ...routine, lastGeneratedDate: dayjs(nextDate).format('YYYY-MM-DD') });
@@ -516,13 +513,31 @@ function requireCompleteCalendarTemplate(routine: StoredRoutine): NonNullable<St
 
 /**
  * Generate calendar items for all rrule occurrences from now until the user's horizon.
- * Skips exception dates and dates that already have items, then persists and queues sync ops.
+ * Skips exception dates and dates that already have items, then persists and queues sync ops —
+ * the items and the routine's `lastGeneratedDate` in one write.
  */
 export async function generateCalendarItemsToHorizon(db: IDBPDatabase<MyDB>, userId: string, routine: StoredRoutine): Promise<void> {
+    const { newItems, routine: generated } = await planCalendarItemsToHorizon(db, userId, routine);
+    const routineUpdated = generated === routine ? [] : [rowUpdated('routine', { ...generated, updatedTs: dayjs().toISOString() })];
+    await commitLocalChanges(db, [...newItems.map((item) => rowCreated('item', item)), ...routineUpdated]);
+}
+
+/** What generating to the horizon writes: the items to create, and the routine as it then stands (the same object when nothing changes on it). */
+export interface HorizonPlan {
+    newItems: StoredItem[];
+    routine: StoredRoutine;
+}
+
+/**
+ * Decides what `generateCalendarItemsToHorizon` writes, without writing — for a gesture that
+ * commits the items with its other steps (a split creates the tail and its items in one write).
+ * Throws `RruleExhaustedError` when the series is over.
+ */
+export async function planCalendarItemsToHorizon(db: IDBPDatabase<MyDB>, userId: string, routine: StoredRoutine): Promise<HorizonPlan> {
     // Paused routines never generate new items — this guards any caller that forgets the check
     // (e.g. disposal hooks, boot-time refreshes).
     if (!routine.active) {
-        return;
+        return { newItems: [], routine };
     }
     const calendarItemTemplate = requireCompleteCalendarTemplate(routine);
 
@@ -544,18 +559,12 @@ export async function generateCalendarItemsToHorizon(db: IDBPDatabase<MyDB>, use
     }
 
     const newDates = validOccurrences.filter((d) => !existingDates.has(d.toISOString().slice(0, 10)));
-
     const now = dayjs().toISOString();
-    for (const date of newDates) {
-        const item = buildCalendarItem(userId, routine, date, now, calendarItemTemplate);
-        await putItem(db, item);
-        await queueSyncOp(db, { opType: 'create', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
-    }
-
     const lastDate = validOccurrences.at(-1);
-    if (lastDate) {
-        await updateRoutine(db, { ...routine, lastGeneratedDate: dayjs(lastDate).format('YYYY-MM-DD') });
-    }
+    return {
+        newItems: newDates.map((date) => buildCalendarItem(userId, routine, date, now, calendarItemTemplate)),
+        routine: lastDate ? { ...routine, lastGeneratedDate: dayjs(lastDate).format('YYYY-MM-DD') } : routine,
+    };
 }
 
 /**
@@ -563,15 +572,20 @@ export async function generateCalendarItemsToHorizon(db: IDBPDatabase<MyDB>, use
  * Used during a routine split to remove items that the tail routine will regenerate.
  */
 export async function deleteFutureItemsFromDate(db: IDBPDatabase<MyDB>, userId: string, routineId: string, fromDate: string): Promise<void> {
+    await commitLocalChanges(db, await futureItemsRemovedFromDate(db, { userId, routineId, fromDate }));
+}
+
+/** The removals `deleteFutureItemsFromDate` makes, for a gesture that commits them together with its other steps. */
+export async function futureItemsRemovedFromDate(
+    db: IDBPDatabase<MyDB>,
+    { userId, routineId, fromDate }: { userId: string; routineId: string; fromDate: string },
+): Promise<LocalChange[]> {
     const allItems = await db.getAllFromIndex('items', 'userId', userId);
     const futureItems = allItems.filter((i) => i.routineId === routineId && i.status === 'calendar' && (i.timeStart ?? '') >= fromDate);
-
-    for (const item of futureItems) {
-        await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'item', entityId: item._id, snapshot: null, userId: item.userId }, () =>
-            db.delete('items', item._id),
-        );
-    }
+    return futureItems.map(itemRemoved);
 }
+
+const itemRemoved = (item: StoredItem) => rowRemoved('item', item._id, item.userId);
 
 /**
  * Trashes (status='trash' + update op) every future open item tied to a routine. "Future open"
@@ -591,19 +605,14 @@ export async function trashFutureItemsFromDate(db: IDBPDatabase<MyDB>, routine: 
     });
     const isLeftToSeriesCap = routine.routineType === 'calendar';
 
-    for (const item of futureOpenItems) {
+    const trashedRows = futureOpenItems.map((item): StoredItem => {
         const trashed: StoredItem = { ...item, status: 'trash', updatedTs: now };
-        const updated = isLeftToSeriesCap ? withoutInstanceId(trashed) : trashed;
-        await putItem(db, updated);
-        await queueSyncOp(db, {
-            opType: 'update',
-            entityType: 'item',
-            entityId: updated._id,
-            snapshot: updated,
-            userId: updated.userId,
-            ...(isLeftToSeriesCap ? { gcalMeta: LEAVE_TO_SERIES_CAP } : {}),
-        });
-    }
+        return isLeftToSeriesCap ? withoutInstanceId(trashed) : trashed;
+    });
+    await commitLocalChanges(
+        db,
+        trashedRows.map((trashed) => rowUpdated('item', trashed, isLeftToSeriesCap ? LEAVE_TO_SERIES_CAP : undefined)),
+    );
 }
 
 // The pause caps the Google series, which already removes these occurrences there. Cancelling each one
@@ -624,16 +633,16 @@ function withoutInstanceId({ calendarInstanceEventId: _released, ...rest }: Stor
  *  - calendar: future items only — past occurrences remain in the app as history.
  */
 export async function trashNativeItemsForTypeSwitch(db: IDBPDatabase<MyDB>, previousRoutine: StoredRoutine): Promise<void> {
+    await commitLocalChanges(db, await nativeItemsTrashedForTypeSwitch(db, previousRoutine));
+}
+
+/** The trashings `trashNativeItemsForTypeSwitch` makes, for a gesture that commits them together with its other steps. */
+export async function nativeItemsTrashedForTypeSwitch(db: IDBPDatabase<MyDB>, previousRoutine: StoredRoutine): Promise<LocalChange[]> {
     const now = dayjs().toISOString();
     const todayStr = dayjs().startOf('day').format('YYYY-MM-DD');
     const allItems = await db.getAllFromIndex('items', 'userId', previousRoutine.userId);
     const nativeVictims = allItems.filter((i) => i.routineId === previousRoutine._id && isNativeOldTypeItem(i, previousRoutine.routineType, todayStr));
-
-    for (const item of nativeVictims) {
-        const updated: StoredItem = { ...item, status: 'trash', updatedTs: now };
-        await putItem(db, updated);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
-    }
+    return nativeVictims.map((item) => rowUpdated('item', { ...item, status: 'trash', updatedTs: now }));
 }
 
 /** Predicate for `trashNativeItemsForTypeSwitch`: native-status item the type switch supersedes. */
@@ -645,21 +654,16 @@ function isNativeOldTypeItem(item: StoredItem, previousType: StoredRoutine['rout
 }
 
 /**
- * Trashes (status='trash' + update op) every open item tied to a routine, regardless of date.
- * Used by routine deletion, which — unlike pause — has no "keep working the backlog" nuance: the
+ * The changes that trash (status='trash' + update op) every open item tied to a routine,
+ * regardless of date, for the caller to commit with the routine's own delete. Routine deletion — unlike pause — has no "keep working the backlog" nuance: the
  * routine is gone, so every non-`done`/non-`trash` item it generated is trashed, including
  * past-due ones that `trashFutureItemsFromDate` would leave alone.
  */
-export async function trashAllOpenItemsForRoutine(db: IDBPDatabase<MyDB>, userId: string, routineId: string): Promise<void> {
+export async function openItemsTrashedForRoutine(db: IDBPDatabase<MyDB>, userId: string, routineId: string): Promise<LocalChange[]> {
     const now = dayjs().toISOString();
     const allItems = await db.getAllFromIndex('items', 'userId', userId);
     const openItems = allItems.filter((i) => i.routineId === routineId && i.status !== 'done' && i.status !== 'trash');
-
-    for (const item of openItems) {
-        const updated: StoredItem = { ...item, status: 'trash', updatedTs: now };
-        await putItem(db, updated);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
-    }
+    return openItems.map((item) => rowUpdated('item', { ...item, status: 'trash', updatedTs: now }));
 }
 
 /**
@@ -696,11 +700,7 @@ export async function partitionPastItemsByDoneness(
 /** Hard-delete each item and queue a delete sync op — used only when we know no done items exist
  *  for the routine at that date range (so nothing valuable is lost). */
 export async function hardDeletePastItems(db: IDBPDatabase<MyDB>, items: StoredItem[]): Promise<void> {
-    for (const item of items) {
-        await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'item', entityId: item._id, snapshot: null, userId: item.userId }, () =>
-            db.delete('items', item._id),
-        );
-    }
+    await commitLocalChanges(db, items.map(itemRemoved));
 }
 
 /**
@@ -777,15 +777,7 @@ export async function reconcileFutureItemsWithSchedule(db: IDBPDatabase<MyDB>, u
     const allItems = await db.getAllFromIndex('items', 'userId', userId);
     const futureItems = allItems.filter((i) => i.routineId === routine._id && i.status === 'calendar' && (i.timeStart ?? '') >= todayStr);
     const plan = planScheduleReconcile(routine, futureItems);
-    for (const item of plan.deletes) {
-        await queueDeleteThenRemove(db, { opType: 'delete', entityType: 'item', entityId: item._id, snapshot: null, userId: item.userId }, () =>
-            db.delete('items', item._id),
-        );
-    }
-    for (const item of plan.updates) {
-        await putItem(db, item);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: item._id, snapshot: item, userId: item.userId });
-    }
+    await commitLocalChanges(db, [...plan.deletes.map(itemRemoved), ...plan.updates.map((item) => rowUpdated('item', item))]);
     await generateCalendarItemsToHorizon(db, userId, routine);
 }
 
@@ -879,26 +871,19 @@ export async function regenerateFutureItemContent(db: IDBPDatabase<MyDB>, userId
     const exceptions = routine.routineExceptions ?? [];
     const masterNotes = routine.template.notes;
 
-    for (const item of futureItems) {
+    const rewritten = futureItems.flatMap((item) => {
         const dateStr = (item.timeStart ?? '').slice(0, 10);
         const override = exceptions.find((e) => e.type === 'modified' && e.date === dateStr);
         const nextTitle = override?.title ?? routine.title;
         const nextNotes = override?.notes ?? masterNotes;
-
         if (item.title === nextTitle && (item.notes ?? undefined) === (nextNotes ?? undefined)) {
-            continue;
+            return [];
         }
-
-        const updated: StoredItem = {
-            ...item,
-            title: nextTitle,
-            ...(nextNotes ? { notes: nextNotes } : {}),
-            updatedTs: now,
-        };
-        if (!nextNotes) {
-            delete updated.notes;
-        }
-        await putItem(db, updated);
-        await queueSyncOp(db, { opType: 'update', entityType: 'item', entityId: updated._id, snapshot: updated, userId: updated.userId });
-    }
+        const { notes: _replaced, ...withoutNotes } = item;
+        return [{ ...withoutNotes, title: nextTitle, ...(nextNotes ? { notes: nextNotes } : {}), updatedTs: now } satisfies StoredItem];
+    });
+    await commitLocalChanges(
+        db,
+        rewritten.map((item) => rowUpdated('item', item)),
+    );
 }
