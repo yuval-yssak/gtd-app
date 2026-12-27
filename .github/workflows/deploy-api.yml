@@ -88,8 +88,6 @@ jobs:
                   # Outbound webhook delivery worker: off in production until you opt in by setting
                   # the GitHub Environment variable WEBHOOKS_ENABLED=true. Empty string == off.
                   WEBHOOKS_ENABLED: "${{ vars.WEBHOOKS_ENABLED }}"
-                  # User ids allowed on /mcp/private. Empty string == closed to everyone.
-                  MCP_PRIVATE_USER_IDS: "${{ vars.MCP_PRIVATE_USER_IDS }}"
                   # Item briefs (sweep + on-demand generate). ANTHROPIC_API_KEY is an Environment
                   # secret; without it brief generation answers 503 agent_unavailable.
                   ANTHROPIC_API_KEY: "${{ secrets.ANTHROPIC_API_KEY }}"

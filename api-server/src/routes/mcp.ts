@@ -14,8 +14,8 @@
  * (sessionIdGenerator: undefined, enableJsonResponse: true) because Cloud Run has multiple instances
  * with no sticky sessions; a per-request McpServer is built and torn down each call.
  *
- * `/mcp/private` serves the same tools without the destructive flag, to the accounts listed in
- * MCP_PRIVATE_USER_IDS only — see `privateSurface`.
+ * `/mcp/private` serves the same tools without the destructive flag, to any signed-in
+ * account that connects to it — see `privateSurface`.
  */
 
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
@@ -25,7 +25,6 @@ import dayjs from 'dayjs';
 import { type Context, Hono } from 'hono';
 import { hashToken } from '../auth/apiTokens.js';
 import apiTokensDAO from '../dataAccess/apiTokensDAO.js';
-import { isPrivateMcpUser } from '../lib/mcpPrivateAccess.js';
 import { createRemoteApiClient } from '../mcp/apiClient.js';
 import { registerAllTools, SERVER_INSTRUCTIONS } from '../mcp/registerTools.js';
 import { UnflaggedMcpServer } from '../mcp/unflaggedMcpServer.js';
@@ -62,20 +61,20 @@ function bearerValue(authorizationHeader: string | undefined): string | null {
     return value;
 }
 
-/** One hosted MCP endpoint: where it lives, who may use it, and how it presents the shared tools. */
+/** One hosted MCP endpoint: where it lives and how it presents the shared tools. */
 interface McpSurface {
     path: McpResourcePath;
-    admitsUser: (userId: string) => boolean;
     ServerClass: typeof McpServer;
 }
 
-const publicSurface: McpSurface = { path: '/mcp', admitsUser: () => true, ServerClass: McpServer };
+const publicSurface: McpSurface = { path: '/mcp', ServerClass: McpServer };
 
 /**
- * For the operator's own custom connector: the public endpoint is listed in Claude's connector
- * directory, which requires truthful destructive hints, and Claude asks before every flagged call.
+ * Unlisted, for users who add it by URL to avoid a prompt on every write. The public endpoint is in
+ * Claude's connector directory, which requires truthful destructive hints. "Private" means unlisted,
+ * not restricted: it authenticates exactly like the public one.
  */
-const privateSurface: McpSurface = { path: '/mcp/private', admitsUser: isPrivateMcpUser, ServerClass: UnflaggedMcpServer };
+const privateSurface: McpSurface = { path: '/mcp/private', ServerClass: UnflaggedMcpServer };
 
 function unauthorized(c: Context, path: McpResourcePath, body: { error: string; error_description: string }) {
     c.header('WWW-Authenticate', `Bearer resource_metadata="${resourceMetadataUrl(path)}"`);
@@ -110,7 +109,7 @@ async function serveTools(request: Request, authInfo: AuthInfo, ServerClass: typ
     return transport.handleRequest(request, { authInfo });
 }
 
-function mcpRoutesFor({ path, admitsUser, ServerClass }: McpSurface) {
+function mcpRoutesFor({ path, ServerClass }: McpSurface) {
     return new Hono().all('/', async (c) => {
         const token = bearerValue(c.req.header('Authorization'));
         if (!token) {
@@ -120,10 +119,6 @@ function mcpRoutesFor({ path, admitsUser, ServerClass }: McpSurface) {
         const row = await apiTokensDAO.findActiveUnexpiredByHash(hashToken(token), dayjs().toISOString());
         if (!row) {
             return unauthorized(c, path, { error: 'invalid_token', error_description: 'token is unknown, revoked, or expired' });
-        }
-        // 403, not 401: signing in again as the same account would not help, so the client must not retry OAuth.
-        if (!admitsUser(row.user)) {
-            return c.json({ error: 'forbidden', error_description: 'this account may not use this endpoint; connect to /mcp instead' }, 403);
         }
         // Best-effort lastUsedTs bump — never blocks the request.
         void apiTokensDAO.touchLastUsed(row._id, dayjs().toISOString()).catch((err) => {

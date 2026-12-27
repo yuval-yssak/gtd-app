@@ -1,17 +1,17 @@
 /**
- * The private MCP endpoint (`/mcp/private`): the hosted tools without the destructive flag, for the
- * accounts listed in MCP_PRIVATE_USER_IDS only. The public `/mcp` must stay exactly as it was.
+ * The private MCP endpoint (`/mcp/private`): the hosted tools without the destructive flag, for any
+ * signed-in account. The public `/mcp` must stay exactly as it was.
  */
 import { Hono } from 'hono';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { issueOAuthAccessToken } from '../auth/apiTokens.js';
+import { hashToken, issueOAuthAccessToken } from '../auth/apiTokens.js';
 import { closeDataAccess, db, loadDataAccess } from '../loaders/mainLoader.js';
 import { mcpPrivateRoutes, mcpRoutes } from '../routes/mcp.js';
 import { protectedResourceMetadata } from '../routes/mcpOAuth.js';
 import { v1Routes } from '../routes/v1/index.js';
 
 const ORIGIN = 'http://localhost:4000';
-const OWNER_ID = 'user-mcp-owner';
+const USER_ID = 'user-mcp-one';
 const OTHER_ID = 'user-mcp-other';
 
 const app = new Hono().route('/mcp/private', mcpPrivateRoutes).route('/mcp', mcpRoutes).route('/v1', v1Routes);
@@ -31,11 +31,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
     await Promise.all([db.collection('apiTokens').deleteMany({}), db.collection('user').deleteMany({})]);
-    vi.stubEnv('MCP_PRIVATE_USER_IDS', OWNER_ID);
 });
 
 afterEach(() => {
-    vi.unstubAllEnvs();
     vi.restoreAllMocks();
 });
 
@@ -75,13 +73,13 @@ async function listTools(path: string, token: string) {
 
 describe('/mcp/private tools', () => {
     it('marks no tool destructive', async () => {
-        const tools = await listTools('/mcp/private', await tokenFor(OWNER_ID));
+        const tools = await listTools('/mcp/private', await tokenFor(USER_ID));
         expect(tools.map((tool) => tool.name)).toContain('done_trash_item');
         expect(tools.filter((tool) => tool.annotations.destructiveHint).map((tool) => tool.name)).toEqual([]);
     });
 
     it('differs from the public endpoint in the destructive flag alone', async () => {
-        const token = await tokenFor(OWNER_ID);
+        const token = await tokenFor(USER_ID);
         const publicTools = await listTools('/mcp', token);
         const privateTools = await listTools('/mcp/private', token);
         const unflagged = publicTools.map((tool) => ({ ...tool, annotations: { ...tool.annotations, destructiveHint: false } }));
@@ -92,35 +90,29 @@ describe('/mcp/private tools', () => {
 
 describe('/mcp/private calls', () => {
     it('runs a tool as the signed-in account', async () => {
-        await db.collection('user').insertOne({ _id: OWNER_ID as never, email: 'owner@example.com', name: 'Owner' });
-        const token = await tokenFor(OWNER_ID);
+        await db.collection('user').insertOne({ _id: USER_ID as never, email: 'one@example.com', name: 'One' });
+        const token = await tokenFor(USER_ID);
         stubLoopbackFetch();
         const res = await postRpc('/mcp/private', token, { method: 'tools/call', params: { name: 'done_me', arguments: {} } });
         const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
         const [block] = result.content;
         if (!block) throw new Error('done_me returned no content');
         expect(result.isError, block.text).toBeFalsy();
-        expect(JSON.parse(block.text)).toMatchObject({ userId: OWNER_ID });
+        expect(JSON.parse(block.text)).toMatchObject({ userId: USER_ID });
     });
 });
 
 describe('/mcp/private access', () => {
-    it('403s an account that is not listed, which the public endpoint still serves', async () => {
-        const token = await tokenFor(OTHER_ID);
-        expect((await postToolsList('/mcp/private', token)).status).toBe(403);
-        expect((await postToolsList('/mcp', token)).status).toBe(200);
+    it('serves any signed-in account', async () => {
+        for (const userId of [USER_ID, OTHER_ID]) {
+            expect((await postToolsList('/mcp/private', await tokenFor(userId))).status, userId).toBe(200);
+        }
     });
 
-    // An unset GitHub variable deploys as an empty string, which must close the endpoint, not open it.
-    it.each(['', '  ', ',', undefined])('403s everyone while the list is %j', async (userIds) => {
-        vi.stubEnv('MCP_PRIVATE_USER_IDS', userIds);
-        expect((await postToolsList('/mcp/private', await tokenFor(OWNER_ID))).status).toBe(403);
-    });
-
-    it('accepts several accounts, separated by commas and optional spaces', async () => {
-        vi.stubEnv('MCP_PRIVATE_USER_IDS', `${OTHER_ID}, ${OWNER_ID}`);
-        expect((await postToolsList('/mcp/private', await tokenFor(OWNER_ID))).status).toBe(200);
-        expect((await postToolsList('/mcp/private', await tokenFor(OTHER_ID))).status).toBe(200);
+    it.each([{ revokedTs: '2000-01-01T00:00:00.000Z' }, { expiresTs: '2000-01-01T00:00:00.000Z' }])('401s a token whose row has %j', async (fields) => {
+        const token = await tokenFor(USER_ID);
+        await db.collection('apiTokens').updateOne({ tokenHash: hashToken(token) }, { $set: fields });
+        expect((await postToolsList('/mcp/private', token)).status).toBe(401);
     });
 
     it.each([null, 'gtd_not-a-real-token'])('401s token %j and points at its own resource metadata', async (token) => {

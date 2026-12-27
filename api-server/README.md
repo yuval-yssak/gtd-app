@@ -454,9 +454,6 @@ ANTHROPIC_API_KEY=sk-ant-api03-...            # Anthropic API key (see "Anthropi
 
 # Ask Claude — test-only; never set in a deployed environment
 # CLAUDE_ROUTINE_FAKE=1                       # fake Claude routine sessions instead of calling Anthropic (e2e); production refuses to boot with it
-
-# Private MCP endpoint
-MCP_PRIVATE_USER_IDS=                         # comma-separated user ids allowed on /mcp/private (tools without the destructive flag); empty closes it
 ```
 
 **Dev defaults** (applied when `NODE_ENV !== 'production'`):

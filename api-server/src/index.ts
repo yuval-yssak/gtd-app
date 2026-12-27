@@ -111,7 +111,7 @@ const app = new Hono()
     // The MCP resource endpoint itself — bearer-gated (OAuth access token OR personal token).
     .use('/mcp', publicCors())
     .route('/mcp', mcpRoutes)
-    // The same tools without the destructive flag, for the accounts in MCP_PRIVATE_USER_IDS only.
+    // The same tools without the destructive flag; open to any account, but not in the connector directory.
     .use('/mcp/private', publicCors())
     .route('/mcp/private', mcpPrivateRoutes)
     // Startup-probe / uptime target: 200 only while Mongo answers a bounded ping (see routes/health.ts).
