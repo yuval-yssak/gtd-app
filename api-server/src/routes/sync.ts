@@ -12,7 +12,8 @@ import routinesDAO from '../dataAccess/routinesDAO.js';
 import workContextsDAO from '../dataAccess/workContextsDAO.js';
 import { isDuplicateKeyError } from '../lib/applyEntityOp.js';
 import { applyAndPublishOperations, OperationValidationError, type RawOperation } from '../lib/applyOperation.js';
-import { resolveDeviceAccount } from '../lib/deviceAccount.js';
+import { COMMIT_HASH_PATTERN } from '../lib/commitHash.js';
+import { EXPECT_USER_ID_REQUIRED, namedAccount, resolveDeviceAccount, SESSION_USER_MISMATCH } from '../lib/deviceAccount.js';
 import { cutToLimit, isCursorAfter, nextPullCursor, parsePullLimit, shouldCarryRestOfWindow, withRestOfWindow } from '../lib/pullPaging.js';
 import { computePurgeFloor, STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
 import { type ReassignParams, reassignEntity } from '../lib/reassignEntity.js';
@@ -144,23 +145,6 @@ function cursorHoldbackBoundary(): { ts: string; id: string } {
     return { ts: dayjs().subtract(cursorHoldbackSeconds(), 'second').toISOString(), id: '' };
 }
 
-/** Error code a guarded sync request answers when the session belongs to another account. */
-const SESSION_USER_MISMATCH = 'session_user_mismatch';
-
-/** Body of the 400 a pull or bootstrap answers when it names no account. */
-const EXPECT_USER_ID_REQUIRED = { error: 'expectUserId is required' };
-
-/**
- * A pull and a bootstrap must name the account they sync (`expectUserId`). On a multi-account device
- * another pass can switch the session cookie mid-sync, and a request that names no account would be
- * answered as that other account — its rows written into this account's replica. Every client since
- * 9a3767c names one (confirmed against 30 days of production logs, 2026-11-26 to 2026-12-26).
- * A missing or empty value is malformed (400) — answering it 412 would loop the caller forever.
- */
-function namedAccount(expectUserId: string | undefined): string | null {
-    return expectUserId ? expectUserId : null;
-}
-
 /**
  * One page of ops after `cursor`. Reads one op past `limit` to learn whether more remain without a
  * second query. No limit → every op (old clients), and never `hasMoreOps`. A page cut off inside
@@ -250,10 +234,6 @@ function timezoneReportFields(timezone: string | undefined): Partial<DeviceSyncS
     }
     return { timezone, timezoneReportedTs: dayjs().toISOString() };
 }
-
-// A short-or-full commit hash. Rejects the client build's 'unknown' fallback (built outside a
-// repository checkout) along with anything else, since the value is rendered in Settings.
-const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,40}$/;
 
 function appVersionReportFields(appVersion: string | undefined): Partial<DeviceSyncStateInterface> {
     return appVersion && COMMIT_HASH_PATTERN.test(appVersion) ? { appVersion } : {};

@@ -6,6 +6,7 @@ import type { ConnectedDevice } from '../api/devicesApi';
 import {
     describeDeviceActivity,
     describeDeviceBuild,
+    describeDeviceVerification,
     deviceDisplayName,
     isHoldingBackCleanup,
     isOnDifferentBuild,
@@ -117,5 +118,32 @@ describe('sortDevicesForDisplay', () => {
         const sorted = sortDevicesForDisplay(devices, null);
         expect(sorted.map((d) => d.deviceId)).toEqual(['b', 'a']);
         expect(devices.map((d) => d.deviceId)).toEqual(['a', 'b']); // input untouched
+    });
+});
+
+describe('describeDeviceVerification', () => {
+    const now = dayjs('2026-12-26T10:00:00.000Z');
+
+    it('says when the device last matched the server', () => {
+        expect(describeDeviceVerification({ lastVerifiedTs: '2026-12-26T08:00:00.000Z', rowsRepaired: 0 }, now)).toBe('Last verified 2 hours ago');
+    });
+
+    it('adds the rows the check has repaired on it', () => {
+        expect(describeDeviceVerification({ lastVerifiedTs: '2026-12-26T08:00:00.000Z', rowsRepaired: 1 }, now)).toBe(
+            'Last verified 2 hours ago · 1 entry corrected',
+        );
+        expect(describeDeviceVerification({ lastVerifiedTs: '2026-12-26T08:00:00.000Z', rowsRepaired: 7 }, now)).toBe(
+            'Last verified 2 hours ago · 7 entries corrected',
+        );
+    });
+
+    it('says so when the device has never been verified — an older build, or not checked yet', () => {
+        expect(describeDeviceVerification({ rowsRepaired: 0 }, now)).toBe('Not verified yet');
+        expect(describeDeviceVerification({ rowsRepaired: 3 }, now)).toBe('Not verified yet · 3 entries corrected');
+    });
+
+    // A server deployed before the check sends neither field.
+    it('is absent against a server that reports no verification', () => {
+        expect(describeDeviceVerification({}, now)).toBeNull();
     });
 });

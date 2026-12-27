@@ -136,7 +136,7 @@ Account deletion (`DELETE /auth/me`, the admin CLI `api-server/src/scripts/delet
 - A **new collection** holding anything of the user's — content they wrote, metadata about them, state derived from their data — goes into `USER_DATA_COLLECTIONS` (deletion + export) or, only if it truly holds no per-user rows, into `NOT_USER_SCOPED_COLLECTIONS` with a reason. `api-server/src/tests/userDataInventory.test.ts` enumerates every DAO and the Better Auth collections and fails until the decision is made; `tests/userDataFixtures.ts` needs a matching fixture row.
 - **User-authored content is exported in full** (items, routines, people, work contexts, review inboxes, …). **Generated or derived content** (item briefs, device sync cursors) is still in the **deletion** scope — it must vanish with the account — and is exported when it is useful to the user; a transient replication log like `operations` may be `omitted`, never silently left out.
 - A **new field** on an existing collection that holds a credential, token, hash, push key or webhook secret must be added to that collection's `redacted` list, or the export leaks it. A new field holding the user's content needs nothing — `full` exports whole rows.
-- The **client mirror**: a new IndexedDB store holding user rows must be added to `wipeUserData` in `client/src/db/accountHelpers.ts` (sign-out **and** account evaporation) and to the local snapshot in `client/src/db/exportRecoveryData.ts`.
+- The **client mirror**: a new IndexedDB store holding user rows must be added to `wipeUserData` in `client/src/db/accountHelpers.ts` (sign-out **and** account evaporation) and to the local snapshot in `client/src/db/exportRecoveryData.ts`. That includes a store in another database: the replica check's `gtd-replica-check` (copies of rows it replaced) is wiped and exported through the same two functions.
 
 The tombstone (`deletedUsers`) carries only the user id and the deletion time — never the email — because the privacy policy promises that only the fact of the deletion is kept. Details: `api-server/README.md` § Account deletion & data export.
 
@@ -148,6 +148,8 @@ Client-side flow:
 1. Change written to IndexedDB and its `SyncOperation` (`userId`, `entityType`, `entityId`, `opType`, snapshot) queued in **one transaction** — `commitLocalChanges` in `client/src/db/localWrite.ts` is the only door
 2. On reconnect → `flushSyncQueue()` replays ops to the server in `queuedAt` order
 3. Device pulls new ops from server since its sync cursor and applies them locally
+
+**Replica check:** the op log proves delivery, not equality, so each device also proves it holds what the server holds — a fingerprint over `(type, id, updatedTs)` compared after a complete pull (once per app start, hourly, and Settings → "Check sync now"), with differing rows re-fetched and repaired. It never overwrites a row with an unsent op and keeps a 30-day copy of what it replaces. Server: `api-server/src/routes/syncReplica.ts`; client: `client/src/db/verifyReplica.ts`; rules in the two package `CLAUDE.md` files.
 
 **Purge rule:** operations older than the purge floor (`min` cursor across all of a user's devices) are safe to delete.
 

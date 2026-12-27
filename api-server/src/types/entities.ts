@@ -868,6 +868,32 @@ export interface DeviceSyncStateInterface {
      * Absent until the device reports a recognizable hash (older clients, or a build stamped 'unknown').
      */
     appVersion?: string;
+    /**
+     * ISO datetime this device last proved it holds what the server holds: its fingerprint over
+     * `(type, id, updatedTs)` equalled the server's (`GET /sync/digest`), straight away or after a
+     * repair. Absent until the first match. Shown in Settings → Connected devices.
+     */
+    lastVerifiedTs?: string;
+    /** ISO datetime of the device's last replica-check report, whatever its outcome. Tells a first check from a later one. */
+    lastCheckReportTs?: string;
+    /** Rows the replica check has replaced, restored or removed on this device, summed over every check since the row was created. */
+    rowsRepaired?: number;
+    /** ISO datetime of the last check that repaired at least one row. */
+    lastRepairTs?: string;
+    /**
+     * ISO datetime of the device's first replica-check report. Drift reported by a device that has
+     * never matched (`lastVerifiedTs` absent) is expected for a week from here — it is clearing what
+     * it collected before the check existed — and an error after that.
+     */
+    firstCheckReportTs?: string;
+    /** ISO datetime a drift report of this device was last LOGGED; reports inside the next minute are counted, not logged. */
+    lastDriftLogTs?: string;
+    /** As `lastDriftLogTs`, for reports holding a repair that did not stick (`notSticking`): they have their own line a minute. */
+    lastNotStickingLogTs?: string;
+    /** Drift reports answered without a log line since the last logged one (the flood limit). */
+    driftReportsNotLogged?: number;
+    /** ISO datetime the device last had "cannot be checked: unsent changes have not drained" logged; logged once a day. */
+    lastBlockedReportTs?: string;
 }
 
 /**

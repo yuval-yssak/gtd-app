@@ -17,7 +17,7 @@ import type {
     StoredWorkContext,
     SyncOperation,
 } from '../types/MyDB';
-import { getActiveAccount } from './accountHelpers';
+import { getIntendedActiveAccount } from './accountHelpers';
 import { dispatchOpFlush } from './dispatchOpFlush';
 import { wasPushAttempted } from './pushAttempts';
 import { withRetryAfterConnectionLoss } from './selfHealingDB';
@@ -140,7 +140,8 @@ async function resolveQueueUserId(db: IDBPDatabase<MyDB>, explicitUserId: string
     if (explicitUserId) {
         return explicitUserId;
     }
-    const active = await getActiveAccount(db);
+    // Not the bare pointer: mid-pass it names the account being synced, not the one the user is on.
+    const active = await getIntendedActiveAccount(db);
     if (!active) {
         throw new Error('local write: no active account and no explicit userId provided');
     }
@@ -233,6 +234,20 @@ export function deletesAlreadyDone<T extends OpIdentity>(ops: readonly T[], { st
         (op, index) =>
             op.opType === 'delete' && missingRows.includes(entityKey(op.entityType, op.entityId)) && ![...stored, ...ops.slice(0, index)].some(isCreateOf(op)),
     );
+}
+
+/**
+ * Everything of a write run a second time that its first run already carried out unseen: the
+ * deletes of `deletesAlreadyDone`, and the same write's EARLIER ops for those entities. The first
+ * run folded such an update into the create its delete then annihilated; run again on its own, the
+ * update would put the removed row back and queue an op for an entity the server never had.
+ */
+export function opsAlreadyDone<T extends OpIdentity>(ops: readonly T[], found: FoundOnRetry): T[] {
+    const doneDeletes = deletesAlreadyDone(ops, found);
+    const isDoneWith = (deletion: T) => (op: T, index: number) =>
+        op === deletion ||
+        (index < ops.indexOf(deletion) && op.opType !== 'rsvp' && entityKey(op.entityType, op.entityId) === entityKey(deletion.entityType, deletion.entityId));
+    return ops.filter((op, index) => doneDeletes.some((deletion) => isDoneWith(deletion)(op, index)));
 }
 
 function withOpQueued(view: QueueView, op: OpToQueue, stamp: WriteStamp): QueueView {
@@ -376,7 +391,7 @@ function issueAttempt(tx: LocalWriteTransaction, { writes, stamp, isRetry }: Com
         return landedWrite(writes, found.stored, stamp.writeId);
     }
     const alreadyDone = isRetry
-        ? deletesAlreadyDone(
+        ? opsAlreadyDone(
               writes.map(({ op }) => op),
               found,
           )
@@ -427,7 +442,7 @@ interface RowToLookFor {
     entityId: string;
 }
 
-/** Only a second run needs to know which of the rows it removes are gone already (`deletesAlreadyDone`). */
+/** Only a second run needs to know which of the rows it removes are gone already (`opsAlreadyDone`). */
 function rowsToLookFor({ writes, isRetry }: CommitAttempt): RowToLookFor[] {
     if (!isRetry) {
         return [];

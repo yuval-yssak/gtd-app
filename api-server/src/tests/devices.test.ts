@@ -118,6 +118,8 @@ interface ConnectedDeviceJson {
     appVersion?: string;
     lastSeenTs: string;
     lastSyncedTs: string;
+    lastVerifiedTs?: string;
+    rowsRepaired: number;
     opsBehind: number;
     holdsPurgeFloor: boolean;
 }
@@ -188,6 +190,22 @@ describe('GET /devices', () => {
 
         expect(devices.find((d) => d.deviceId === 'dev-new')?.appVersion).toBe('8b77e17');
         expect(devices.find((d) => d.deviceId === 'dev-old')).not.toHaveProperty('appVersion');
+    });
+
+    it('says when each device last matched the server and how many rows its checks repaired', async () => {
+        const alice = await loginAsAlice();
+        await seedDeviceSyncState({ deviceId: 'dev-checked', userId: alice.userId, lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+        await seedDeviceSyncState({ deviceId: 'dev-never', userId: alice.userId, lastSyncedTs: '2024-01-01T00:00:00.000Z' });
+        await db
+            .collection<LegacyDeviceSyncStateRow>('deviceSyncState')
+            .updateOne({ _id: `dev-checked::${alice.userId}` }, { $set: { lastVerifiedTs: '2026-12-20T08:00:00.000Z', rowsRepaired: 3 } });
+
+        const { devices } = await listDevices(alice.cookie);
+
+        expect(devices.find((d) => d.deviceId === 'dev-checked')).toMatchObject({ lastVerifiedTs: '2026-12-20T08:00:00.000Z', rowsRepaired: 3 });
+        const never = devices.find((d) => d.deviceId === 'dev-never');
+        expect(never).not.toHaveProperty('lastVerifiedTs');
+        expect(never?.rowsRepaired).toBe(0);
     });
 
     it('a legacy row without lastSyncedId reads as id "" and counts the whole boundary ms as behind', async () => {

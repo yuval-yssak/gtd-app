@@ -38,6 +38,27 @@ describe('Button', () => {
         expect(onClick).toHaveBeenCalledTimes(2);
     });
 
+    // A button that turns disabled while the user waits on it (a check in progress) must not drop
+    // keyboard focus to <body>: the result arrives with the user still on the button.
+    it('keeps focus, and still does not click, when disabled with focusableWhenDisabled', async () => {
+        const onClick = vi.fn();
+        const user = userEvent.setup();
+        render(
+            <Button disabled focusableWhenDisabled onClick={onClick}>
+                Check
+            </Button>,
+        );
+        const button = screen.getByRole('button');
+
+        button.focus();
+        await user.keyboard('[Enter]');
+        await user.click(button);
+
+        expect(document.activeElement).toBe(button);
+        expect(button.getAttribute('aria-disabled')).toBe('true');
+        expect(onClick).not.toHaveBeenCalled();
+    });
+
     it('does not click while disabled', async () => {
         const onClick = vi.fn();
         render(

@@ -11,7 +11,10 @@ import { announceAccountReauthResolved } from '../contexts/accountReauthEvents';
 import { setItemsReadDelayForTesting } from '../data/appResource';
 import { setLongAwayMs } from '../lib/appResume';
 import { briefSourceHash } from '../lib/briefSource';
+import type { EntityStoreName } from '../lib/entityStores';
+import { replicaCheckStatusOf } from '../lib/replicaCheckStatus';
 import type { MyDB, StoredItem, StoredItemBrief } from '../types/MyDB';
+import { getLoggedInUserIds } from './accountHelpers';
 import { getClaudeAskById, getClaudeAsksByUser } from './claudeAskHelpers';
 import { getOrCreateDeviceId } from './deviceId';
 import { getItemBriefById, getItemBriefsByUser } from './itemBriefHelpers';
@@ -38,6 +41,8 @@ import { getPeopleByUser } from './personHelpers';
 import type { NewPersonFields } from './personMutations';
 import { createPerson } from './personMutations';
 import { reassignEntity } from './reassignMutations';
+import { checkReplicaNow, setReplicaCheckTimings } from './replicaCheckRunner';
+import { readReplacedRows } from './replicaCheckStore';
 import { getReviewInboxesByUser } from './reviewInboxHelpers';
 import { createReviewInbox, removeReviewInbox, seedDefaultReviewInboxesIfEmpty, updateReviewInbox } from './reviewInboxMutations';
 import { getRoutinesByUser } from './routineHelpers';
@@ -90,6 +95,19 @@ async function seedDeclinedBrief(db: IDBPDatabase<MyDB>, item: StoredItem, origi
     // No op on purpose: this stands in for a server-written brief arriving through a pull.
     await db.put('itemBriefs', brief);
     return brief;
+}
+
+/** A row as a sync bug would leave it: written (or removed) with no op, so the server never hears of it. */
+interface RowCorruption {
+    store: EntityStoreName;
+    entityId: string;
+    /** The row to store; `null` removes the one that is there. */
+    row: Record<string, unknown> | null;
+}
+
+async function corruptRow(db: IDBPDatabase<MyDB>, { store, entityId, row }: RowCorruption): Promise<void> {
+    // Cast: the row is whatever the spec says a broken device holds.
+    await (row ? db.put(store, row as never) : db.delete(store, entityId));
 }
 
 export function mountDevTools(db: IDBPDatabase<MyDB>): void {
@@ -221,6 +239,19 @@ export function mountDevTools(db: IDBPDatabase<MyDB>): void {
         setSessionGateTimeoutMs: (ms: number) => setSessionGateTimeoutMs(ms),
         // Shrinks /sync/pull pages so a spec can page through a handful of ops instead of hundreds.
         setPullPageSize: (size: number) => setPullPageSize(size),
+        // ── Replica check ────────────────────────────────────────────────────
+        // The same run as Settings → "Check sync now": every account, pulled and checked now.
+        checkSync: async () => {
+            await checkReplicaNow(db);
+            return Object.fromEntries((await getLoggedInUserIds(db)).map((userId) => [userId, replicaCheckStatusOf(userId)]));
+        },
+        // Shrinks the wait between the check's two looks (production: 8s) and before a pending check looks again.
+        setReplicaCheckTimings: (timings: { settleMs?: number; pendingRetryMs?: number }) => setReplicaCheckTimings(timings),
+        // Writes a row straight into a synced store with NO op — the way a sync bug leaves a device
+        // differing from the server. `null` removes the row. For specs that then watch the check repair it.
+        corruptRow: (store: EntityStoreName, entityId: string, row: Record<string, unknown> | null) => corruptRow(db, { store, entityId, row }),
+        // The copies the check kept of rows it replaced, for the active account.
+        replacedRows: () => resolveUserId(db).then(readReplacedRows),
         // Shrinks how long the app must be backgrounded before its data counts as unverified on return.
         setLongAwayMs: (ms: number) => setLongAwayMs(ms),
         // Closes the IndexedDB connection behind the app's back, the way Safari drops it in the background.

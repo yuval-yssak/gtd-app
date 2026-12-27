@@ -4,12 +4,17 @@ import {
     BootstrapRequiredError,
     fetchBootstrap,
     fetchDeviceStatus,
+    fetchReplicaDigest,
+    fetchReplicaRows,
+    fetchReplicaVersions,
     fetchSyncOps,
     fetchVapidConfig,
     PULL_TIMEOUT_MS,
     PUSH_TIMEOUT_MS,
     pushSyncOps,
+    ReplicaCheckUnsupportedError,
     registerPushEndpoint,
+    reportReplicaCheck,
     SessionUserMismatchError,
     STATUS_PROBE_TIMEOUT_MS,
     SyncAuthError,
@@ -355,5 +360,104 @@ describe('syncClient — expected account', () => {
         mockFetchResponse(412, { error: 'session_user_mismatch' });
 
         await expect(request()).rejects.toBeInstanceOf(SessionUserMismatchError);
+    });
+});
+
+describe('syncClient — the replica check', () => {
+    const account = { deviceId: 'device-1', expectUserId: 'user-1' };
+    const requests = [
+        ['fetchReplicaDigest', () => fetchReplicaDigest(account, { types: ['item'], localDigest: '0123456789abcdef' })],
+        ['fetchReplicaVersions', () => fetchReplicaVersions(account, { types: ['item'], buckets: [1] })],
+        ['fetchReplicaRows', () => fetchReplicaRows(account, [{ entityType: 'item', entityId: 'item-1' }])],
+        ['reportReplicaCheck', () => reportReplicaCheck(account, { outcome: 'matched', rows: [], rowsOmitted: 0 })],
+    ] as const;
+
+    function sentBody(fetchSpy: ReturnType<typeof vi.fn>): unknown {
+        const [call] = fetchSpy.mock.calls;
+        if (!call) throw new Error('expected one fetch call');
+        return JSON.parse(call[1].body);
+    }
+
+    it('asks for the fingerprint naming the account, the types this build knows and its own digest', async () => {
+        const fetchSpy = stubOkFetch();
+
+        await fetchReplicaDigest(account, { types: ['item', 'routine'], localDigest: '0123456789abcdef' });
+
+        const url = requestedUrl(fetchSpy);
+        expect(url.pathname).toBe('/sync/digest');
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+            deviceId: 'device-1',
+            expectUserId: 'user-1',
+            types: 'item,routine',
+            localDigest: '0123456789abcdef',
+        });
+    });
+
+    it('lists the versions of the named buckets', async () => {
+        const rows = [{ entityType: 'item', entityId: 'item-1', version: '2026-01-01T00:00:00.000Z' }];
+        const fetchSpy = vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ rows }) });
+        vi.stubGlobal('fetch', fetchSpy);
+
+        expect(await fetchReplicaVersions(account, { types: ['item'], buckets: [3, 9] })).toEqual(rows);
+
+        expect(requestedUrl(fetchSpy).pathname).toBe('/sync/digest/rows');
+        expect(sentBody(fetchSpy)).toEqual({ expectUserId: 'user-1', types: ['item'], buckets: [3, 9] });
+    });
+
+    it('fetches rows by reference', async () => {
+        const fetchSpy = stubOkFetch();
+
+        await fetchReplicaRows(account, [{ entityType: 'item', entityId: 'item-1' }]);
+
+        expect(requestedUrl(fetchSpy).pathname).toBe('/sync/rows');
+        expect(sentBody(fetchSpy)).toEqual({ expectUserId: 'user-1', refs: [{ entityType: 'item', entityId: 'item-1' }] });
+    });
+
+    it('reports with the device, the account and this build', async () => {
+        const fetchSpy = stubOkFetch();
+        const row = { entityType: 'item', entityId: 'item-1', kind: 'stale', localVersion: 'a', serverVersion: 'b', result: 'repaired' } as const;
+
+        await reportReplicaCheck(account, { outcome: 'healed', rows: [row], rowsOmitted: 0 });
+
+        expect(requestedUrl(fetchSpy).pathname).toBe('/sync/digest/report');
+        // The device is named in the BODY: the server's report schema requires it there to find the device's row.
+        expect(sentBody(fetchSpy)).toEqual({
+            expectUserId: 'user-1',
+            deviceId: 'device-1',
+            outcome: 'healed',
+            rows: [row],
+            rowsOmitted: 0,
+            appVersion: 'abc1234',
+        });
+    });
+
+    describe.each(requests)('%s', (_name, send) => {
+        it('says the server has no replica check when it answers 404', async () => {
+            mockFetchResponse(404);
+
+            await expect(send()).rejects.toBeInstanceOf(ReplicaCheckUnsupportedError);
+        });
+
+        it('says the session is gone when it answers 401', async () => {
+            mockFetchResponse(401);
+
+            await expect(send()).rejects.toBeInstanceOf(SyncAuthError);
+        });
+
+        it('says the account is not signed in here when it answers 412', async () => {
+            mockFetchResponse(412);
+
+            await expect(send()).rejects.toBeInstanceOf(SessionUserMismatchError);
+        });
+
+        it('sends the device id header and the session cookie', async () => {
+            const fetchSpy = stubOkFetch();
+
+            await send().catch(() => undefined);
+
+            const [call] = fetchSpy.mock.calls;
+            if (!call) throw new Error('expected one fetch call');
+            expect(call[1]).toMatchObject({ credentials: 'include', headers: { 'X-Device-Id': 'device-1' } });
+        });
     });
 });

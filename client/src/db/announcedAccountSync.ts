@@ -1,10 +1,11 @@
 import type { IDBPDatabase } from 'idb';
 import { clearAccountReauthAfterSuccessfulSync, isAccountFlaggedForReauth } from '../contexts/accountReauthEvents';
 import type { MyDB } from '../types/MyDB';
-import { getActiveAccount } from './accountHelpers';
+import { getIntendedActiveAccount } from './accountHelpers';
 import { syncSingleUser } from './multiUserSync';
-import { flushSyncQueue, isTerminalPullFailure, pullFromServer } from './syncHelpers';
+import { isTerminalPullFailure, pullFromServer } from './syncHelpers';
 import { countQueuedOpsForUser } from './syncRecovery';
+import { sendUnsentNow } from './unsentSends';
 
 /**
  * Brings one account up to date after the server announced a change to it. Pulls directly wherever it
@@ -17,17 +18,19 @@ export async function syncAnnouncedAccount(db: IDBPDatabase<MyDB>, userId: strin
     if (!(await db.get('syncCursors', userId))) {
         return 'awaitsBootstrap';
     }
-    const isActive = (await getActiveAccount(db))?.id === userId;
-    if (!isActive && (await countQueuedOpsForUser(db, userId)) > 0) {
-        await syncSingleUser(db, userId);
-        return 'synced';
-    }
-    if (isActive) {
-        await flushSyncQueue(db, { userIdFilter: userId });
+    const isOwn = (await getIntendedActiveAccount(db))?.id === userId;
+    if ((await countQueuedOpsForUser(db, userId)) > 0) {
+        // By the route the account needs, and leaving a send scheduled if any change stays queued.
+        await sendUnsentNow(db, userId);
+        if (!isOwn) {
+            // Another account's send is a whole pass under its own session: it pulled too.
+            return 'synced';
+        }
     }
     await pullDirectly(db, userId).catch((err: unknown) => {
-        // Asked under the active account's cookie, so the refusal may be about that one.
-        if (isActive || !isTerminalPullFailure(err)) {
+        // Another account's refusal may be about the cookie's account instead: only a pass under
+        // its own session can tell. The user's own account has no other session to try.
+        if (isOwn || !isTerminalPullFailure(err)) {
             throw err;
         }
         return syncSingleUser(db, userId);

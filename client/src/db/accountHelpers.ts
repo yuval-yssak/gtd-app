@@ -2,8 +2,9 @@ import dayjs from 'dayjs';
 import type { IDBPDatabase, IDBPTransaction } from 'idb';
 import { clearCachedBriefLength } from '../lib/briefDisplayLength';
 import type { MyDB, OAuthProvider, StoredAccount } from '../types/MyDB';
-import { intendedActiveUserId } from './activeAccountChoice';
+import { intendedActiveUserId, isPivotInFlight } from './activeAccountChoice';
 import { SYNC_APPLY_LOCK, withCrossContextLock } from './crossContextLock';
+import { wipeReplicaCheckData } from './replicaCheckStore';
 
 /**
  * Upserts an account row, reconciling on the unique `email` index. The store is keyed by `id`
@@ -64,8 +65,77 @@ export async function hydrateAccountFromSession(db: IDBPDatabase<MyDB>, session:
     await setActiveAccount(session.user.id, db);
 }
 
+/** Makes `userId` the active account. Also ends any pivot record: this is where the device now stands. */
 export async function setActiveAccount(userId: string, db: IDBPDatabase<MyDB>): Promise<void> {
-    await db.put('activeAccount', { userId }, 'active');
+    const tx = db.transaction('activeAccount', 'readwrite');
+    await Promise.all([tx.store.put({ userId }, 'active'), tx.store.delete('beforePivot'), tx.done]);
+}
+
+/** A sync pass moving the active pointer: the account it syncs now, and the one the user is on. */
+export interface ActiveAccountPivot {
+    toUserId: string;
+    fromUserId: string | undefined;
+}
+
+/** The account the user was on when a pass pivoted, and the account the pass pointed the device at. */
+type PivotRecord = { userId: string; toUserId?: string };
+
+/**
+ * A pivot record is believed only while the active pointer still names the account the pass
+ * pointed it at. Whatever moves the pointer and knows of the record ends the record with it
+ * (`setActiveAccount`); a pointer that moved while the record stayed was moved by a build that
+ * knows nothing of it — a rollback — and the record describes a pivot long over. Not an age: a
+ * phone app killed mid-pass is reopened hours later, and must still come back on the user's account.
+ */
+const isBelievablePivot = (record: PivotRecord | undefined, activeUserId: string | undefined): record is PivotRecord =>
+    record?.toUserId !== undefined && record.toUserId === activeUserId;
+
+/**
+ * Points the active account at the one a sync pass is syncing, and records — in the same
+ * transaction — the account the user is on. The pass puts that account back when it ends, but a
+ * reload or a closed tab can kill the page between the two writes; without the record the device
+ * would come back on whichever account was being synced, and another tab reads the pointer as the
+ * user's account. A believable record keeps its account (its target moves along): it was written
+ * by an older pass still in flight, here or in another tab, and names the user's account.
+ */
+export async function pivotActiveAccount(db: IDBPDatabase<MyDB>, { toUserId, fromUserId }: ActiveAccountPivot): Promise<void> {
+    const tx = db.transaction('activeAccount', 'readwrite');
+    const [recorded, active] = await Promise.all([tx.store.get('beforePivot'), tx.store.get('active')]);
+    const isPassInFlight = isBelievablePivot(recorded, active?.userId);
+    const userOfRecord = isPassInFlight ? recorded.userId : fromUserId;
+    if (userOfRecord && (userOfRecord !== toUserId || isPassInFlight)) {
+        void tx.store.put({ userId: userOfRecord, toUserId }, 'beforePivot');
+    } else {
+        void tx.store.delete('beforePivot');
+    }
+    await Promise.all([tx.store.put({ userId: toUserId }, 'active'), tx.done]);
+}
+
+/**
+ * Run once at startup, before anything reads the active account: a pivot record still there means
+ * the last page died in the middle of a sync pass, and the active pointer names the account that
+ * pass was syncing rather than the user's. Puts the user's account back when the record is
+ * believable and the account still on the device; drops the record either way. Returns whether it did.
+ */
+export async function recoverInterruptedPivot(db: IDBPDatabase<MyDB>): Promise<boolean> {
+    const tx = db.transaction(['activeAccount', 'accounts'], 'readwrite');
+    const pointers = tx.objectStore('activeAccount');
+    const [recorded, active] = await Promise.all([pointers.get('beforePivot'), pointers.get('active')]);
+    const isRecoverable = isBelievablePivot(recorded, active?.userId) && (await tx.objectStore('accounts').get(recorded.userId)) !== undefined;
+    if (recorded && isRecoverable) {
+        void pointers.put({ userId: recorded.userId }, 'active');
+    }
+    await Promise.all([pointers.delete('beforePivot'), tx.done]);
+    return isRecoverable;
+}
+
+/**
+ * True while a sync pass in ANOTHER page has the pointer — and the session cookie — on the account
+ * it is syncing. Also true for a page that died mid-pass, until a page starts or an account is
+ * made active: nothing here can tell the two apart.
+ */
+export async function isPassPivotingElsewhere(db: IDBPDatabase<MyDB>): Promise<boolean> {
+    return (await accountLeftByAPassElsewhere(db)) !== undefined;
 }
 
 export async function getActiveAccount(db: IDBPDatabase<MyDB>): Promise<StoredAccount | undefined> {
@@ -80,12 +150,27 @@ export async function getActiveAccount(db: IDBPDatabase<MyDB>): Promise<StoredAc
  */
 export async function getIntendedActiveAccount(db: IDBPDatabase<MyDB>): Promise<StoredAccount | undefined> {
     const stored = await getActiveAccount(db);
-    const intendedId = intendedActiveUserId(stored?.id);
+    const intendedId = intendedActiveUserId((await accountLeftByAPassElsewhere(db)) ?? stored?.id);
     if (!intendedId || intendedId === stored?.id) {
         return stored;
     }
     // The intended account can be gone (signed out mid-pass); the stored pointer is then the best answer.
     return (await db.get('accounts', intendedId)) ?? stored;
+}
+
+/**
+ * The pointer is shared by every tab; the pivots in flight (`activeAccountChoice`) are this page's
+ * own. With none of its own, a believable pivot record means a pass in another tab has the pointer
+ * on the account it is syncing — the record names the account the user is on. A page that took the
+ * pointer at its word wrote under the wrong account and started its own pass from there.
+ */
+async function accountLeftByAPassElsewhere(db: IDBPDatabase<MyDB>): Promise<string | undefined> {
+    if (isPivotInFlight()) {
+        return undefined;
+    }
+    const tx = db.transaction('activeAccount');
+    const [recorded, active] = await Promise.all([tx.store.get('beforePivot'), tx.store.get('active')]);
+    return isBelievablePivot(recorded, active?.userId) ? recorded.userId : undefined;
 }
 
 export async function getAllAccounts(db: IDBPDatabase<MyDB>): Promise<StoredAccount[]> {
@@ -112,15 +197,24 @@ export async function getLoggedInUserIds(db: IDBPDatabase<MyDB>): Promise<string
 
 export async function removeAccount(userId: string, db: IDBPDatabase<MyDB>): Promise<void> {
     await db.delete('accounts', userId);
-    const active = await db.get('activeAccount', 'active');
+    await forgetPointersTo(db, userId);
+}
+
+async function forgetPointersTo(db: IDBPDatabase<MyDB>, userId: string) {
+    const tx = db.transaction('activeAccount', 'readwrite');
+    const [active, beforePivot] = await Promise.all([tx.store.get('active'), tx.store.get('beforePivot')]);
     if (active?.userId === userId) {
-        await db.delete('activeAccount', 'active');
+        void tx.store.delete('active');
     }
+    if (beforePivot?.userId === userId) {
+        void tx.store.delete('beforePivot');
+    }
+    await tx.done;
 }
 
 export async function clearAllAccounts(db: IDBPDatabase<MyDB>): Promise<void> {
     await db.clear('accounts');
-    await db.delete('activeAccount', 'active');
+    await db.clear('activeAccount');
 }
 
 /**
@@ -165,7 +259,8 @@ export function removeAllAccountsAndData(db: IDBPDatabase<MyDB>): Promise<void> 
 /**
  * Wipes every IDB row owned by a single user when their session ends — items, routines, people,
  * workContexts, reviewInboxes, itemBriefs, claudeAsks, drafts, the stored calendar list, the per-user sync
- * cursor, and any sync operations still queued under that userId.
+ * cursor, any sync operations still queued under that userId, and (in their own database) the copies
+ * the replica check kept of rows it replaced.
  * `deviceMeta` and other accounts' rows are intentionally untouched: the deviceId must outlive
  * any single sign-out so push subscriptions and operation log purges stay attached to the same
  * physical device, and other logged-in accounts on this browser must keep their data.
@@ -206,6 +301,18 @@ export async function wipeUserData(userId: string, db: IDBPDatabase<MyDB>): Prom
     await tx.done;
     // The cached default brief length (Settings → Briefs) is the account's too; it lives in localStorage, not IDB.
     clearCachedBriefLength(userId);
+    await wipeKeptCopies(userId);
+}
+
+/**
+ * The copies the replica check kept of rows it replaced live in a database of their own (see
+ * replicaCheckStore.ts for why), so they cannot join the transaction above. A failure here must not
+ * fail the sign-out: the check sweeps copies of accounts no longer on the device at its next run.
+ */
+async function wipeKeptCopies(userId: string): Promise<void> {
+    await wipeReplicaCheckData(userId).catch((err: unknown) => {
+        console.warn('[account] could not remove the copies kept by the sync check; the next check removes them', { userId, err });
+    });
 }
 
 type UserScopedStore = 'items' | 'routines' | 'people' | 'workContexts' | 'reviewInboxes' | 'itemBriefs' | 'claudeAsks';

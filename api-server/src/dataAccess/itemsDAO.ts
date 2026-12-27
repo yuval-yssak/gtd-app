@@ -12,7 +12,7 @@ import {
     withBriefStaleMark,
 } from '../lib/brief/briefStaleMarker.js';
 import type { ItemInterface } from '../types/entities.js';
-import AbstractDAO from './abstractDAO.js';
+import AbstractDAO, { REPLICA_VERSION_INDEX } from './abstractDAO.js';
 
 class ItemsDAO extends AbstractDAO<ItemInterface> {
     override COLLECTION_NAME = 'items';
@@ -24,7 +24,7 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
             { key: { user: 1, status: 1 } },
             { key: { user: 1, expectedBy: 1 } },
             { key: { user: 1, timeStart: 1 } },
-            { key: { user: 1, updatedTs: 1 } }, // used by sync: pull all items changed since last device sync
+            { key: REPLICA_VERSION_INDEX }, // the replica check's fingerprint, answered from the index alone
             // Priority-order mint: `topRankForUser` reads the user's lowest `rank` (`sort: { rank: 1 }`,
             // a binary sort — the keys' own order). Non-unique, so it cannot fail boot on existing data.
             { key: { user: 1, rank: 1 } },

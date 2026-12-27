@@ -77,6 +77,31 @@ test.describe('the app survives Safari dropping its IndexedDB connection', () =>
         });
     });
 
+    // The same loss met by the real control: the click's handler writes, then re-reads the list.
+    // Loss and click share one page task, so no read can reopen the connection in between.
+    test("clicking a row's complete control as the connection is lost takes the row off the list at once", async ({ browser }) => {
+        await withOneLoggedInDevice(browser, `idb-loss-click-${uniqueStamp()}@example.com`, async (page) => {
+            const item = await gtd.clarifyToNextAction(page, await gtd.collect(page, 'Clicked done after the loss'));
+            await gtd.flush(page);
+            await page.goto(`${CLIENT_URL}/next-actions`);
+            const row = page.getByTestId('nextActionItemRow').filter({ hasText: 'Clicked done after the loss' });
+            await expect(row).toBeVisible();
+            // The account holds this one next action, so its complete control is the only one on the page.
+            await expect(page.getByTestId('nextActionItemDoneButton')).toHaveCount(1);
+
+            await evaluateWithHarness(page, () => {
+                (window as unknown as { __gtd: { simulateConnectionLoss(): void } }).__gtd.simulateConnectionLoss();
+                document.querySelector<HTMLElement>('[data-testid="nextActionItemDoneButton"]')?.click();
+            });
+
+            // No reload: the list the user is looking at must drop the row.
+            await expect(row).toHaveCount(0);
+            await expect(page.getByTestId('pageErrorBoundary')).toHaveCount(0);
+            await expect.poll(async () => (await gtd.getItem(page, item._id))?.status).toBe('done');
+            await expect.poll(async () => (await gtd.queuedOps(page)).length, 'the completion must be pushed').toBe(0);
+        });
+    });
+
     test('moving between pages after the connection is lost shows the lists, not the error page', async ({ browser }) => {
         await withOneLoggedInDevice(browser, `idb-loss-nav-${uniqueStamp()}@example.com`, async (page) => {
             await page.goto(`${CLIENT_URL}/inbox`);

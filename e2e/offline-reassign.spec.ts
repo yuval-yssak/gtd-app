@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import { resetServerForEmails, withTwoAccountsOnOneDevice } from './helpers/context';
 import { gtd } from './helpers/gtd';
 import { uniqueStamp } from './helpers/uniqueStamp';
@@ -7,6 +7,25 @@ import { uniqueStamp } from './helpers/uniqueStamp';
 // offline sync queue (both need server round-trips that can't be replayed later). These tests lock
 // in the graceful-block behavior: offline users get a disabled control + explanation up front, or
 // a specific "You're offline" notice on a save-time attempt — never a doomed request.
+
+/** The accounts the app has cached on the device — what the account switcher lists when the server cannot be asked. */
+function accountIdsInIndexedDB(page: Page): Promise<string[]> {
+    return page.evaluate(
+        () =>
+            new Promise<string[]>((resolve, reject) => {
+                const open = indexedDB.open('gtd-app');
+                open.onerror = () => reject(open.error);
+                open.onsuccess = () => {
+                    const keys = open.result.transaction('accounts', 'readonly').objectStore('accounts').getAllKeys();
+                    keys.onerror = () => reject(keys.error);
+                    keys.onsuccess = () => {
+                        open.result.close();
+                        resolve(keys.result.map(String));
+                    };
+                };
+            }),
+    );
+}
 
 test.describe('offline account actions — graceful block', () => {
     test('item editor: owner change picked online but saved offline shows the offline notice and moves nothing', async ({ browser }) => {
@@ -123,6 +142,9 @@ test.describe('offline account actions — graceful block', () => {
             await page.goto('/inbox');
             await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
             await deviceSessions;
+            // The response is not the cache: the mirror into IndexedDB happens after it, and the
+            // switcher lists what IndexedDB holds. Offline before that write, the secondary row is absent.
+            await expect.poll(() => accountIdsInIndexedDB(page)).toContain(secondary.userId);
 
             await page.context().setOffline(true);
             const trigger = page.getByTestId('accountSwitcherTrigger').locator('visible=true').first();

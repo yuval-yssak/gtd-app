@@ -23,6 +23,11 @@ export type ButtonProps = Omit<ComponentProps<'button'>, 'className'> &
         className?: string | undefined;
         /** Shows a spinner in place of the start icon and disables the button. */
         loading?: boolean | undefined;
+        /**
+         * Keeps a disabled button focusable (`aria-disabled` instead of the native attribute). For a
+         * button that disables itself while its own action runs: keyboard focus stays on it.
+         */
+        focusableWhenDisabled?: boolean | undefined;
     };
 
 /** A native `<button>`. For navigation that should look like a button, use `ButtonLink`. */

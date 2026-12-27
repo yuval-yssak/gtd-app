@@ -2,6 +2,7 @@ import dayjs from 'dayjs';
 import { IDBFactory } from 'fake-indexeddb';
 import type { IDBPDatabase, IDBPTransaction } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { resetAccountChoicesForTests, whilePivoting } from '../db/activeAccountChoice';
 import { openAppDB } from '../db/indexedDB';
 import {
     commitLocalChange,
@@ -9,6 +10,7 @@ import {
     deletesAlreadyDone,
     hasLandedBefore,
     type OpToQueue,
+    opsAlreadyDone,
     planQueueWrites,
     rowCreated,
     rowRemoved,
@@ -107,6 +109,17 @@ describe('commitLocalChanges — the row and its op land together', () => {
         expect(await db.get('items', 'a')).toBeUndefined();
         expect(await queuedOps()).toEqual([expect.objectContaining({ opType: 'delete', entityId: 'a', userId: OTHER_USER_ID, snapshot: null })]);
         expect(isAwaitingDeleteEcho(entityKey('item', 'a'))).toBe(true);
+    });
+
+    // A sync pass moves the active pointer to each account it syncs; the user is still on their own.
+    it('a removal that names no owner is queued under the account the user is on, not the one a pass is syncing', async () => {
+        onTestFinished(resetAccountChoicesForTests);
+        await db.put('accounts', { id: OTHER_USER_ID, email: 'b@example.com', name: 'B', image: null, provider: 'google', addedAt: 2 });
+        await db.put('activeAccount', { userId: OTHER_USER_ID }, 'active');
+
+        await whilePivoting(USER_ID, () => commitLocalChange(db, rowRemoved('person', 'p1')));
+
+        expect((await queuedOps()).map((op) => op.userId)).toEqual([USER_ID]);
     });
 
     it('a removal that names no owner is queued under the active account', async () => {
@@ -388,6 +401,25 @@ describe('a write run a second time — what it finds of its first run', () => {
         expect(deletesAlreadyDone([{ ...item('a'), opType: 'delete' }], found)).toEqual([]);
     });
 
+    it('the same write’s earlier ops for that entity are done with it: run again, an update would bring the removed row back', () => {
+        const [update, removal, other] = [
+            { ...item('a'), opType: 'update' },
+            { ...item('a'), opType: 'delete' },
+            { ...item('b'), opType: 'update' },
+        ] as const;
+
+        expect(opsAlreadyDone([update, other, removal], { stored: [], missingRows: [entityKey('item', 'a')] })).toEqual([update, removal]);
+    });
+
+    it('an op for the entity AFTER the delete is still to be done', () => {
+        const [removal, later] = [
+            { ...item('a'), opType: 'delete' },
+            { ...item('a'), opType: 'update' },
+        ] as const;
+
+        expect(opsAlreadyDone([removal, later], { stored: [], missingRows: [entityKey('item', 'a')] })).toEqual([removal]);
+    });
+
     it('a delete that follows a create of the same write is still to be done: the two cancel out again', () => {
         const ops = [
             { ...item('a'), opType: 'create' },
@@ -548,6 +580,16 @@ describe('commitLocalChanges — after Safari dropped the IndexedDB connection',
 
         expect(await queuedKinds()).toEqual(['delete:item:a']);
         expect(isAwaitingDeleteEcho(entityKey('item', 'a'))).toBe(true);
+    });
+
+    it('an edit and a removal in one write, landed over an unsent create, do not bring the row back when run again', async () => {
+        await commitLocalChange(db, rowCreated('item', makeItem('a')));
+        const healing = await healingDB(hidingItsFirstCommit(await openAppDB()));
+
+        await commitLocalChanges(healing, [rowUpdated('item', makeItem('a', 'Edited')), rowRemoved('item', 'a', USER_ID)]);
+
+        expect(await db.get('items', 'a')).toBeUndefined();
+        expect(await queuedOps()).toEqual([]);
     });
 
     it('a removal that landed by annihilating an unsent create queues no delete when it is run again', async () => {

@@ -54,6 +54,9 @@ const READ_ONLY_DAO_METHODS = new Set([
     'aggregateSequence',
     'countDocuments',
     'findByOwnerAndId',
+    'findByOwnerAndIds',
+    'findVersionsByOwner',
+    'versionsCursor',
     'findSingleLengthModelBriefIds',
 ]);
 /** Writes on a raw Mongo collection that no DAO method of the same name wraps. */

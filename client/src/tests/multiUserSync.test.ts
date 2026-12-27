@@ -713,6 +713,20 @@ describe('syncAllLoggedInUsers', () => {
         expect(vi.mocked(fetchSyncOps)).toHaveBeenCalledTimes(1);
     });
 
+    // Another tab's pass has the shared pointer on user-b and recorded that the user is on user-a.
+    // This tab's pass must not take user-b for its starting account and leave the device there.
+    it('a pass started while another tab has the pointer pivoted hands the device back to the user’s account', async () => {
+        await seedAccount(db, 'user-a', 'a@example.com');
+        await seedAccount(db, 'user-b', 'b@example.com');
+        await db.put('activeAccount', { userId: 'user-b' }, 'active');
+        await db.put('activeAccount', { userId: 'user-a', toUserId: 'user-b' }, 'beforePivot');
+
+        await syncSingleUser(db, 'user-b');
+
+        expect((await db.get('activeAccount', 'active'))?.userId).toBe('user-a');
+        expect(vi.mocked(authClient.multiSession.setActive).mock.calls.at(-1)).toEqual([{ sessionToken: 'token-a' }]);
+    });
+
     it('syncSingleUser: pivots the cookie, pulls for that user, restores prior active session', async () => {
         await seedAccount(db, 'user-a', 'a@example.com');
         await seedAccount(db, 'user-b', 'b@example.com');

@@ -1,6 +1,9 @@
 import type { Page } from '@playwright/test';
 import type { NextActionFilters } from '../../client/src/db/itemHelpers';
 import type { CalendarMeta, NextActionMeta, ReorderRequest, SomedayMaybeMeta, WaitingForMeta } from '../../client/src/db/itemMutations';
+import type { ReplacedRow } from '../../client/src/db/replicaCheckStore';
+import type { EntityStoreName } from '../../client/src/lib/entityStores';
+import type { ReplicaCheckStatus } from '../../client/src/lib/replicaCheckStatus';
 import type {
     StoredDeviceMeta,
     StoredItem,
@@ -356,6 +359,33 @@ const gtdImpl = {
     /** Shrinks the ops per /sync/pull page (default PULL_PAGE_SIZE) — see devTools `setPullPageSize`. */
     setPullPageSize: (page: Page, size: number): Promise<void> =>
         page.evaluate((pageSize) => (window as unknown as { __gtd: { setPullPageSize(size: number): void } }).__gtd.setPullPageSize(pageSize), size),
+
+    // ── Replica check (client/src/db/verifyReplica.ts) ───────────────────────
+    /** Pulls and checks every account now, as Settings → "Check sync now" does; resolves with each account's status. */
+    checkSync: (page: Page): Promise<Record<string, ReplicaCheckStatus>> =>
+        page.evaluate(() => (window as unknown as { __gtd: { checkSync(): Promise<Record<string, ReplicaCheckStatus>> } }).__gtd.checkSync()),
+
+    /** Shrinks the wait between the check's two looks (default 8s) and before a pending check looks again. */
+    setReplicaCheckTimings: (page: Page, timings: { settleMs?: number; pendingRetryMs?: number }): Promise<void> =>
+        page.evaluate(
+            (t) =>
+                (
+                    window as unknown as { __gtd: { setReplicaCheckTimings(t: { settleMs?: number; pendingRetryMs?: number }): void } }
+                ).__gtd.setReplicaCheckTimings(t),
+            timings,
+        ),
+
+    /** Writes (or, with `null`, removes) a row with NO op — a device that differs from the server, as a sync bug leaves it. */
+    corruptRow: (page: Page, store: EntityStoreName, entityId: string, row: object | null): Promise<void> =>
+        page.evaluate(
+            ([s, id, r]) =>
+                (window as unknown as { __gtd: { corruptRow(s: EntityStoreName, id: string, r: object | null): Promise<void> } }).__gtd.corruptRow(s, id, r),
+            [store, entityId, row] as const,
+        ),
+
+    /** The copies the check kept of rows it replaced, for the active account. */
+    replacedRows: (page: Page): Promise<ReplacedRow[]> =>
+        page.evaluate(() => (window as unknown as { __gtd: { replacedRows(): Promise<ReplacedRow[]> } }).__gtd.replacedRows()),
 
     /** Shrinks how long the page must be backgrounded before its data counts as unverified (default 5 min). */
     setLongAwayMs: (page: Page, ms: number): Promise<void> =>

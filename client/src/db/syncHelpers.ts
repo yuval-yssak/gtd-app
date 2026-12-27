@@ -32,11 +32,12 @@ import { getActiveAccount, getIntendedActiveAccount, isAccountOnDevice } from '.
 import { mergeServerOwnedCalendarFields } from './calendarLinkMerge';
 import { hasWebLocks, SYNC_APPLY_LOCK, SYNC_FLUSH_LOCK, withCrossContextLock } from './crossContextLock';
 import { getOrCreateDeviceId, getSyncCursor, setSyncCursor } from './deviceId';
+import { announcePullCompleted } from './pullCompleted';
 import { markPushAttempted, queuedOpIds } from './pushAttempts';
 import { mergeServerOwnedRank } from './rankMerge';
 import { confirmDelete, entityKey, isAwaitingDeleteEcho, rememberPushedDeletes } from './unconfirmedDeletes';
 
-function remapUser<T extends Record<string, unknown>>(doc: T & { user: string }) {
+export function remapUser<T extends Record<string, unknown>>(doc: T & { user: string }) {
     const { user, ...rest } = doc;
     return { ...rest, userId: user } as Omit<T, 'user'> & { userId: string };
 }
@@ -400,9 +401,9 @@ async function runBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<voi
     // And for claudeAsks — servers predating "Ask Claude" omit it.
     const mappedClaudeAsks = (claudeAsks ?? []).map((doc) => remapUser(doc) as unknown as StoredClaudeAsk);
 
-    await withCrossContextLock(SYNC_APPLY_LOCK, async () => {
+    const outcome = await withCrossContextLock(SYNC_APPLY_LOCK, async () => {
         if (await isRemovedFromDevice(db, userId)) {
-            return;
+            return 'accountRemoved';
         }
         const itemsTx = db.transaction('items', 'readwrite');
         // tx.done belongs in the Promise.all — awaited separately after the puts it would miss writes still pending.
@@ -434,7 +435,12 @@ async function runBootstrap(db: IDBPDatabase<MyDB>, userId: string): Promise<voi
         // fires — the legacy MAX_OP_ID sentinel would skip that ms, the exact loss the holdback closes.
         await setSyncCursor(db, userId, serverTs, serverId ?? '');
         markVerifiedWithNetwork(userId);
+        return 'stored';
     });
+    // Outside the apply lock: what listens (the replica check) takes that lock itself.
+    if (outcome === 'stored') {
+        announcePullCompleted(db, userId);
+    }
 }
 
 // Operations that depend on the active session (sync passes, bootstraps, pushes for another account)
@@ -601,7 +607,7 @@ async function doPull(db: IDBPDatabase<MyDB>, userId: string): Promise<void> {
         forgetNetworkVerificationFor(userId);
         throw err;
     });
-    recordPullOutcome(userId, outcome);
+    recordPullOutcome(db, userId, outcome);
 }
 
 /**
@@ -672,9 +678,10 @@ async function reasonNotToRequestNextPage(db: IDBPDatabase<MyDB>, userId: string
     return stored.ts === requestedFrom.ts && stored.id === requestedFrom.id ? 'cursorStalled' : undefined;
 }
 
-function recordPullOutcome(userId: string, outcome: PullOutcome): void {
+function recordPullOutcome(db: IDBPDatabase<MyDB>, userId: string, outcome: PullOutcome): void {
     if (outcome === 'complete') {
         markVerifiedWithNetwork(userId);
+        announcePullCompleted(db, userId);
         return;
     }
     if (outcome !== 'accountRemoved') {

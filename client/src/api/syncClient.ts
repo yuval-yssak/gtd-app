@@ -2,12 +2,17 @@ import { API_SERVER } from '../constants/globals';
 import type { EntityType, OpType, SyncOperation } from '../types/MyDB';
 import { BootstrapRequiredError } from './bootstrapRequiredError';
 import { fetchWithHeadersDeadline } from './deadlineSignal';
+import { HttpStatusError } from './httpStatusError';
+import { ReplicaCheckUnsupportedError } from './replicaCheckUnsupportedError';
 import { parseRestampedRows, type RestampedRow } from './restampedRows';
 import { SessionUserMismatchError } from './sessionUserMismatchError';
 import { SyncAuthError } from './syncAuthError';
 import { PUSH_TIMEOUT_MS } from './syncPushLimits';
 
 export { BootstrapRequiredError } from './bootstrapRequiredError';
+export { HttpStatusError } from './httpStatusError';
+export { ReplicaCheckUnsupportedError } from './replicaCheckUnsupportedError';
+export { REPLICA_BUCKETS_PER_REQUEST, REPLICA_REPORT_ROWS_MAX, REPLICA_ROWS_PER_REQUEST } from './replicaLimits';
 export { SessionUserMismatchError } from './sessionUserMismatchError';
 export { SyncAuthError } from './syncAuthError';
 export { PUSH_BATCH_MAX, PUSH_TIMEOUT_MS } from './syncPushLimits';
@@ -95,7 +100,7 @@ function throwForStatus(res: Response, context: string): never {
     if (res.status === 401) {
         throw new SyncAuthError(context);
     }
-    throw new Error(`${context} ${res.status}`);
+    throw new HttpStatusError(context, res.status);
 }
 
 /**
@@ -290,4 +295,111 @@ export async function registerPushEndpoint(deviceId: string, subscription: PushS
         STATUS_PROBE_TIMEOUT_MS,
     );
     if (!res.ok) throwForStatus(res, 'POST /push/subscribe');
+}
+
+// ── Replica check ─────────────────────────────────────────────────────────────
+// The four requests of db/verifyReplica.ts. Like a pull they name their account, so they need no
+// session pivot. A 404 is a server without the routes (`ReplicaCheckUnsupportedError`).
+
+/** The device and the account one replica-check request is made for. */
+export interface ReplicaCheckAccount {
+    deviceId: string;
+    expectUserId: string;
+}
+
+/** `(type, id, updatedTs)` — one row as the fingerprint sees it. */
+export interface ReplicaVersion {
+    entityType: string;
+    entityId: string;
+    version: string;
+}
+
+export interface ReplicaDigestAnswer {
+    /** Bucket index → hash, over the rows of `types`. */
+    buckets: Record<string, string>;
+    digest: string;
+    rowCount: number;
+    /** The entity types the server covered: those asked for that it knows. */
+    types: string[];
+    /** The server found `localDigest` equal to its own, and recorded the device as verified. */
+    matched: boolean;
+}
+
+export interface ReplicaRowRef {
+    entityType: EntityType;
+    entityId: string;
+}
+
+export interface ReplicaRowsAnswer {
+    /** `updatedTs` is typed loosely on purpose: wire data, compared as a version and never trusted as a string. */
+    rows: { entityType: EntityType; row: Record<string, unknown> & { _id: string; user: string; updatedTs?: unknown } }[];
+    /** Asked for and not on the server. */
+    absent: ReplicaRowRef[];
+}
+
+/** One row of a drift report: ids and versions, never content. */
+export interface ReplicaDriftRow extends ReplicaRowRef {
+    kind: 'stale' | 'ahead' | 'missing' | 'extra';
+    localVersion?: string;
+    serverVersion?: string;
+    result: 'repaired' | 'unsentOp' | 'changedMeanwhile' | 'backupFailed' | 'notSticking' | 'failed';
+}
+
+export interface ReplicaCheckReport {
+    /** `blocked`: the device cannot be checked — its queue of unsent changes has not drained for a day. */
+    outcome: 'matched' | 'healed' | 'unresolved' | 'blocked';
+    rows: ReplicaDriftRow[];
+    rowsOmitted: number;
+    /** Rows that differed at the last look but were still moving; with any, `healed` is not a full match. */
+    rowsNotCompared?: number;
+    /** With `blocked`: ISO datetime of the oldest change the device has not been able to send. */
+    oldestUnsentAt?: string;
+}
+
+function replicaRequestInit(deviceId: string, body?: object): RequestInit {
+    const headers = { [DEVICE_ID_HEADER]: deviceId, ...(body ? { 'Content-Type': 'application/json' } : {}) };
+    return { credentials: 'include', headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) };
+}
+
+/** Sends one replica-check request and returns its JSON answer, or throws the typed error for the refusal. */
+async function requestReplicaCheck<T>(route: string, url: string, init: RequestInit): Promise<T> {
+    const res = await fetchIdempotent({ route, url, init }, PULL_TIMEOUT_MS);
+    if (res.status === 404) {
+        throw new ReplicaCheckUnsupportedError(route);
+    }
+    throwIfSessionUserMismatch(res, route);
+    if (!res.ok) throwForStatus(res, route);
+    return res.json() as Promise<T>;
+}
+
+const postReplicaCheck = <T>(path: string, { deviceId, expectUserId }: ReplicaCheckAccount, body: object) =>
+    requestReplicaCheck<T>(`POST ${path}`, `${API_SERVER}${path}`, replicaRequestInit(deviceId, { expectUserId, ...body }));
+
+/**
+ * The server's fingerprint of the account. `localDigest` is the device's own: when the two are
+ * equal the server records the device as verified, so a clean check is this one request.
+ */
+export function fetchReplicaDigest(account: ReplicaCheckAccount, request: { types: readonly string[]; localDigest: string }): Promise<ReplicaDigestAnswer> {
+    const params = new URLSearchParams({ ...account, types: request.types.join(','), localDigest: request.localDigest });
+    return requestReplicaCheck('GET /sync/digest', `${API_SERVER}/sync/digest?${params}`, replicaRequestInit(account.deviceId));
+}
+
+/** Id and version of the server's rows in `buckets` — at most `REPLICA_BUCKETS_PER_REQUEST` of them. */
+export async function fetchReplicaVersions(
+    account: ReplicaCheckAccount,
+    request: { types: readonly string[]; buckets: readonly number[] },
+): Promise<ReplicaVersion[]> {
+    const answer = await postReplicaCheck<{ rows: ReplicaVersion[] }>('/sync/digest/rows', account, request);
+    return answer.rows;
+}
+
+/** The server's current rows behind `refs` — at most `REPLICA_ROWS_PER_REQUEST` of them. */
+export function fetchReplicaRows(account: ReplicaCheckAccount, refs: readonly ReplicaRowRef[]): Promise<ReplicaRowsAnswer> {
+    return postReplicaCheck('/sync/rows', account, { refs });
+}
+
+/** Tells the server what the check found and repaired. `appVersion` is this bundle's commit hash. */
+export async function reportReplicaCheck(account: ReplicaCheckAccount, report: ReplicaCheckReport): Promise<void> {
+    // `deviceId` also in the body (the header is for routing logs): the server finds the device's row by it.
+    await postReplicaCheck('/sync/digest/report', account, { deviceId: account.deviceId, ...report, appVersion: __COMMIT_HASH__ });
 }

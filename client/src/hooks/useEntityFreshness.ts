@@ -1,7 +1,7 @@
 import type { IDBPDatabase } from 'idb';
 import { use, useDeferredValue, useSyncExternalStore } from 'react';
 import { type EntityRef, hasPendingChanges } from '../db/pendingChanges';
-import { entityFreshness, type Freshness, isVerifiedWithNetwork, subscribeToSyncFreshness, syncFreshnessVersion } from '../lib/syncFreshness';
+import { entityFreshness, type Freshness, isReplicaVerified, subscribeToSyncFreshness, syncFreshnessVersion } from '../lib/syncFreshness';
 import type { MyDB } from '../types/MyDB';
 
 /** The synced entity a page shows, and the account that owns it. */
@@ -27,9 +27,10 @@ function readHasPendingChanges(db: IDBPDatabase<MyDB>, entity: EntityRef, versio
 }
 
 /**
- * Whether the entity on screen is known to match the server: `current`, `unverified` (no pull has
- * landed since the page loaded, the network came back or the app returned from a long background)
- * or `unsynced` (a local change still waits to be pushed). Suspends once on mount for the local
+ * Whether the entity on screen is known to match the server: `current` (a pull landed AND the
+ * replica check found the account's rows equal to the server's), `unverified` (no pull has landed
+ * since the page loaded, the network came back or the app returned from a long background — or the
+ * check has not matched yet) or `unsynced` (a local change still waits to be pushed). Suspends once on mount for the local
  * queue read.
  */
 export function useEntityFreshness(db: IDBPDatabase<MyDB>, entity: OwnedEntityRef): Freshness {
@@ -38,7 +39,7 @@ export function useEntityFreshness(db: IDBPDatabase<MyDB>, entity: OwnedEntityRe
     // dropping to the Suspense fallback on every queue change.
     const deferredVersion = useDeferredValue(version);
     const hasPendingLocalChanges = use(readHasPendingChanges(db, entity, deferredVersion));
-    return entityFreshness({ isOwnerVerified: isVerifiedWithNetwork(entity.userId), hasPendingLocalChanges });
+    return entityFreshness({ isOwnerVerified: isReplicaVerified(entity.userId), hasPendingLocalChanges });
 }
 
 /** Test-only — versions restart per test, so a cached read would answer the next test's question. */

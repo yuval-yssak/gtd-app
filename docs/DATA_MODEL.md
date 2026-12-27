@@ -175,7 +175,25 @@ Each device registers itself in `DeviceSyncStateInterface` with a stable UUID ge
 - `lastSyncedTs` — the most recent operation this device has pulled
 - `lastSeenTs` — the most recent bootstrap, pull or push from this device ("Last seen" in Connected devices). A row is reaped only when both `lastSeenTs` and `lastSyncedTs` are older than `STALE_DEVICE_DAYS`
 
+- `lastVerifiedTs` — the last time the device's rows equalled the server's: its replica check matched (`GET /sync/digest` with an equal `localDigest`), or reported `matched` / `healed`. "Last verified" in Connected devices
+- `rowsRepaired` / `lastRepairTs` — rows the device's checks have repaired, in total, and when last
+- `lastCheckReportTs` / `firstCheckReportTs` — the device's last and first replica-check report. Drift from a device that has never matched (`lastVerifiedTs` absent) is expected for 7 days from `firstCheckReportTs` (see below)
+- `lastDriftLogTs` / `driftReportsNotLogged` — the flood limit on the drift log: one logged report a minute per device; the reports in between are answered, their repairs counted, and this counter says how many went unlogged (the next logged line carries it and resets it)
+- `lastNotStickingLogTs` — as `lastDriftLogTs`, for a report holding a `notSticking` row (the same row repaired three times in 24 hours and left). Those reports have their own line a minute, so one is never lost behind an ordinary report logged a moment earlier
+- `lastBlockedReportTs` — the device last said it cannot be checked (its queue of unsent changes has not drained for a day); logged once a day
+
 **Purge rule**: operations older than `min(lastSyncedTs)` across all of a user's devices can be safely deleted. This prevents unbounded log growth while guaranteeing every device can always catch up.
+
+### The replica check (verify and heal)
+
+The operations log proves a device *received* every change, not that it *holds* what the server holds. The replica check proves the second: a fingerprint over `(entity type, id, updatedTs)` of every row of an account, computed the same way on both sides (256 buckets by a hash of the id; SHA-256 per bucket, truncated to 16 hex characters; a digest over the bucket hashes). A device runs it after a complete pull with an empty queue — once per app start, then hourly, and from Settings → "Check sync now" — in window contexts only, one at a time per browser (a Web Lock).
+
+- **Equal fingerprints**: verified. The freshness badge's "verified" now means this, not "a pull finished".
+- **Different**: the device lists the differing rows, waits 8 seconds (longer than the pull cursor's 5-second holdback, so anything in flight has become pullable), pulls, and looks again. Only a row that differs the same way in both looks, has no queued op, and still is the row the check looked at — re-read inside the repair's own transaction, together with the queue — is replaced by the server's row (or removed when the server has none). The replaced local row is first copied to a separate IndexedDB database (`gtd-replica-check`), kept 30 days, included in the recovery export and wiped with the account; if the copy cannot be written, the row is not repaired.
+- **What it cannot see**: two versions of a row with the same `updatedTs` and different content (two devices writing in the same millisecond; the two unstamped server writes named in `docs/plans/sync-convergence.md`), and the server-only fields (`api-server/src/lib/serverOnlyFields.ts`), which are not compared by design.
+- **After the repairs** the device looks once more. What still differs counts as unresolved only if it is a row this check confirmed, at the server version it confirmed, with nothing unsent; anything else that differs by then (an edit typed meanwhile, another device's write) is a change in flight. The check then ends `repaired` but claims no match — the badge stays unverified, the server does not stamp `lastVerifiedTs` (`rowsNotCompared` on the report) and the device looks again in a minute.
+- **Expected drift**: a device that has never matched may repair rows — drift from before the check existed, including the two boot migrations that record no op. Until its first match, and for at most 7 days from its first report, the server logs its reports as information. After a match, or after those 7 days, a report with differences is an error: something made a level device differ, or a device cannot get level.
+- **A device that cannot be checked**: the check never runs on an account with unsent changes. When the oldest of them is a day old and the server has refused the queue (a 4xx other than 401; not offline, not a 5xx, not a dead session) it says so — to the user in Settings, and to the server (`outcome: 'blocked'`), which logs an error once a day per device.
 
 ### Client-side sync queue (IndexedDB)
 
@@ -572,6 +590,15 @@ interface DeviceSyncStateInterface {
     timezone?: string;  // IANA zone reported on bootstrap/pull; drives server-side routine dates
     timezoneReportedTs?: string;
     appVersion?: string; // commit hash of the client build last reported on bootstrap/pull
+    lastVerifiedTs?: string;    // replica check: last time the device's fingerprint equalled the server's
+    lastCheckReportTs?: string; // replica check: last match or report
+    firstCheckReportTs?: string; // replica check: first report; starts the 7 days in which a never-matched device's drift is expected
+    lastDriftLogTs?: string;    // replica check: last drift report that was logged (one a minute per device)
+    lastNotStickingLogTs?: string; // replica check: last LOGGED report holding a notSticking row (its own line a minute)
+    driftReportsNotLogged?: number; // replica check: reports since then that were counted instead of logged
+    lastBlockedReportTs?: string;   // replica check: last "cannot be checked, queue not draining" log (one a day)
+    rowsRepaired?: number;      // replica check: rows repaired on the device, in total
+    lastRepairTs?: string;      // replica check: last report that repaired a row
 }
 ```
 

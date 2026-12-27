@@ -89,3 +89,25 @@ export const AllOnSameBuild: Story = {
         await expect(canvas.queryByTestId('differentBuildChip')).toBeNull();
     },
 };
+
+/**
+ * The replica check's line per device: one that matched the server recently, one that has had rows
+ * repaired, and one that has never been verified (it runs a build from before the check).
+ */
+export const Verification: Story = {
+    beforeEach: stubConnectedDevices({
+        totalOps: 4,
+        devices: [
+            makeDevice({ deviceId: 'matched', autoLabel: 'Chrome on macOS', lastVerifiedTs: dayjs().subtract(20, 'minute').toISOString(), rowsRepaired: 0 }),
+            makeDevice({ deviceId: 'repaired', name: 'iPhone', lastVerifiedTs: dayjs().subtract(2, 'day').toISOString(), rowsRepaired: 14 }),
+            makeDevice({ deviceId: 'never', autoLabel: 'Safari on iOS', rowsRepaired: 0 }),
+        ],
+    }),
+    play: async ({ canvasElement }) => {
+        const canvas = within(canvasElement);
+        await waitFor(async () => expect(await canvas.findAllByTestId('deviceVerification')).toHaveLength(3));
+        await expect(canvas.getByText('Last verified 20 minutes ago')).toBeVisible();
+        await expect(canvas.getByText('Last verified 2 days ago · 14 entries corrected')).toBeVisible();
+        await expect(canvas.getByText('Not verified yet')).toBeVisible();
+    },
+};

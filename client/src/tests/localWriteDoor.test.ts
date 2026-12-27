@@ -43,7 +43,14 @@ const WRITERS_BESIDE_THE_DOOR: Record<string, DoorException> = {
     'db/pushAttempts.ts': { writes: 1, why: 'marks queue rows as carried by a push, before the request is sent; changes no row and queues nothing' },
     'db/accountHelpers.ts': { writes: 1, why: 'wipeUserData: an account leaving the device takes its rows and queue with it' },
     'db/syncRecoveryActions.ts': { writes: 1, why: 'recovery discards the queue and the rows of its never-pushed creates, in one transaction' },
-    'db/devTools.ts': { writes: 1, why: 'dev-only: seeds a brief as if the server had written it' },
+    'db/devTools.ts': {
+        writes: 3,
+        why: 'dev-only: seeds a brief as if the server had written it; corruptRow damages a row on purpose, for the replica check to repair',
+    },
+    'db/verifyReplica.ts': {
+        writes: 1,
+        why: "the replica check: one transaction that replaces a row with the server's — server state coming in — only after reading, inside it, that the row has no queued op and is unchanged",
+    },
 };
 
 function productionSourceFiles(): string[] {

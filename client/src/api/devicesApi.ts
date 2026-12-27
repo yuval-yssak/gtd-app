@@ -11,6 +11,10 @@ export interface ConnectedDevice {
     appVersion?: string;
     lastSeenTs: string;
     lastSyncedTs: string;
+    /** When the device's rows last equalled the server's (the replica check). Absent until one matched. */
+    lastVerifiedTs?: string;
+    /** Rows the replica check has repaired on the device. Absent from a server that predates the check. */
+    rowsRepaired?: number;
     /** Operations recorded after this device's pull cursor — what it would have to catch up on. */
     opsBehind: number;
     /** True when this device's cursor IS the purge floor — it's holding back op-log cleanup. */

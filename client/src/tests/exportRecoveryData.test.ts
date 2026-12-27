@@ -4,7 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('#api/syncClient', async () => await import('../api/syncClient.mock.ts'));
 
 import dayjs from 'dayjs';
-import { buildLocalSnapshotExportFile, buildPendingOpsExportFile, downloadRecoveryExports, RAW_JSON_SEPARATOR } from '../db/exportRecoveryData';
+import {
+    buildLocalSnapshotExportFile,
+    buildPendingOpsExportFile,
+    buildReplacedRowsExportFile,
+    downloadRecoveryExports,
+    RAW_JSON_SEPARATOR,
+} from '../db/exportRecoveryData';
+import { keepReplacedRows, wipeReplicaCheckData } from '../db/replicaCheckStore';
 import type { MyDB, StoredItem, SyncOperation } from '../types/MyDB';
 import { openTestDB } from './openTestDB';
 
@@ -144,5 +151,78 @@ describe('downloadRecoveryExports', () => {
         // Every created object URL is revoked — no blob leaks.
         expect(createObjectURL).toHaveBeenCalledTimes(2);
         expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+    });
+});
+
+// What the replica check replaced is the one place an edit can survive that the server never got
+// (a repair on a device whose queue had lost it). The local snapshot must carry it.
+describe('buildLocalSnapshotExportFile — copies the replica check replaced', () => {
+    beforeEach(async () => {
+        await wipeReplicaCheckData();
+    });
+
+    it('includes the account’s kept copies, and no one else’s', async () => {
+        const kept = (userId: string, title: string) => ({
+            userId,
+            entityType: 'item',
+            entityId: 'item-x',
+            replacedAt: '2026-12-26T10:00:00.000Z',
+            reason: 'stale' as const,
+            row: { title },
+        });
+        await keepReplacedRows([kept('user-a', 'Text only this device had'), kept('user-b', 'Other account')]);
+
+        const { summary, payload } = parseExport((await buildLocalSnapshotExportFile(db, 'user-a')).content);
+
+        expect(summary).toContain('replacedBySyncCheck: 1');
+        const snapshot = payload as { replacedBySyncCheck: { row: { title: string } }[] };
+        expect(snapshot.replacedBySyncCheck.map((kept) => kept.row.title)).toEqual(['Text only this device had']);
+    });
+
+    it('is still produced when the kept copies cannot be read', async () => {
+        const open = indexedDB.open.bind(indexedDB);
+        vi.spyOn(indexedDB, 'open').mockImplementation((name, version) => {
+            if (name === 'gtd-replica-check') throw new DOMException('blocked', 'UnknownError');
+            return open(name, version);
+        });
+
+        const { summary } = parseExport((await buildLocalSnapshotExportFile(db, 'user-a')).content);
+
+        expect(summary).toContain('items: 1');
+        expect(summary).toContain('replacedBySyncCheck: 0');
+    });
+});
+
+// Settings → "Check sync now" offers what the check replaced as a file of its own: the server's
+// export cannot contain it (the server never had it), and nobody should need the recovery dialog.
+describe('buildReplacedRowsExportFile', () => {
+    const kept = (userId: string, title: string) => ({
+        userId,
+        entityType: 'item',
+        entityId: `item-of-${userId}`,
+        replacedAt: '2026-12-26T10:00:00.000Z',
+        reason: 'extra' as const,
+        row: { title },
+    });
+
+    beforeEach(async () => {
+        vi.restoreAllMocks();
+        await wipeReplicaCheckData();
+    });
+
+    it('holds the kept copies of the accounts named, whole, and says how many', async () => {
+        await keepReplacedRows([kept('user-a', 'Typed here, never sent'), kept('user-b', 'Second account'), kept('user-c', 'Not asked for')]);
+
+        const file = await buildReplacedRowsExportFile(['user-a', 'user-b']);
+
+        if (!file) throw new Error('expected a file');
+        const { summary, payload } = parseExport(file.content);
+        expect(summary).toContain('Entries replaced or removed by the sync check: 2');
+        expect((payload as { row: { title: string } }[]).map((copy) => copy.row.title)).toEqual(['Typed here, never sent', 'Second account']);
+        expect(file.filename).toMatch(/^done-replaced-by-sync-check-\d{4}-\d{2}-\d{2}\.txt$/);
+    });
+
+    it('is no file at all when nothing was replaced', async () => {
+        expect(await buildReplacedRowsExportFile(['user-a'])).toBeNull();
     });
 });

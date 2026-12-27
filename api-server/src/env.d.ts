@@ -24,6 +24,8 @@ declare namespace NodeJS {
         CALENDAR_AUTH_GRACE_MS?: string;
         /** Test-only override for the /sync pull/bootstrap cursor holdback window (seconds). */
         SYNC_CURSOR_HOLDBACK_SECONDS?: string;
+        /** TEST-ONLY: replays one run of tests/syncConvergence.healing.test.ts (the seed a failing run printed). */
+        SYNC_CONVERGENCE_SEED?: string;
         /** Set by vitest in each worker process; namespaces that worker's test databases (mainLoader.namespaceTestDB). */
         VITEST_POOL_ID?: string;
         /** Set by src/tests/setup.ts per test file; namespaces that file's test databases (mainLoader.namespaceTestDB). */

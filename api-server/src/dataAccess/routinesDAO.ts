@@ -1,6 +1,6 @@
 import type { MongoClient } from 'mongodb';
 import type { RoutineInterface } from '../types/entities.js';
-import AbstractDAO from './abstractDAO.js';
+import AbstractDAO, { REPLICA_VERSION_INDEX } from './abstractDAO.js';
 
 class RoutinesDAO extends AbstractDAO<RoutineInterface> {
     override COLLECTION_NAME = 'routines';
@@ -9,7 +9,7 @@ class RoutinesDAO extends AbstractDAO<RoutineInterface> {
         await super.init(client, dbName);
         await this._collection.createIndexes([
             { key: { user: 1 } },
-            { key: { user: 1, updatedTs: 1 } }, // used by sync: pull all routines changed since last device sync
+            { key: REPLICA_VERSION_INDEX }, // the replica check's fingerprint, answered from the index alone
         ]);
     }
 

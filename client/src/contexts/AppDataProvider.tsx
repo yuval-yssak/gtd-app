@@ -25,10 +25,12 @@ import { evaporateUserAndRecoverGated } from '../db/evaporateUser';
 import { reconcileActiveSessionCookie, syncAllLoggedInUsers, withAccountSession } from '../db/multiUserSync';
 import { registerPushSubscriptionIfPermitted } from '../db/pushSubscription';
 import { refreshAccountsFromServer } from '../db/refreshAccounts';
+import { onReplicaRepaired, startReplicaChecks } from '../db/replicaCheckRunner';
 import { areLiveChannelsUp, closeSseConnections, openSseConnections, reopenSseConnections } from '../db/sseClient';
 import { flushSyncQueue } from '../db/syncHelpers';
 import { recoverFromBootstrapRequired } from '../db/syncRecovery';
 import { syncThenSeedRoutines } from '../db/syncThenSeedRoutines';
+import { startUnsentSends } from '../db/unsentSends';
 import { refreshCalendarOptions } from '../hooks/useCalendarOptions';
 import { useConnectionSupervisor } from '../hooks/useConnectionSupervisor';
 import { useOnline } from '../hooks/useOnline';
@@ -590,6 +592,24 @@ export function AppDataProvider({ db, children }: PropsWithChildren<{ db: IDBPDa
     const refreshAccounts = useCallback(async () => {
         await refreshAccountsInternal();
     }, [refreshAccountsInternal]);
+    // The replica check (db/verifyReplica.ts) runs after complete pulls, in window contexts only —
+    // this is the registration; the Service Worker makes none. When a check replaces rows (in this
+    // tab or another), everything read from IndexedDB is re-read, as after a pull.
+    useEffect(() => {
+        const stopChecks = startReplicaChecks();
+        const stopListening = onReplicaRepaired(() => {
+            triggerAppResourceRefresh('all');
+            dispatchSyncIssuesRefresh();
+        });
+        return () => {
+            stopChecks();
+            stopListening();
+        };
+    }, []);
+
+    // The rule that an account with unsent changes always has a send scheduled (db/unsentSends.ts)
+    // holds while a page is open: this is where it is turned on. The Service Worker never does.
+    useEffect(() => startUnsentSends(db), [db]);
 
     // Pins the active Better Auth session to the active account for the duration of `task`, then
     // restores. Wraps calendar-integration mutations (see CalendarIntegrations.tsx) so they hit the

@@ -384,6 +384,149 @@ needs a test for it: a row another context restored after this device's delete w
 removed by the check (the server confirms it is absent), and a row deleted locally with the delete
 op still unsent is left alone.
 
+**The check itself, built 2026-12-26** (items 1 to 6):
+
+- *Protocol.* `GET /sync/digest` answers 256 bucket hashes, a digest over them, the row count and
+  the entity types the server serves; the device sends its own digest, and when the two are equal
+  the server stamps the device verified — a healthy check is **one request**. `POST
+  /sync/digest/rows` (≤ 64 buckets) lists `(type, id, updatedTs)`; `POST /sync/rows` (≤ 200 ids)
+  returns rows through `rowForDevice`; `POST /sync/digest/report` (≤ 200 rows) is the alarm. All
+  require `expectUserId` (400 / 412 as on pull) and none touches the pull cursor. Bucket = FNV-1a of
+  the id's UTF-16 code units folded to a byte; bucket hash = first 16 hex of SHA-256 over the sorted
+  `type\0id\0version` lines. Server and client implementations are separate files pinned by the same
+  literal fixtures (`replicaDigest.test.ts` in both packages).
+- *Index.* `(user, updatedTs, _id)` on the seven collections, replacing `(user, updatedTs)`. The
+  digest query is hinted and projected; `explain` shows `totalDocsExamined: 0` (asserted in
+  `tests/replicaRows.test.ts`, which fails with a `FETCH` stage on the two-key index). Size on Mongo
+  8.0, 20,000 rows: 1.2 MB per collection (≈ 61 bytes a row; 12.2 MB at 200,000) against 0.4 MB
+  before — for the 512 MB tier, an account would need millions of rows to matter. Built on existing
+  rows in 49 ms (20,000) / 226 ms (200,000) at boot, before the new revision serves; a no-op
+  afterwards. The old index is left in place by the code and can be dropped by hand.
+- *The check* (`client/src/db/verifyReplica.ts`). Not started while the account has queued ops.
+  Look 1 (local rows by the `userId` index → fingerprint → differing buckets → server versions);
+  wait 8 s; a fresh pull; look 2. A difference counts only when both looks show it with the same
+  server version **and** a byte-identical local row, and its entity has no queued op. The server's
+  rows are then fetched and each must still be the version the difference was confirmed against (or
+  still absent). Repairs run in chunks of 50 under the apply lock: copies first, then one
+  transaction over `syncOperations`, `accounts` and the stores, which re-reads the queue, the
+  account and every row before writing. The copies are written before the lock is taken (the
+  second database's open is bounded at 10 s), and a copy whose row was then not repaired is
+  deleted. A third look decides the outcome; there is never a second round of repairs in one
+  check. That look counts as unresolved only a row this check confirmed, at the same server
+  version, with no queued op — read after the look. Anything else still different is a change in
+  flight: the check ends `repaired` with `notCompared`, claims no match (no badge, no
+  `lastVerifiedTs`) and looks again in a minute. At most 2,000 repairs per check (the rest wait for the next).
+- *Who runs it* (`db/replicaCheckRunner.ts`). Window contexts, after a complete pull or bootstrap:
+  once per page load and account, then when the account's last check by any tab is an hour old;
+  Settings → "Check sync now" forces it for every account. One at a time per browser (a Web Lock);
+  a tab loading beside one that matched within a minute adopts the result. **Never the Service
+  Worker**: a push event's budget is seconds, and a check that dies half-way is harmless but
+  useless. Failures back off from one minute, doubling, to the hour.
+
+*Decisions, with what was rejected:*
+
+- **Kept copies live in their own IndexedDB database** (`gtd-replica-check`, stores `replacedRows`
+  and `checkState`). Rejected: a new store in `gtd-app` — the version bump makes every older build
+  fail with `VersionError`, so a client rollback would brick the app; and the `drafts` store, whose
+  rows have other lifetimes and are not per-account. Consequences handled: sign-out and account
+  evaporation wipe it through `wipeUserData` (a failure there does not block the sign-out; the
+  runner drops copies of accounts no longer on the device, which also covers a sign-out done by a
+  rolled-back build); the recovery export's local snapshot carries the copies
+  (`replacedBySyncCheck`); they expire after 30 days at the first check of a page load; and **a
+  repair whose copy cannot be written is not made** (`backupFailed`, outcome `unresolved`) — the
+  copy is committed with `durability: 'strict'` before the repair transaction opens. Rejected:
+  repairing anyway and logging (loses the only copy of an orphaned edit on a full disk).
+- **One transaction, re-reading everything.** The unsent-op test, the row comparison and the
+  overwrite share one `readwrite` transaction; IndexedDB orders it against every local write, so an
+  edit committed before it is seen and one committed after lands on top. The row comparison is the
+  whole row (JSON), not `updatedTs`: a context that rewrites a row at the same timestamp is still
+  noticed. Rejected: checking the queue just before the transaction (the window the randomized
+  test now hits on purpose).
+- **Holdback and in-flight pushes.** The digest reads rows while pull reads ops, and the server
+  writes the row before the op, so a look can see a version no pull delivers yet. Hence two looks
+  with more than the 5 s holdback between them and a pull in the middle; anything still different
+  *and unchanged on both sides* after that is drift. A difference whose server version moved between
+  the looks is `pending`: no report, no badge, a timed re-check after a minute (three times, then the
+  hourly rhythm). Healing writes rows only — the cursor is never read or moved, which the server
+  convergence test asserts.
+- **Clamped timestamps (fast clocks).** A push the server clamped leaves the device holding a
+  future `updatedTs` until the adoption lands; with the queue empty and the adoption lost (storage
+  full) that is real drift of kind `ahead`, and it is repaired like any other. While the op is
+  queued, the check does not run.
+- **What the fingerprint cannot see.** Equal `updatedTs`, different content: two devices pushing
+  the same millisecond; `persistHealedLink` and the legacy instance-id backfill (they record an op at
+  the unchanged stamp, so only a device that missed that op differs, invisibly). The boot migrations
+  that record no op **do** move `updatedTs` and are repaired — the expected first-check drift. Not
+  built, recommended for Phase 3: `rev` closes all of these for free. If something is wanted before
+  then, the cheap cover is a second fingerprint over a hash of the replicated fields, run weekly
+  rather than hourly: it needs the server to load documents (≈ 20 MB for 20,000 rows, which is why
+  it must not ride on the hourly check) and the client to hash rows minus `serverOnlyFields`.
+- **Type skew and filters.** The device names the types it knows; the server answers the types it
+  serves; only the intersection is compared, and rows of other types are neither compared nor
+  touched (a client older or newer than the server therefore stays correct). Bootstrap applies no
+  per-entity filter — `itemBriefs` and `claudeAsks` are sent whole — so local stores do not
+  legitimately differ from the server. A row the device holds under another account for an id the
+  server has under this one is replaced, with a copy.
+- **Accounts and sessions.** Each account is checked on its own, naming itself, so several
+  signed-in accounts need no cookie pivot. 401, 412 and network errors end the check with nothing
+  written and no claim; 404 (a server without the routes, down to the rollback floor) marks the
+  check unsupported for the page session, quietly, and the badge keeps its old meaning ("a pull
+  landed") rather than showing "Not verified" for ever. A client without the check against the new
+  server simply never calls the routes; its device shows "Not verified yet" in Connected devices.
+- **A repair that does not stick.** The per-account state keeps, per row, the times it was
+  repaired; three repairs in 24 hours and the row is left, reported as `notSticking`, the account
+  stays unverified and the server logs an error even on a first report.
+- **UI.** After a repair every list is re-read in this tab and, through a BroadcastChannel, the
+  others; derived views are computed from those lists (the client has no reminders store). An open
+  editor receives the repaired row like a pulled remote edit: the existing live merge keeps fields
+  the user has changed and not saved. A row with a *saved* edit has a queued op and is not touched.
+- **Expected and unexpected drift.** A device that has never matched logs as information, for at
+  most 7 days from its first report; after a match, or after those days, a report with differences
+  is an error (§ api-server README). One logged report a minute per device; the rest are counted.
+- **A queue that never drains.** The check refuses to run on an account with unsent changes, so a
+  device whose queue is stuck was never checked and nobody knew. Built: when the oldest unsent
+  change is a day old AND the server refused the queue (a 4xx other than 401, on a push whose
+  cookie was checked), Settings says so and the server gets a `blocked` report (an error, once a
+  day). Offline, a 5xx, a dead session and a device merely back from a day away are plain waiting.
+  The check sends nothing itself: one rule owns every send (`client/src/db/unsentSends.ts` — an
+  account with unsent changes always has a send scheduled, with growing backoff, the slowest step
+  for a refused queue). The manual check sends once before it pulls. Not built, recommended for Phase 3: checking *around* the queued rows — compare and repair
+  every row without a queued op and report the rest as not compared — which needs the fingerprint
+  to exclude ids on both sides (a request parameter, bounded) and is better done on `rev`.
+- **Text typed into a row the check removes as extra.** The copy is kept 30 days. Built: Settings →
+  Sync check offers the copies as a download. Not built: restoring a copy as a new item from that
+  list (needs a per-entity "re-create" path and a review UI). The Connected devices list shows "Last verified … · N rows
+  repaired".
+
+*Cost.* A healthy check is one `GET` per account per page load and one per hour while the app is in
+use: for a user with two devices and two accounts open all day, under 100 requests a day against
+Cloudflare's 100,000. At 20,000 rows: the server reads 20,000 index keys in 7 ms (`executionStats`),
+answers in 40–50 ms plus ≈ 40 ms of hashing, and the response is 6.3 KB; the device hashes them in
+≈ 20 ms (Node WebCrypto). In a real browser (headless Chromium on a shared 4-core machine,
+20,000 items of ≈ 1.1 KB) the whole healthy check — pull, read every row from IndexedDB, hash, one
+`GET` — takes 1.3 to 2.9 s of wall time, of which reading the rows is ≈ 1.6 s cold: the check has
+no index over `(userId, updatedTs)` to read versions from, so it loads the rows. That read is
+asynchronous but its result is materialised on the main thread; at the account sizes seen in
+production (hundreds to a few thousand rows) it is tens of milliseconds. Phase 3 bumps the
+IndexedDB schema anyway and should add that index, after which the check reads keys only. A check
+that repairs 500 missing rows took 6.7 s with the settle wait removed (three looks, three row
+requests, ten repair transactions). A device missing more than the 2,000-row cap repairs 2,000
+per check and ends `unresolved` until a later check finishes the job; at that scale a re-bootstrap
+would be the better tool, and the cap is there to bound one check's work, not as a path anyone is
+expected to take.
+
+*Tests.* Server: `replicaDigest`, `replicaRows` (explain), `syncReplica` (routes, bounds, 400/412,
+log channel and content), `syncConvergence.healing` (12 seeds × 6 rounds of random corruption
+through the real routes). Client: `verifyReplica` (every race of item 4 by name),
+`verifyReplica.convergence` (20 seeds: random damage heals in one check; an edit made at a random
+moment of a check — including the instant before the repair transaction — survives),
+`replicaCheckRunner`, `replicaCheckStore`. E2E: `sync-replica-check.spec.ts` corrupts IndexedDB the
+four ways and heals from Settings without a reload. `SYNC_CONVERGENCE_SEED=<n>` replays a seed in
+either package.
+
+*Not built:* the content fingerprint above; a cross-context list of unconfirmed deletes (known gap
+2 — the check now removes the restored row, which is the repair, not the prevention).
+
 ### Phase 2: one door for server writes (large, mostly mechanical)
 
 1. **Test setup:** transactions need a replica set. Switch the local test container, CI and e2e to a
@@ -492,7 +635,7 @@ set; a longer run is available on demand. The six findings in §2 and §3 are it
 |---|---|
 | The healer overwrites a real unsent edit | Rows with a queued op are never touched, checked inside the write transaction. In phase 1's first release, a repair saves the replaced local row on the device for 30 days. |
 | Atlas M0 throttling | Digest reads only an index and is cached per `head` from phase 3. `/sync/changes` is cheaper than today's pull and bootstrap. |
-| Cloudflare daily request limit | One digest request per device per hour at most, and only when something changed. |
+| Cloudflare daily request limit | One digest request per account per page load, then at most one per hour, and only after a pull landed. A healthy check is that single request. |
 | Transaction contention during a big calendar sync | Batch rows per commit; keep Google calls outside; measured at the phase 2 gate. |
 | Old tabs after a release | Old routes keep working until phase 5. |
 | Rollback | The **rollback floor** is commit `20c280e` (`a5a28f0` plus the notes-anchor floor change `f602f3e` and its test fix); it ships before Phase 1's groundwork. From the floor up, phases 0 to 2 are server-compatible both ways: the floor accepts `notesEditedTs` on item and routine snapshots from every path, never stores or logs a value it is handed, drops the stored one on every write it stamps, and strips it from bootstrap, pull and webhook payloads. A row that passes through the floor therefore comes back without an anchor (compared by `updatedTs`, the pre-anchor behaviour) or with one no write has touched since, never with one older than its notes. **Below the floor** (`a5a28f0` itself or older) the strict op schemas refuse the field: rows and op snapshots written by Phase 1 would jam `/sync/push` and fail `/v1` and MCP edits. To go below it, deploy the floor first, then remove the field (steps below), then deploy the older build. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. |

@@ -501,10 +501,14 @@ export interface MyDB extends DBSchema {
         value: StoredAccount;
         indexes: { email: string };
     };
-    // Single-entry store: which account is currently active (matches the live Better Auth session)
+    // Which account is currently active (`active`, matches the live Better Auth session), and —
+    // only while a sync pass has that pointer on another account — the account the pass started
+    // on (`beforePivot`), so a page killed mid-pass can put the user's account back at next boot.
     activeAccount: {
-        key: 'active';
-        value: { userId: string };
+        key: 'active' | 'beforePivot';
+        // `toUserId` only on `beforePivot`: the account the pass pointed the device at. The record
+        // is believed only while `active` still names it.
+        value: { userId: string; toUserId?: string };
     };
     // All GTD items for all accounts on this device
     items: {

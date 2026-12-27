@@ -7,8 +7,16 @@ import { enterCase2Recovery } from '../contexts/syncRecoveryStore';
 import { authClient } from '../lib/authClient';
 import { hasAtLeastOne } from '../lib/typeUtils';
 import type { MyDB } from '../types/MyDB';
-import { getActiveAccount, getIntendedActiveAccount, getLoggedInUserIds, setActiveAccount } from './accountHelpers';
-import { accountToRestore, isPivotAllowed, whilePivoting } from './activeAccountChoice';
+import {
+    type ActiveAccountPivot,
+    getActiveAccount,
+    getIntendedActiveAccount,
+    getLoggedInUserIds,
+    isPassPivotingElsewhere,
+    pivotActiveAccount,
+    setActiveAccount,
+} from './accountHelpers';
+import { accountToRestore, isPivotAllowed, isPivotInFlight, whilePivoting } from './activeAccountChoice';
 import { evaporateUserAndRecover } from './evaporateUser';
 import { bootstrapFromServerUnguarded, flushSyncQueue, pullFromServer, withSessionGate } from './syncHelpers';
 import { countQueuedOpsForUser, isDeviceUnregistered, recoverFromBootstrapRequiredUnderGate } from './syncRecovery';
@@ -249,7 +257,7 @@ export async function withAccountSession<T>(db: IDBPDatabase<MyDB>, userId: stri
             try {
                 await authClient.multiSession.setActive({ sessionToken: target.sessionToken });
                 // Skipped once the user has picked an account: the cookie alone then serves the task.
-                await pivotActiveAccountForPass(db, userId);
+                await pivotActiveAccountForPass(db, { toUserId: userId, fromUserId: pivot.startingUserId });
                 return await task();
             } finally {
                 await restoreActiveAccount(db, pivot);
@@ -291,6 +299,44 @@ export async function reconcileActiveSessionCookie(db: IDBPDatabase<MyDB>): Prom
             console.log('[multi-sync] reconcileActiveSessionCookie skipped (network unreachable)', { err });
             return false;
         }
+    });
+}
+
+/** How one send of the user's own account treats the session cookie. */
+export interface OwnAccountSend {
+    /** Ask the server whose cookie it is — and put it back — before pushing. Costs a request, so not on the first send. */
+    verifiesCookie: boolean;
+    /** Send nothing while a pass in another tab has the cookie on the account it is syncing. */
+    yieldsToPassElsewhere: boolean;
+}
+
+/**
+ * Sends the queued changes of the account the user is on, under the cookie in place. Not
+ * `syncSingleUser`: that pivots through the device's session list, and a device with one account
+ * has no entry there (only the primary cookie).
+ *
+ * Behind the session gate: a pass of this page holds it while the cookie is on another account.
+ * Once through, it sends only if the cookie can be the account's:
+ *   - not while a pass is still pivoting (one that outlived the gate's timeout, or one in another
+ *     tab): pushing under its cookie is refused, and moving the cookie would break that pass;
+ *   - not when the account is no longer the one the user is on, or has left the device, while this
+ *     waited;
+ *   - after a pass it waited for, the cookie is checked first: a pass restores it best-effort.
+ * Whatever it leaves queued is sent by the schedule in `unsentSends.ts`.
+ */
+export function sendOwnAccountChanges(db: IDBPDatabase<MyDB>, userId: string, send: OwnAccountSend): Promise<void> {
+    const waitsForPass = isPivotInFlight();
+    return withSessionGate(async () => {
+        if (isPivotInFlight() || (send.yieldsToPassElsewhere && (await isPassPivotingElsewhere(db)))) {
+            return;
+        }
+        if ((await getIntendedActiveAccount(db))?.id !== userId) {
+            return;
+        }
+        if (send.verifiesCookie || waitsForPass) {
+            await pivotCookieToAccount(userId);
+        }
+        await flushSyncQueue(db, { userIdFilter: userId });
     });
 }
 
@@ -383,7 +429,7 @@ async function syncOneUser(db: IDBPDatabase<MyDB>, userId: string, pass: SyncPas
     }
     // Single-user case: no cookie pivot is needed, but IDB active must still match so the downstream
     // session-match guard passes (it reads IDB's activeAccount).
-    if (!(await pivotActiveAccountForPass(db, userId))) {
+    if (!(await pivotActiveAccountForPass(db, { toUserId: userId, fromUserId: pass.startingUserId }))) {
         return 'skipped';
     }
     // Snapshot BEFORE the pass: a success may only clear a reauth flag that predates it. A flag
@@ -506,14 +552,16 @@ async function readStartingUserId(db: IDBPDatabase<MyDB>) {
 
 /**
  * Points IDB's active account at `userId` for the pass, unless the user has picked an account in
- * this page. The check and the write are issued back to back with no await between them, so IDB
- * orders this write before the write of any pick recorded after the check.
+ * this page. The check and the write are issued back to back with no await between them (the write's
+ * transaction opens before `pivotActiveAccount` first yields), so IDB orders this write before the
+ * write of any pick recorded after the check. The account the pass started on is recorded with it,
+ * for a page that dies before the restore (`recoverInterruptedPivot`).
  */
-async function pivotActiveAccountForPass(db: IDBPDatabase<MyDB>, userId: string): Promise<boolean> {
+async function pivotActiveAccountForPass(db: IDBPDatabase<MyDB>, pivot: ActiveAccountPivot): Promise<boolean> {
     if (!isPivotAllowed()) {
         return false;
     }
-    await setActiveAccount(userId, db);
+    await pivotActiveAccount(db, pivot);
     return true;
 }
 
