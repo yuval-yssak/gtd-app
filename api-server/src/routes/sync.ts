@@ -414,6 +414,8 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
             return c.json(
                 {
                     error: `Op userId mismatch: ${mismatched.opType}:${mismatched.entityType}:${mismatched.entityId} tagged userId=${mismatched.snapshot?.userId ?? mismatched.userId} but session user.id=${user.id}. Use syncAllLoggedInUsers/syncOneUser for cross-account flushes.`,
+                    // Lets the client tell a wrong session (send again) from refused changes. Still a 400: installed clients know no other.
+                    code: SESSION_USER_MISMATCH,
                 },
                 400,
             );

@@ -13,13 +13,13 @@ vi.mock('../lib/authClient', () => ({
 
 // Loaded before anything that reaches it through the module graph (see announcedAccountSync.test.ts).
 import '#api/accountApi';
-import { fetchDeviceStatus, fetchSyncOps, HttpStatusError, pushSyncOps, SyncAuthError } from '#api/syncClient';
+import { fetchDeviceStatus, fetchSyncOps, HttpStatusError, pushSyncOps, SessionUserMismatchError, SyncAuthError } from '#api/syncClient';
 import { clearAccountReauth, flagAccountNeedsReauth, resetAccountReauthStore } from '../contexts/accountReauthEvents';
 import { resetSyncRecoveryStoreForTests, SYNC_RECOVERY_IDLE, setSyncRecoveryState } from '../contexts/syncRecoveryStore';
 import { pivotActiveAccount, setActiveAccount } from '../db/accountHelpers';
-import { recordAccountChoice, resetAccountChoicesForTests, whilePivoting } from '../db/activeAccountChoice';
+import { recordAccountChoice, resetAccountChoicesForTests, whilePivoting, withdrawAccountChoice } from '../db/activeAccountChoice';
 import { dispatchOpFlush } from '../db/dispatchOpFlush';
-import { DEFAULT_SESSION_GATE_TIMEOUT_MS, setSessionGateTimeoutMs, withSessionGate } from '../db/syncHelpers';
+import { DEFAULT_SESSION_GATE_TIMEOUT_MS, flushSyncQueue, setSessionGateTimeoutMs, withSessionGate } from '../db/syncHelpers';
 import { countQueuedOpsForUser } from '../db/syncRecovery';
 import { _resetUnsentSendsForTests, SEND_RETRY_STEPS_MS, sendUnsentNow, startUnsentSends, unsentSendRefusalOf } from '../db/unsentSends';
 import { authClient } from '../lib/authClient';
@@ -95,6 +95,16 @@ async function after(ms: number) {
 async function editIsDispatched(userId = OWN) {
     await dispatchOpFlush(db, userId).catch(() => undefined);
     await settled();
+}
+
+/** Starts the rule again with a window that has events, as in a browser. Returns what fires `online`. */
+function restartWithWindowEvents() {
+    const windowEvents = new EventTarget();
+    vi.stubGlobal('addEventListener', windowEvents.addEventListener.bind(windowEvents));
+    vi.stubGlobal('removeEventListener', windowEvents.removeEventListener.bind(windowEvents));
+    _resetUnsentSendsForTests();
+    startUnsentSends(db);
+    return () => windowEvents.dispatchEvent(new Event('online'));
 }
 
 /** A sync pass of THIS page: registered as pivoting and holding the session gate until `end()`. */
@@ -509,6 +519,68 @@ describe('a queue the server refuses (4xx)', () => {
         expect(vi.getTimerCount()).toBe(0);
     });
 
+    /** What a sync pass, the reconnect flush, the recovery dialog or the Service Worker does: sends without telling the schedule. */
+    const drainedByAnotherSender = () => flushSyncQueue(db, { userIdFilter: OWN });
+
+    it('is forgotten when something else drained the queue: the next edit goes out at once', async () => {
+        await queueEdit();
+        refuse();
+        await editIsDispatched();
+        await after(FIRST_WAIT);
+        server.pushFailure = undefined;
+        await drainedByAnotherSender();
+        const accepted = server.pushed.length;
+
+        await queueEdit(OWN, 'item-2');
+        await editIsDispatched();
+
+        expect(server.pushed).toHaveLength(accepted + 1);
+        expect(unsentSendRefusalOf(OWN)).toBeUndefined();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('…and by the look at the queue a sync pass ends with, when no edit follows', async () => {
+        await queueEdit();
+        refuse();
+        await editIsDispatched();
+        await after(FIRST_WAIT);
+        server.pushFailure = undefined;
+
+        await whilePivoting(OWN, drainedByAnotherSender);
+        await settled();
+
+        expect(unsentSendRefusalOf(OWN)).toBeUndefined();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('a cookie moved by another tab between the check and the push is not a refusal: the steps go on', async () => {
+        await queueEdit();
+        server.pushFailure = new SessionUserMismatchError('POST /sync/push');
+        await editIsDispatched();
+        await after(FIRST_WAIT);
+        expect(unsentSendRefusalOf(OWN)).toBeUndefined();
+
+        server.pushFailure = undefined;
+        await after(SECOND_WAIT);
+
+        expect(server.pushed).toEqual([OWN]);
+    });
+
+    it('a reconnect does not hurry a refused queue', async () => {
+        const goOnline = restartWithWindowEvents();
+        await queueEdit();
+        refuse();
+        await editIsDispatched();
+        await after(FIRST_WAIT);
+        const requests = server.pushRequests;
+
+        goOnline();
+        await settled();
+        await after(SLOWEST_WAIT - 1);
+
+        expect(server.pushRequests).toBe(requests);
+    });
+
     it('a 401 is not a refusal: it is a session to sign in to again', async () => {
         await queueEdit();
         refuse();
@@ -545,11 +617,7 @@ describe('where time does not help, no timer runs — and what does help starts 
     });
 
     it('offline: nothing scheduled, and the `online` event sends', async () => {
-        const windowEvents = new EventTarget();
-        vi.stubGlobal('addEventListener', windowEvents.addEventListener.bind(windowEvents));
-        vi.stubGlobal('removeEventListener', windowEvents.removeEventListener.bind(windowEvents));
-        _resetUnsentSendsForTests();
-        startUnsentSends(db);
+        const goOnline = restartWithWindowEvents();
         vi.stubGlobal('navigator', { onLine: false });
         server.pushFailure = new TypeError('Failed to fetch');
         await queueEdit();
@@ -559,7 +627,7 @@ describe('where time does not help, no timer runs — and what does help starts 
 
         vi.stubGlobal('navigator', { onLine: true });
         server.pushFailure = undefined;
-        windowEvents.dispatchEvent(new Event('online'));
+        goOnline();
         await settled();
         await after(FIRST_WAIT);
 
@@ -591,6 +659,21 @@ describe('where time does not help, no timer runs — and what does help starts 
 
         expect(server.pushRequests).toBe(requests);
         expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('…and once that pick is withdrawn (the switch failed), the edit is sent from here after all', async () => {
+        await queueEdit();
+        recordAccountChoice(OTHER);
+        await editIsDispatched();
+        const accepted = server.pushed.length;
+        await queueEdit(OWN, 'item-2');
+
+        withdrawAccountChoice();
+        await settled();
+        await after(FIRST_WAIT);
+
+        expect(server.pushed.length).toBeGreaterThan(accepted);
+        expect(await unsentCount()).toBe(0);
     });
 
     it('a device the server forgot waits for the user’s choice in the recovery dialog', async () => {

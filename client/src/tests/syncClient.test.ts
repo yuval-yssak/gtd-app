@@ -124,6 +124,20 @@ describe('syncClient — 401 handling', () => {
         await expect(pushSyncOps('device-1', [])).rejects.toBeInstanceOf(SyncAuthError);
     });
 
+    // Not `HttpStatusError`: that one says the changes were refused, this one that the cookie was on another account.
+    it('pushSyncOps throws SessionUserMismatchError when the server says the session is another account', async () => {
+        mockFetchResponse(400, { error: 'Op userId mismatch', code: 'session_user_mismatch' });
+        await expect(pushSyncOps('device-1', [])).rejects.toBeInstanceOf(SessionUserMismatchError);
+    });
+
+    it('pushSyncOps keeps the status of any other 400, with or without a readable body', async () => {
+        mockFetchResponse(400, { error: 'bad snapshot', code: 'invalid_snapshot' });
+        await expect(pushSyncOps('device-1', [])).rejects.toMatchObject({ name: 'HttpStatusError', status: 400 });
+
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 400, json: () => Promise.reject(new SyntaxError('not JSON')) }));
+        await expect(pushSyncOps('device-1', [])).rejects.toMatchObject({ name: 'HttpStatusError', status: 400 });
+    });
+
     it('pushSyncOps throws a plain Error on other non-ok statuses', async () => {
         mockFetchResponse(500);
         const error = await pushSyncOps('device-1', []).catch((e: unknown) => e);

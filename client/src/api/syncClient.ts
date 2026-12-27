@@ -96,6 +96,14 @@ function throwIfSessionUserMismatch(res: Response, context: string): void {
     }
 }
 
+/** A push names its account in the ops, and a session on another one is answered 400 with this code — not a refusal of the changes. */
+async function throwIfPushMisrouted(res: Response): Promise<void> {
+    const answer: unknown = res.status === 400 ? await res.json().catch(() => null) : null;
+    if (typeof answer === 'object' && answer !== null && 'code' in answer && answer.code === 'session_user_mismatch') {
+        throw new SessionUserMismatchError('POST /sync/push');
+    }
+}
+
 function throwForStatus(res: Response, context: string): never {
     if (res.status === 401) {
         throw new SyncAuthError(context);
@@ -188,7 +196,10 @@ export async function pushSyncOps(deviceId: string, ops: SyncOperation[]): Promi
     }).catch((err: unknown) => {
         throw isTimeoutAbort(err) ? new Error(`POST /sync/push timed out after ${PUSH_TIMEOUT_MS}ms`) : err;
     });
-    if (!res.ok) throwForStatus(res, 'POST /sync/push');
+    if (!res.ok) {
+        await throwIfPushMisrouted(res);
+        throwForStatus(res, 'POST /sync/push');
+    }
     return parseRestampedRows(await readPushAnswer(res, ops.length));
 }
 

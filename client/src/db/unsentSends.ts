@@ -7,7 +7,7 @@ import type { MyDB } from '../types/MyDB';
 import { getIntendedActiveAccount, isAccountOnDevice } from './accountHelpers';
 import { isPivotAllowed, onPivotsEnded } from './activeAccountChoice';
 import { handleDeadSessionGated, sendOwnAccountChanges, syncSingleUser } from './multiUserSync';
-import { countQueuedOpsForUser } from './syncRecovery';
+import { countQueuedOpsForUser, readQueuedOpsForUser } from './syncRecovery';
 
 /**
  * THE RULE: while a page is open and online, an account on this device that has unsent changes has
@@ -40,12 +40,17 @@ const SLOWEST_STEP = SEND_RETRY_STEPS_MS.length - 1;
  */
 const STEPS_YIELDING_TO_A_PASS_ELSEWHERE = 2;
 
+/** A 4xx the server answered this queue with, and the change that was at its head: the refusal stands for as long as that one is queued. */
+interface Refusal {
+    status: number;
+    headOpId: number | undefined;
+}
+
 interface AccountSchedule {
     /** Index into the steps of the next wait. */
     step: number;
     timer?: ReturnType<typeof setTimeout>;
-    /** The status of the 4xx the server last answered this queue with; kept until the queue drains. */
-    refusedWith?: number;
+    refusal?: Refusal;
 }
 
 const state: { db: IDBPDatabase<MyDB> | null; accounts: Map<string, AccountSchedule> } = { db: null, accounts: new Map() };
@@ -63,11 +68,11 @@ interface SendRequest {
  * what the send failed on (a dead session excepted: that is handled here), for callers that report it.
  */
 export async function sendUnsentNow(db: IDBPDatabase<MyDB>, userId: string, request: SendRequest = {}): Promise<void> {
-    const known = state.accounts.get(userId);
-    if (known?.refusedWith !== undefined && !request.isForced && !request.isRetry) {
+    if (!request.isForced && !request.isRetry && (await isStillRefused(db, userId))) {
         // A refused queue is the timer's: an edit behind the refused change cannot go before it.
         return;
     }
+    const known = state.accounts.get(userId);
     // An edit's own send asks nothing about the cookie: one request per edit, also while sends are
     // failing. The timer's send and the one the user asked for check it first, so what the server
     // answers them is about the changes and not about the route.
@@ -81,6 +86,25 @@ export async function sendUnsentNow(db: IDBPDatabase<MyDB>, userId: string, requ
     }
     await settle(db, userId, { ...request, isVerified });
 }
+
+/**
+ * Sync passes, the reconnect flush, the recovery dialog and the Service Worker send without telling
+ * the schedule, so the refused change may be gone: the refusal is then forgotten, or it would hold
+ * back edits that have nothing in front of them.
+ */
+async function isStillRefused(db: IDBPDatabase<MyDB>, userId: string): Promise<boolean> {
+    const refusal = state.accounts.get(userId)?.refusal;
+    if (!refusal) {
+        return false;
+    }
+    if ((await headOpIdOf(db, userId)) === refusal.headOpId) {
+        return true;
+    }
+    forget(userId);
+    return false;
+}
+
+const headOpIdOf = async (db: IDBPDatabase<MyDB>, userId: string) => (await readQueuedOpsForUser(db, userId)).at(0)?.id;
 
 /** One send, by the route the account needs: the user's own goes out under the cookie in place, another's under a pivot. */
 async function sendOnce(db: IDBPDatabase<MyDB>, userId: string, attempt: Parameters<typeof sendOwnAccountChanges>[2]): Promise<void> {
@@ -103,7 +127,7 @@ interface SettledSend extends SendRequest {
     isVerified: boolean;
 }
 
-const isRefusal = ({ failure, isVerified }: SettledSend) =>
+const refusedStatusOf = ({ failure, isVerified }: SettledSend) =>
     isVerified && failure instanceof HttpStatusError && failure.status >= 400 && failure.status < 500 ? failure.status : undefined;
 
 /** After every send: no changes left → nothing scheduled; changes left → exactly one timer, where a timer helps. */
@@ -112,16 +136,18 @@ async function settle(db: IDBPDatabase<MyDB>, userId: string, sent: SettledSend)
         forget(userId);
         return;
     }
+    const refusedStatus = refusedStatusOf(sent);
+    const newRefusal = refusedStatus === undefined ? undefined : { status: refusedStatus, headOpId: await headOpIdOf(db, userId) };
+    // Read after the last wait: a second send settling meanwhile must not leave a timer nobody holds.
     const known = state.accounts.get(userId);
-    const refusal = isRefusal(sent);
-    if (known?.timer !== undefined && refusal === undefined) {
+    if (known?.timer !== undefined && !newRefusal) {
         // A send beside the timer (an edit) failed: the timer stands, at the pace it had.
         return;
     }
     clearTimeout(known?.timer);
-    const refusedWith = refusal ?? known?.refusedWith;
-    const step = refusal === undefined ? nextStep(known, sent) : SLOWEST_STEP;
-    state.accounts.set(userId, { step, ...(refusedWith === undefined ? {} : { refusedWith }) });
+    const refusal = newRefusal ?? known?.refusal;
+    const step = newRefusal ? SLOWEST_STEP : nextStep(known, sent);
+    state.accounts.set(userId, { step, ...(refusal ? { refusal } : {}) });
     if (!(await isWaitingForSomethingElse(db, userId, sent.failure))) {
         arm(db, userId);
     }
@@ -175,7 +201,7 @@ function forget(userId: string): void {
 
 /** The status the server last refused this account's queue with (a 4xx on a push whose route was verified), if it did. */
 export function unsentSendRefusalOf(userId: string): number | undefined {
-    return state.accounts.get(userId)?.refusedWith;
+    return state.accounts.get(userId)?.refusal?.status;
 }
 
 async function userIdsWithUnsentChanges(db: IDBPDatabase<MyDB>): Promise<string[]> {
@@ -186,10 +212,12 @@ async function userIdsWithUnsentChanges(db: IDBPDatabase<MyDB>): Promise<string[
 /**
  * Looks at the queue and schedules a send for every account that has changes and no timer. Called
  * wherever something that was in the way may be gone: the page started, a sync pass ended, the
- * device came back online, an account signed in again, a recovery finished.
+ * device came back online, an account signed in again, a recovery finished, a pick was withdrawn.
  */
 export async function scheduleUnsentSends(db: IDBPDatabase<MyDB>): Promise<void> {
     const userIds = await userIdsWithUnsentChanges(db);
+    // Sent by something other than the schedule: nothing is left to time, nor to call refused.
+    [...state.accounts.keys()].filter((userId) => !userIds.includes(userId)).forEach(forget);
     await Promise.all(userIds.filter((userId) => state.accounts.get(userId)?.timer === undefined).map((userId) => scheduleFirstSend(db, userId)));
 }
 
@@ -204,7 +232,7 @@ async function scheduleFirstSend(db: IDBPDatabase<MyDB>, userId: string): Promis
 /** Back online: what failed for want of a network starts again from the shortest step (a refused queue keeps its pace). */
 function restartAfterReconnect(db: IDBPDatabase<MyDB>): Promise<void> {
     for (const [userId, known] of state.accounts) {
-        if (known.refusedWith === undefined) {
+        if (known.refusal === undefined) {
             forget(userId);
         }
     }

@@ -83,8 +83,10 @@ describe('POST /sync/push — userId mismatch guard', () => {
             }),
         ]);
         expect(res.status).toBe(400);
-        const body = (await res.json()) as { error: string };
+        const body = (await res.json()) as { error: string; code: string };
         expect(body.error).toMatch(/userId mismatch/);
+        // What tells the client "wrong session, send again" from "these changes are refused".
+        expect(body.code).toBe('session_user_mismatch');
         // Forged op was rejected outright — nothing landed in the DB.
         expect(await db.collection<ItemInterface>('items').countDocuments({ _id: entityId })).toBe(0);
         expect(await db.collection('operations').countDocuments({ entityId })).toBe(0);
