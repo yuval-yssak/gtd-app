@@ -12,6 +12,7 @@ import {
     isoDateTime,
     nonEmptyString,
     rruleSchema,
+    storedRevision,
 } from './shared.js';
 
 const routineItemTemplateSchema = z
@@ -127,6 +128,7 @@ export const RoutineSnapshotSchema = z
         retiredByGCal: z.boolean().optional(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
         startDate: isoDate.optional(),
         calendarItemTemplate: calendarItemTemplateSchema.optional(),
         lastGeneratedDate: isoDateOrDateTime.optional(),

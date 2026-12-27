@@ -12,6 +12,7 @@ import {
     isoDateTime,
     itemStatusSchema,
     nonEmptyString,
+    storedRevision,
 } from './shared.js';
 
 // Item snapshot schema — every persistable field. The status→field matrix runs as a separate
@@ -32,6 +33,7 @@ export const ItemSnapshotSchema = z
         title: nonEmptyString,
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
         notes: z.string().optional(),
         workContextIds: z.array(nonEmptyString).optional(),
         peopleIds: z.array(nonEmptyString).optional(),

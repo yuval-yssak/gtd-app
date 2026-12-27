@@ -23,6 +23,7 @@ import {
 import type { ClaudeRoutineStartFailure } from '../lib/claudeRoutine/claudeRoutineResponse.js';
 import { buildClaudeRoutineText, CLAUDE_ASK_PROMPT_MAX_CHARS } from '../lib/claudeRoutine/claudeRoutineText.js';
 import { startClaudeRoutine } from '../lib/claudeRoutine/startClaudeRoutine.js';
+import { rowForDevice } from '../lib/serverOnlyFields.js';
 import type { AuthVariables } from '../types/authTypes.js';
 import type { ClaudeAskInterface, ItemInterface } from '../types/entities.js';
 
@@ -198,7 +199,7 @@ export const claudeRoutineRoutes = new Hono<{ Variables: AuthVariables }>()
         const parsed = parseAskBody(await c.req.json<unknown>().catch(() => null));
         const outcome = parsed.ok ? await askClaude(userId, parsed.body) : parsed;
         if (outcome.ok) {
-            return c.json({ ask: outcome.ask }, 201);
+            return c.json({ ask: rowForDevice(outcome.ask) }, 201);
         }
         const { status, code, message, retryAfterSeconds } = outcome.rejection;
         if (retryAfterSeconds) {

@@ -27,9 +27,13 @@ export const SERVER_ONLY_FIELDS = {
  * added from now on starts here, because a device that holds a field the PREVIOUS server build
  * does not know would have its pushes refused by that build's strict op schema after a rollback.
  */
-const DEVICE_HIDDEN_FIELDS: ReadonlySet<string> = new Set(['notesEditedTs']);
+const DEVICE_HIDDEN_FIELDS: ReadonlySet<string> = new Set(['notesEditedTs', 'rev']);
 
-/** The row as a device may hold it. Rows of every synced collection pass through; only items and routines carry a hidden field today. */
+/**
+ * The row as a device may hold it. Rows of all seven synced collections pass through: `rev` (the
+ * commit door's revision, `lib/commitEntityChanges.ts`) can be on any of them, and stays the
+ * server's own until devices pull by revision (docs/plans/sync-convergence.md, Phase 3).
+ */
 export function rowForDevice<T extends object>(row: T): T {
     // Cast: dropping keys by name cannot be typed against an open T; every hidden field is optional on its interface.
     return Object.fromEntries(Object.entries(row).filter(([field]) => !DEVICE_HIDDEN_FIELDS.has(field))) as T;
@@ -37,7 +41,8 @@ export function rowForDevice<T extends object>(row: T): T {
 
 /**
  * A snapshot entering the apply pipeline, without whatever anchor it carries: a client's value is
- * never trusted, and the apply decides the anchor from the stored row (`lib/notesAnchor.ts`).
+ * never trusted, and the apply decides the anchor from the stored row (`lib/notesAnchor.ts`). A
+ * `rev` goes the same way: only the commit door assigns one.
  */
 export const withoutNotesAnchor = (snapshot: EntitySnapshot): EntitySnapshot => rowForDevice(snapshot);
 

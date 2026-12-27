@@ -81,6 +81,11 @@ export const USER_DATA_COLLECTIONS: readonly UserCollectionSpec[] = [
         },
     },
     { collection: 'deviceSyncState', ownedBy: 'user', filter: byUser, export: { kind: 'full' } },
+    // The account's change counter and the tombstones of rows it deleted or moved away
+    // (lib/commitEntityChanges.ts). Derived, small and free of content — a number, and ids with the
+    // time they went — so both are exported whole rather than explained away.
+    { collection: 'userSyncState', ownedBy: 'user', filter: byUser, export: { kind: 'full' } },
+    { collection: 'entityTombstones', ownedBy: 'user', filter: byUser, export: { kind: 'full' } },
     { collection: 'deviceUsers', ownedBy: 'userId', filter: byUserId, export: { kind: 'full' } },
     {
         collection: 'entityMoves',

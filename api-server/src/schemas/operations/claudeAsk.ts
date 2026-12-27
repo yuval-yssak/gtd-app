@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { isClaudeSessionUrl } from '../../lib/claudeRoutine/claudeSessionUrl.js';
-import { isoDateTime, nonEmptyString } from './shared.js';
+import { isoDateTime, nonEmptyString, storedRevision } from './shared.js';
 
 export const CLAUDE_ASK_SUMMARY_MAX_CHARS = 280;
 
@@ -29,6 +29,7 @@ export const ClaudeAskSnapshotSchema = z
             .optional(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
     })
     .strict();
 

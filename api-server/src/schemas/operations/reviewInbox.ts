@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isoDateTime, nonEmptyString } from './shared.js';
+import { isoDateTime, nonEmptyString, storedRevision } from './shared.js';
 
 export const ReviewInboxSnapshotSchema = z
     .object({
@@ -11,6 +11,7 @@ export const ReviewInboxSnapshotSchema = z
         order: z.number(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
     })
     .strict();
 

@@ -226,6 +226,11 @@ type WriteKind =
     | 'daoPlumbing'
     /** The account is being deleted: its rows in every collection go, and so does its op log. */
     | 'accountDeletion'
+    /**
+     * The commit door (`lib/commitEntityChanges.ts`): rows, their revision, the account's counter, tombstones and ops in one
+     * transaction, the stamp assigned by the door itself. The kind every other row write is to become (Phase 2 step 4).
+     */
+    | 'commitDoor'
     /** A receiver the scan cannot name (a variable, a raw collection) that holds a collection which is not one of the seven. */
     | 'notSynced';
 
@@ -269,6 +274,17 @@ const INVENTORY: Inventory = {
         'routinesDAO.updateOne': ['serverOnly'],
     },
     'lib/claudeAskCascade.ts': { 'claudeAsksDAO.deleteByOwner': ['delete'] },
+    // The door's one bulk write per collection is the row write; the others are its own collections, written in the same transaction.
+    'lib/commitEntityChanges.ts': {
+        // `closeAccountToCommits`: the account's counter, written and removed while the account is being deleted.
+        'store.heads.deleteOne': ['notSynced'],
+        'store.heads.updateOne': ['notSynced'],
+        'store.operations.insertMany': ['notSynced'],
+        'store.tombstones.bulkWrite': ['notSynced'],
+        'transaction.store.heads.bulkWrite': ['notSynced'],
+        'transaction.store.heads.findOneAndUpdate': ['notSynced'],
+        'transaction.store.rows[entityType].bulkWrite': ['commitDoor'],
+    },
     // Account deletion: every collection of the inventory, rows and op log alike — no device is left to tell.
     'lib/deleteUserCompletely.ts': { 'db.collection(collection).deleteMany': ['accountDeletion'] },
     'lib/itemBriefCascade.ts': { 'itemBriefsDAO.deleteByOwner': ['delete'] },
@@ -302,6 +318,13 @@ const INVENTORY: Inventory = {
         'routinesDAO.updateMany': ['operatorCli'],
     },
     'scripts/backfillSplitFromRoutineId.ts': { 'routinesDAO.replaceById': ['operatorCli'] },
+    // The speed test: only collections under its own `zz_commit_speed_test_` prefix, which it creates and drops.
+    'scripts/commitSpeedTest.ts': {
+        'db.collection(name).drop': ['notSynced'],
+        'store.operations.insertOne': ['notSynced'],
+        'bench.store.rows.item.insertMany': ['notSynced'],
+        'store.rows.item.replaceOne': ['notSynced'],
+    },
     'scripts/deleteCalendarItems.ts': { 'itemsDAO.deleteByOwner': ['operatorCli'], 'routinesDAO.deleteByOwner': ['operatorCli'] },
     'scripts/deleteCloneRoutines.ts': { 'itemsDAO.deleteByOwner': ['operatorCli'], 'routinesDAO.deleteByOwner': ['operatorCli'] },
     'scripts/demoteTrashedCalendarInstanceEventIds.ts': { 'itemsDAO.updateOne': ['operatorCli'] },

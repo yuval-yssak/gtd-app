@@ -47,7 +47,26 @@ export const GCAL_OWNED_ITEM_KEYS = ['organizer', 'creator', 'attendees', 'respo
  */
 export const GCAL_OWNED_ROUTINE_KEYS = ['organizer', 'creator', 'attendees', 'responseStatus', 'eventType', 'meetingLink', 'location', 'htmlLink'] as const;
 
-export interface ItemInterface {
+/**
+ * What every synced row can carry besides its own fields.
+ *
+ * `rev` is the row's place in its owner's change sequence: each committed change takes the next
+ * number of the account's counter (`UserSyncStateInterface.head`) and stores it here
+ * (`lib/commitEntityChanges.ts`). It is written by that door and by nothing else.
+ *
+ * Until every writer goes through the door (docs/plans/sync-convergence.md, Phase 2) the value is
+ * NOT a version to rely on: a writer that has not moved yet changes a row and leaves its `rev`
+ * where it was, or drops it with a whole-row replace. Nothing reads it before Phase 3.
+ *
+ * Server-only. It is taken off every row and op snapshot sent to a device and off every snapshot
+ * that comes in (`lib/serverOnlyFields.ts`), because a device that held it would send it back,
+ * and a rolled-back server whose strict op schema does not know the field would refuse the push.
+ */
+export interface RevisionedRow {
+    rev?: number;
+}
+
+export interface ItemInterface extends RevisionedRow {
     /**
      * Client-generated UUID used as the MongoDB _id. Optional so MongoDB accepts documents created without one (e.g. in tests) but always present in practice.
      */
@@ -245,7 +264,7 @@ export interface RoutineItemTemplate {
     notes?: string;
 }
 
-export interface RoutineInterface {
+export interface RoutineInterface extends RevisionedRow {
     _id: string;
     user: string;
     title: string;
@@ -431,7 +450,7 @@ export interface RoutineInterface {
     }>;
 }
 
-export interface PersonInterface {
+export interface PersonInterface extends RevisionedRow {
     _id: string;
     user: string;
     name: string;
@@ -453,7 +472,7 @@ export interface PersonInterface {
     updatedTs: string;
 }
 
-export interface WorkContextInterface {
+export interface WorkContextInterface extends RevisionedRow {
     _id: string;
     user: string;
     /**
@@ -476,7 +495,7 @@ export interface WorkContextInterface {
  * stage (e.g. "Email", "Physical In Tray", "Voice recordings"). Lives outside the system —
  * the row is only a named checklist entry, not a container of items.
  */
-export interface ReviewInboxInterface {
+export interface ReviewInboxInterface extends RevisionedRow {
     _id: string;
     user: string;
     name: string;
@@ -516,7 +535,7 @@ export interface BriefVariants {
  * has its own LWW anchor and can never clobber an offline item edit (see docs/plans/item-brief.md,
  * "Why a sidecar"). One-to-one with the item: `_id === item._id`.
  */
-export interface ItemBriefInterface {
+export interface ItemBriefInterface extends RevisionedRow {
     /** Same value as the owning item's `_id` (one-to-one; O(1) lookup in Mongo and IDB). */
     _id?: string;
     user: string;
@@ -565,7 +584,7 @@ export interface ClaudeAskResult {
  * entity written ONLY by the server — devices read it but never push it (`/sync/push` drops it).
  * Many per item, newest shown first.
  */
-export interface ClaudeAskInterface {
+export interface ClaudeAskInterface extends RevisionedRow {
     _id?: string;
     user: string;
     itemId: string;
@@ -807,6 +826,45 @@ export interface EntityMoveReceiptInterface {
     fromUserId: string;
     toUserId: string;
     ts: string; // ISO datetime of the (first) move attempt
+}
+
+/**
+ * One row per account: `head`, the number of the account's latest committed change. Every commit
+ * through `lib/commitEntityChanges.ts` raises it inside the transaction that writes the rows, so
+ * a reader that sees `head = 120` can rely on every change up to 120 being visible — and two
+ * commits of one account can never both succeed without one having seen the other's `head`.
+ */
+export interface UserSyncStateInterface {
+    /** The user id: one counter per account. */
+    _id: string;
+    /** Same value as `_id`, so deletion and export select it like every other collection. */
+    user: string;
+    head: number;
+}
+
+/**
+ * What is left of a synced row once it is gone from an account: deleted, or moved to another
+ * account. It carries the `rev` of that change, so a device that asks for "everything after rev N"
+ * hears about the removal the same way it hears about an edit. Written and removed only by
+ * `lib/commitEntityChanges.ts`, in the transaction of the change itself; a row that comes back
+ * (re-created, or moved back) takes its tombstone away.
+ */
+export interface EntityTombstoneInterface {
+    /** `entityTombstoneId(user, entityType, entityId)`: at most one tombstone per row and account. */
+    _id: string;
+    user: string;
+    entityType: EntityType;
+    entityId: string;
+    rev: number;
+    /** ISO datetime of the commit. For the expiry Phase 3 adds; nothing compares it. */
+    deletedTs: string;
+    /** `updatedTs` of the row when it was removed. A row that comes back under this id is stamped past it. */
+    lastUpdatedTs: string;
+}
+
+/** The tombstone key. The row's own id cannot be the key: after a move the same id is gone from one account and present in another. */
+export function entityTombstoneId(userId: string, entityType: EntityType, entityId: string): string {
+    return `${userId}::${entityType}::${entityId}`;
 }
 
 export interface DeviceSyncStateInterface {

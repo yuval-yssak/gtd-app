@@ -575,6 +575,30 @@ The outcome markers are written when an op's GCal side-effect throws (a Google e
 
 ---
 
+### `userSyncState` and `entityTombstones` (server-only; written by the commit door)
+
+The commit door (`api-server/src/lib/commitEntityChanges.ts`, `api-server/README.md` § The commit door) numbers every change to an account's synced rows. No writer uses it yet, so in production both collections are empty and no row carries a `rev`.
+
+```typescript
+interface UserSyncStateInterface {
+    _id: string;   // the user id — one row per account
+    user: string;
+    head: number;  // the last revision handed out. Raised in the transaction that writes the rows numbered up to it
+}
+
+interface EntityTombstoneInterface {
+    _id: string;            // `${userId}::${entityType}::${entityId}` — one per row an account no longer holds
+    user: string;
+    entityType: EntityType;
+    entityId: string;
+    rev: number;            // the revision of the delete — or of the owner move that took the row to another account
+    deletedTs: string;      // ISO datetime
+    lastUpdatedTs: string;  // `updatedTs` of the row when it went; a row that comes back under this id is stamped past it
+}
+```
+
+Each of the seven synced collections gains an optional `rev?: number` — the revision of the row's last change through the door. It is **server-only**: `rowForDevice` removes it from everything a device receives, the op snapshot schemas accept it and drop a value from outside, and until every writer has moved to the door a row's `rev` can be missing or stale, so nothing may read it. A row recreated after a delete, or moved back to an account, loses its tombstone in the same transaction and gets an `updatedTs` strictly past the tombstone's `lastUpdatedTs`, so a device that still holds the row it saw deleted takes the new one for newer. Both collections are in the deletion and export scope (`userDataInventory.ts`); neither has a client mirror.
+
 ### `deviceSyncState`
 
 ```typescript

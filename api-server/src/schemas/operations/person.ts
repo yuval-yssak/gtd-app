@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isoDateTime, nonEmptyString } from './shared.js';
+import { isoDateTime, nonEmptyString, storedRevision } from './shared.js';
 
 export const PersonSnapshotSchema = z
     .object({
@@ -13,6 +13,7 @@ export const PersonSnapshotSchema = z
         archived: z.boolean().optional(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
     })
     .strict();
 

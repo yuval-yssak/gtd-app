@@ -27,8 +27,8 @@ describe('encrypt / decrypt', () => {
         const encoded = encrypt('hello');
         const [iv, authTag, ciphertext] = encoded.split(':');
         if (authTag === undefined) throw new Error('expected an iv:authTag:ciphertext payload');
-        // Flip the first byte of the auth tag.
-        const tamperedTag = `ff${authTag.slice(2)}`;
+        // A first hex digit that is never the one it replaces: writing a fixed value left the tag untouched whenever it already started with it.
+        const tamperedTag = `${authTag.startsWith('f') ? '0' : 'f'}${authTag.slice(1)}`;
         expect(() => decrypt(`${iv}:${tamperedTag}:${ciphertext}`)).toThrow();
     });
 

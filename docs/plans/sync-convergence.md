@@ -75,6 +75,9 @@ reject a server edit for good.
   `max(headA, headB) + 1`, which becomes both accounts' `head`. An entity's `rev` therefore never goes
   down when it changes owner.
 - Transactions work on our Atlas tier (a read-only one was tested on production).
+- One number per **change**, not per commit: a commit of 200 rows takes 200 consecutive numbers, in the
+  order its changes were given, and an owner move of *k* rows takes `max(headA, headB) + 1 … + k`.
+  A commit in which nothing changes takes none and leaves `head` alone.
 
 ### 4.2 Pull returns rows, not history
 
@@ -131,7 +134,9 @@ commitEntityChanges(userId, origin, [{ entityType, entityId, change: (current) =
 ```
 
 - `change` is a pure function of the row **as it is inside the transaction**. If someone else commits
-  first, Mongo retries it on the new row. A stale overwrite cannot be expressed.
+  first, Mongo refuses this transaction and the door runs it again on the new row (Mongo itself does
+  not retry, and does not queue one transaction behind another: see Phase 2, "as built"). A stale
+  overwrite cannot be expressed.
 - The door assigns `rev`, `updatedTs` (never lower than the stored one), the tombstone and the op.
 - Owner moves use a sibling, `commitOwnerMove(fromUserId, toUserId, …)`, because one `userId` cannot
   express them (§4.1).
@@ -529,16 +534,29 @@ either package.
 
 ### Phase 2: one door for server writes (large, mostly mechanical)
 
-1. **Test setup:** transactions need a replica set. Switch the local test container, CI and e2e to a
-   single-node one, and update the docs. CI service containers cannot pass `--replSet`, so CI starts
-   Mongo in a step.
-2. Build `commitEntityChanges`, `userSyncState` (`head`) and `entityTombstones`. Register both in
-   `userDataInventory.ts` with fixtures.
-3. Measure commit time on the staging Atlas tier, including a 200-row batch. **Gate:** if it is
-   unacceptable, stop and revisit before migrating anything.
+1. **Test setup (built):** transactions need a replica set. `scripts/start-test-mongo.sh` starts — or
+   restarts, or refuses with the command that replaces — the single-node `gtd-test-mongo` container;
+   CI runs the same script in a step (service containers cannot pass `--replSet`), and
+   `api-server/docker-compose.yml` initiates its own. The member is named `127.0.0.1:<port>`, and
+   mongod listens on that port inside the container too, so the address the set advertises is one the
+   host can reach. The api suite and the e2e global setup check the deployment before anything runs and
+   stop with one line naming the fix (`lib/mongoDeployment.ts`). Cost: the api suite takes about 15 %
+   longer (majority-acknowledged writes); no write-concern shortcut was added, so tests run what
+   production runs.
+2. **The door (built, no caller yet):** `lib/commitEntityChanges.ts` (`commitEntityChanges`,
+   `commitOwnerMove`) over the pure `lib/commitPlan.ts` and the retry loop `lib/transactionRetry.ts`;
+   `userSyncState` (`head`) and `entityTombstones` are registered in `userDataInventory.ts` with
+   fixtures. See "Steps 1 to 3 as built" below for what it does and the rules that hold until step 6.
+3. **Speed test (built; the run on staging is the gate):** `scripts/commitSpeedTest.ts` runs the real
+   door in throwaway collections. **Gate:** if its verdict on the staging Atlas tier is not PASS, stop
+   and revisit before migrating anything. Command and limits below.
 4. Move writers in this order, one commit each: apply pipeline and owner moves; cascades, person merge
    and briefs; routine regeneration; pushback, heals and RSVP; `routes/calendar.ts`.
-5. Backfill `rev` on existing rows. The script is re-runnable and has tested pure functions.
+5. Backfill `rev` on existing rows, **after** the last writer of step 4 is deployed and no older
+   instance is running. It renumbers **every** row of an account (and sets `head` to the last number),
+   not only rows without a `rev`: until step 4 is complete a row can carry a stale one (see the interim
+   rule below), and a stale `rev` cannot be told from a current one. Renumbering is safe because no
+   device holds a `rev` before Phase 3. The script is re-runnable and has tested pure functions.
 6. A structural test, in the style of `logRedaction.test.ts`, fails when code outside the door writes a
    synced collection.
 7. Routines get what items have: the apply compares the server-written fields that change without a
@@ -555,6 +573,218 @@ code later, so improving it here would be wasted work.
 *Done when:* the structural test passes with no exceptions, and a concurrency test runs a calendar sync
 against API edits without losing either.
 
+#### Steps 1 to 3 as built (2026-12-27)
+
+**What one commit does.** In one transaction (snapshot read concern, majority write concern): one
+`find` per collection for the rows named; when one of them is not there, one more read for its
+tombstone and the account's `deletedUsers` row (both in one command; the same read, for `deletedUsers`
+alone, when the commit turns out to have created the account's counter); the pure plan (each `change` applied to the row as read,
+changes to one row chained in order); if anything changed, one `findOneAndUpdate` raising `head` by the
+number of changes; one bulk write per collection; one for the tombstones if any; one `insertMany` for
+the ops; commit. Five round trips for one changed row and five for 200 rows of one collection; six for a
+create and for an account's first commit; nine at most when one batch creates, changes and deletes. A commit that changes nothing is the read alone.
+The door forces `_id` and `user` on what a change returns, ignores any `rev` or `updatedTs` in it, and
+stamps by `nextUpdatedTs` with the same following anchors as `stampedUpdatePipeline` (a parity test
+runs both). The op of an update or create carries the stored row; the op of a delete carries the row
+that went. A row that reappears (recreated, or moved back) loses its tombstone in the same commit
+and is stamped strictly past the `updatedTs` it had when it went (the tombstone keeps that as
+`lastUpdatedTs`; within one commit the chain carries it), also when that stamp is ahead of the clock.
+A value that is not plain data (a `Date`, an `ObjectId`, a `Binary` on a stored row) passes through
+the door as it is and is compared by value.
+A unique-key refusal (an id another account holds, a second live row for one Google event) ends the
+commit with `EntityKeyConflictError` and nothing stored; whether a batch goes on without that change
+is the caller's decision in step 4. One commit takes at most 1,000 changes.
+
+**Conflicts.** Mongo does not make the later of two transactions wait; it fails it at once. The door
+runs it again (up to 25 runs, 5 to 50 ms apart, about a second in all), and retries a commit whose
+answer was lost as a commit only, three times, before reporting the outcome as unknown. Commits of one
+account inside one server instance queue in memory, so with one Cloud Run instance the real conflicts
+are a second instance during a deploy and writers not yet moved. Measured locally with two and three
+tight loops on one account: 99 % of commits need one run, but the loser of a conflict keeps losing
+about three races in four while the other side commits back to back, and single commits needed 12 to
+17 runs. That is why the budget is 25 short tries and not the original 8 long ones, and why the speed
+test fails a run in which any commit needed more than 12. If step 4 shows this in real traffic, the
+remedy is a per-account lease taken before the transaction (one more round trip), not more retries.
+
+**Time (added after review).** The op identities are allocated inside the transaction, and what a
+transaction wrote becomes visible when it commits; the pull holds its cursor back five seconds
+(`lib/pullHoldback.ts`) and skips for good what appears behind it. So the loop is timed
+(`TransactionPolicy`): the body of one run may take 2 s — each of its operations carries what is left
+as its driver timeout, so a stalled connection is cut and dropped by the driver — and a run past that
+is aborted and run again, with new identities, never committed. The commit is sent, and re-sent while
+its result is unknown, only until 4 s after the run began — what is left is read after the wait before
+a re-send, and a commit is never sent with less than a millisecond of it (the driver takes a timeout
+of zero or less for no limit at all); the whole call gives up after 10 s. The
+account's in-memory queue is released in every one of these cases.
+
+What cannot be closed is the commit command itself. Once it is sent the attempt cannot be restamped:
+the only safe thing to do with a commit of unknown result is to send the same commit again. If it is
+still unknown at 4 s the door throws `TransactionOutcomeUnknownError` and logs the op ids
+(`[commit] the result of a commit is unknown`); if a commit call returns successfully later than the
+holdback (an event-loop stall), it logs them too (`[commit] ops committed later than the pull
+holdback`). In both cases the server may make those ops visible after a device has pulled past their
+timestamps, and that device never gets them as ops. **What remains, and what covers it:** the rows of
+such a commit reach the device through the replica check (once per app start, hourly, "Check sync
+now"), which compares rows and also removes a row the server no longer holds — so the device converges
+within the hour; what it does not get is the op-by-op delivery in between, and nothing server-side
+re-reads those ops either (the caller got an error, so its Google leg did not run: the missed-push
+sweep and the backfill are what pick that up, as for any failed push). The exposure ends in Phase 3:
+a pull by `rev` cannot be overtaken, because an account's commits are serialized on its counter and
+their revisions become visible in order.
+
+**`TransactionOutcomeUnknownError`: the rule for step 4, per kind of caller.** The commit may or may
+not have happened, and may still happen within seconds. Nothing external is done on it, and it is
+never answered as a success:
+
+| Caller | What it does |
+|---|---|
+| `/sync/push` apply of a device op | Answers 503 for the batch; the device keeps the op and sends it again. Safe because the apply's `change` decides from the row as read: if the first commit landed, the replay finds the row at or past the op and returns `'unchanged'` — no second op. |
+| `/v1` and MCP writes | 503 with a retryable error code. An update, delete, trash or complete is idempotent by the same argument. A create must have its id (caller-supplied, or generated) **before** the commit and must be found by that id on the retry — the existing idempotent-replay path — so a retry cannot make a second row. |
+| Background writers (calendar inbound sync, routine regeneration, brief sweep, maintenance) | Stop the unit of work, advance no cursor: a Google sync token, a brief batch state or a "last run" stamp is written only after a commit that is known. The next scheduled run derives its changes from the rows as they are, so a commit that did land is a no-op then. |
+| Writers with an effect after the commit (Google pushback, web push, SSE, webhooks, the Claude routine start) | The effect is not performed: there are no confirmed ops to fan out. For rows linked to Google the periodic sync's missed-push sweep and backfill re-push what did land; a notification is not sent late. |
+| Owner moves | 503; the retry reports `not-owned` for a row the first attempt moved. The caller treats `not-owned` with the row present under the target as done. |
+| Account deletion | Not a caller: it writes outside the door and closes the account to commits (below). |
+
+A caller that must know (none does today) can look one of the logged op ids up in `operations` after
+the commit budget has passed: present means committed. If step 4 finds such a caller, the door should
+hand the ids to it on the error rather than only log them.
+
+**Deleted accounts (added after review).** `deleteUserCompletely` removes rows, writes the
+`deletedUsers` row, and sweeps once more for what "a writer that was already past auth" wrote in
+between. A transaction is exactly such a writer, and its rows become visible only at its commit —
+after a sweep that ran while it was open. Two things close that: a commit that adds a row to an
+account reads `deletedUsers` in its transaction (in the read it makes anyway for the tombstone, so no
+extra round trip for a create and none for a commit that only changes rows it found, except the one
+that creates the account's counter) and is refused with `AccountDeletedError`; and the deletion calls `closeAccountToCommits` after writing the
+tombstone and before the sweep — a plain write to the account's counter, which every commit also
+writes. A commit that raised the counter first makes that write wait until it has committed, so the
+sweep sees its rows; a commit that raises it afterwards gets a write conflict, runs again, and is
+refused by the tombstone it now reads. Reading alone would not do: a snapshot read conflicts with
+nothing. (A commit that only changes rows it found needs no read while the counter is there: when the sweep
+removes those rows its write to them conflicts, and the rerun finds them missing and reads. Between
+the closing and the sweep the rows are still there and the counter is not — so the commit that would
+bring the counter back reads `deletedUsers` too, which costs an account's first commit one round
+trip and nothing after it.) The closing is bounded (5 s, the deletion's time for a best-effort step):
+when it cannot get at the counter in that time the deletion logs it with the account's id and goes on
+to the user row and the sweep, rather than stop half-way with the user already signed out; what that
+can leave is the rows of the one commit that held the counter. The read is a `$lookup` per
+collection from a `$documents` stage, since `$unionWith` is refused inside a transaction; whether the
+shared Atlas tier accepts `$documents` is what the first scenario of the speed test shows on staging
+(it creates rows and deletes them; a refused operator is reported by name, as a FAIL of its own).
+
+**The counter's first row.** Two commits that create an account's counter at once do not need special
+handling: under snapshot isolation the loser's insert is refused as a write conflict like any other,
+not as a duplicate key, and runs again (probed, and tested with a commit injected between another's
+read and write). The branch that turned a duplicate key into a retry could not be reached and is gone.
+
+**The interim rule (from step 4's first commit until step 6).** A writer that has not moved changes a
+row without raising `rev`: a whole-row replace (the apply pipeline) drops it, a stamped `$set` keeps
+the old one. So until the structural test of step 6 passes, **a row's `rev` is not its version and
+nothing may read it** — no query, no comparison, no response. `head` is only an upper bound. The door
+and such a writer cannot overwrite each other's change: a write that lands between the door's read
+and its write makes Mongo refuse the transaction, and the change runs again on the newer row (tested
+with a write injected at exactly that point, and with both hammering one row). What the door cannot
+give yet is the reverse: an un-migrated read-then-replace can still overwrite a commit of the door,
+exactly as it can overwrite any other writer today. Step 5 then renumbers everything.
+
+**`rev` and the rollback floor.** Checked against `20c280e`: its seven op snapshot schemas are strict
+and do not know `rev`, and it strips only `notesEditedTs`, and only from items and routines. A stored
+row with a `rev` would therefore jam `/sync/push` on any device that received it and fail `/v1` and MCP
+edits of that row. So `rev` must not reach a row while `20c280e` is a possible rollback target. This
+build writes none (the door has no caller) and prepares for it: `rev` is in `DEVICE_HIDDEN_FIELDS`, so
+bootstrap (all seven lists now), pull, the replica-check rows, webhook payloads and the three routes
+that answer with a raw row drop it, and the apply pipeline drops one handed in; all seven schemas
+accept it. `tests/revFloor.test.ts` pins this, as `notesAnchorFloor.test.ts` does for the anchor.
+**The build that lands steps 1 to 3 is therefore the rollback floor from step 4 on** (see §7).
+Devices get `rev` in Phase 3, through the new routes only.
+
+**Running the gate (step 3).** Staging and production are two databases on **one** Atlas cluster of
+the free shared tier (`docs/gcp-deploy-plan.md`), so the run takes capacity from production's users
+although it writes only throwaway collections in `gtd_staging`. A free cluster takes 100 read and
+write operations a second from everybody together and makes a connection that goes over wait one
+second (MongoDB Atlas documentation, "Atlas Free Cluster Limits"; it does not say whether an
+operation is a command or a document, so the run counts a command as one and each document as one
+more). The run is sized for that: about 6,400 document operations in about 1,500 commands; after
+every step it waits for what the step really sent — booked from the driver's command events, one
+wait at a time also for two committers — at 20 a second; about 6 minutes next to the database, about
+8 from a laptop. A commit of a single committer gets one run: the door's own retry would send a
+stalled commit again before any stop rule saw it, so those committers run with `maxAttempts: 1` and a
+stall is a failed commit that ends the run. Only the two committers of one account keep the retries;
+the worst case — all 25 runs for each of their 30 commits, every commit command sent three times —
+is about 11,600 operations in about 10 minutes, and is printed before the run starts. The largest burst is one 200-row commit (603 operations, a full
+sync-push page); today's 600-round-trip write of 200 rows is never run but extrapolated from the
+50-row batch, and the rows that are written one by one are spread over the pace. A ping goes before
+every commit, and every commit is looked at as it comes back: the run ends (INCONCLUSIVE) at the
+first one that fails, at a scenario's first commit that is over the scenario's own limit (its round
+trips taken off — never compared with its round trips alone), at one that takes half a second longer
+than the ones before it, and when the ping doubles. It asks for
+`--confirm-shared-cluster` (or the database name typed) before it starts.
+
+**If the 200-row commit is held up for a second, that is consistent with the tier's cooldown — not
+proof of it.** 603 operations in one burst against an allowance of 100 a second is the likely place
+(the 50-row commit, 153, possibly already). The run claims that much only for a commit about a second
+(0.8 to 2.5 s) over the median of at least two before it; one such delay can also be the network, and
+a second run held up at the same size is what makes it likely. The report then says in plain words
+what happened and what it would mean: the scenarios that ran clean before it stand; a commit of that
+size could not meet its limit on this tier however its rows are written (one by one they are more
+operations, not fewer); and the gate for it would be settled by a decision about the tier, or by
+keeping a commit below the allowance, not by changing the door. That decision belongs before step 4 moves the writers of large batches (`/sync/push`
+pages, the calendar sync).
+
+```bash
+cd api-server
+export COMMIT_SPEED_TEST_MONGO_URL='…staging connection string…'   # read from the environment, never printed
+npx tsx src/scripts/commitSpeedTest.ts --database gtd_staging --confirm-shared-cluster
+```
+
+It creates collections named `zz_commit_speed_test_<run>_…` in that database, reads and writes only
+those, drops them when it ends, fails or is stopped (Ctrl+C or SIGTERM), and refuses a database named
+like production (`gtd`, anything with `prod` or `live`). `--cleanup-only` drops what a killed run left
+and nothing else. It measures, through the real door and next to today's row-by-row write (read,
+replace, log: three round trips a row): one row; batches of 10, 50 and 200; and two committers of one
+account at once. Before those it creates five rows and deletes them, twice: the commit with the
+`$documents` + `$lookup` read and the tombstones. An operation the tier refuses is reported by name
+and is a FAIL of its own, from any distance (Atlas's catch-all code 8000 counts as one only when its
+message names an operator; otherwise it is "refused by Atlas", a failed commit); a commit that fails for another reason is a FAIL only in
+a run made next to the database (from afar it may be the network: INCONCLUSIVE); a `--quick` run is
+never a PASS.
+
+**What a laptop can and cannot decide.** From a laptop every commit is mostly network, and the
+estimate for the API (each round trip re-priced at `--in-region-rtt-ms`, default 2 ms, an assumption)
+is only as good as the round trip is even. The script therefore prints two bounds — this machine's
+round trips taken off at the fastest ping seen (the most the commit can take from the API) and at the
+slowest — passes only on the first, fails only on the second, and answers **INCONCLUSIVE** in between.
+It prints the distance between them per scenario before it starts; at 100 ms or more of round trip
+that is usually more than the 40 ms the single-row commit is allowed, and **a laptop then cannot give
+a verdict on it**. The run that can is the same script next to the database, with `--in-region`, as a
+one-off Cloud Run job from the staging image (a run given `--in-region` whose fastest ping is above
+15 ms is INCONCLUSIVE: the flag is checked; the script is in the image as
+`build/scripts/commitSpeedTest.js`; commands in `api-server/README.md` § Commit speed test). That job
+also prints the real in-region round trip, which the health route does not expose. The limits:
+
+| Scenario | Limit (estimate for the API) | Why |
+|---|---|---|
+| five rows created, then deleted | p95 ≤ 150 ms | A capture and its trash; in the run mainly for the read of rows that are new and the tombstones. |
+| one row | p50 ≤ 40 ms, p95 ≤ 100 ms | The write behind every capture and check-off; about 100 ms still feels instant, and the commit is one part of the request. |
+| 10 rows / 50 rows | p95 ≤ 150 ms / 400 ms | Nobody waits on these, but the account's other writes queue behind them. |
+| 200 rows | p95 ≤ 1,000 ms, and not slower than today's row-by-row | A background page of a push or a calendar sync; far inside the request timeout, and batching must buy something. |
+| two committers | p95 ≤ 250 ms; ≤ 3 runs per commit on average; ≤ 12 for any one | Only a deploy overlap does this; it may cost retries but must converge, with room left in the budget of 25. |
+| all | no failed commit, no refused operation | |
+
+A run that stopped itself, or in which the plain round trip or the second half of a scenario became
+more than twice as slow, is reported **INCONCLUSIVE** (a throttled tier measures its limiter): read
+what it says happened before running it again. Local numbers, single-node container, 4 cores, default plan: one row 6 ms at the
+median against 5 ms today; five rows created or deleted 8 ms; 200 rows 33 ms against about 810 ms
+extrapolated.
+
+**Left for later, on purpose.** `updateServerOnlyFields` (§4.5) is not built: no writer needs it
+before step 4. The door takes no op sidecars (`gcalMeta`, `detachedCalendar`) and one clock per commit;
+the apply pipeline needs both, and gets them in step 4. `(user, rev)` indexes on the seven collections
+and tombstone expiry belong to Phase 3, which is also where a reader must use majority read concern for
+"`head = N` means everything up to N is visible" to hold across a failover. The API does not refuse to
+boot on a standalone; the door fails with a message that names the fix, and both test suites check
+first. Atlas is always a replica set.
+
 ### Phase 3: revisions end to end (large)
 
 1. `GET /sync/changes` and a new `/sync/push` answer (§4.2, §4.3), served next to the old routes.
@@ -566,6 +796,16 @@ against API edits without losing either.
 5. The fingerprint switches from `updatedTs` to `rev`.
 6. Tombstones are kept for 45 days, longer than the 30-day device expiry. A device whose cursor is older
    than the oldest tombstone does a full sync, and the fingerprint removes leftovers.
+   **A tombstone may expire only when no device can still hold the row.** Two things rest on it. The
+   device learns from the tombstone that the row went. And the tombstone carries the `updatedTs` the row
+   had when it went (`lastUpdatedTs`): a row created again under the same id is stamped past it, and
+   without the tombstone the door stamps from the clock alone — at or below what a device still holding
+   the old row has, when that stamp was ahead of the clock, and the device then keeps the old row. So
+   the expiry must be tied to the devices, not only to a number of days: a tombstone goes when every
+   device of the account either has a cursor past the tombstone's `rev` or has itself expired (and
+   therefore starts from a full sync, which holds no old row). The 45 days are the upper bound that
+   makes this true for a device that never comes back; the purge must check the cursors for the ones
+   that do, and must not be shortened below the device expiry.
 
 *Done when:* the convergence test (§6) passes with **healing switched off**.
 
@@ -638,7 +878,7 @@ set; a longer run is available on demand. The six findings in §2 and §3 are it
 | Cloudflare daily request limit | One digest request per account per page load, then at most one per hour, and only after a pull landed. A healthy check is that single request. |
 | Transaction contention during a big calendar sync | Batch rows per commit; keep Google calls outside; measured at the phase 2 gate. |
 | Old tabs after a release | Old routes keep working until phase 5. |
-| Rollback | The **rollback floor** is commit `20c280e` (`a5a28f0` plus the notes-anchor floor change `f602f3e` and its test fix); it ships before Phase 1's groundwork. From the floor up, phases 0 to 2 are server-compatible both ways: the floor accepts `notesEditedTs` on item and routine snapshots from every path, never stores or logs a value it is handed, drops the stored one on every write it stamps, and strips it from bootstrap, pull and webhook payloads. A row that passes through the floor therefore comes back without an anchor (compared by `updatedTs`, the pre-anchor behaviour) or with one no write has touched since, never with one older than its notes. **Below the floor** (`a5a28f0` itself or older) the strict op schemas refuse the field: rows and op snapshots written by Phase 1 would jam `/sync/push` and fail `/v1` and MCP edits. To go below it, deploy the floor first, then remove the field (steps below), then deploy the older build. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. |
+| Rollback | The **rollback floor** is commit `20c280e` (`a5a28f0` plus the notes-anchor floor change `f602f3e` and its test fix); it ships before Phase 1's groundwork. From the floor up, phases 0 to 2 are server-compatible both ways: the floor accepts `notesEditedTs` on item and routine snapshots from every path, never stores or logs a value it is handed, drops the stored one on every write it stamps, and strips it from bootstrap, pull and webhook payloads. A row that passes through the floor therefore comes back without an anchor (compared by `updatedTs`, the pre-anchor behaviour) or with one no write has touched since, never with one older than its notes. **Below the floor** (`a5a28f0` itself or older) the strict op schemas refuse the field: rows and op snapshots written by Phase 1 would jam `/sync/push` and fail `/v1` and MCP edits. To go below it, deploy the floor first, then remove the field (steps below), then deploy the older build. Phase 3's IndexedDB upgrade is one-way, so it runs on staging and one of your devices first. **From Phase 2 step 4 on the floor moves up** to the build that lands Phase 2 steps 1 to 3: it is the first that accepts `rev` on every snapshot and keeps it from devices, and `20c280e` does neither (Phase 2, "as built"). |
 
 **Going below the rollback floor.** With the floor build deployed (it no longer writes the field),
 run in mongosh against the database being rolled back, then deploy the older build. Every statement
@@ -651,7 +891,21 @@ db.operations.updateMany({ 'snapshot.notesEditedTs': { $exists: true } }, { $uns
 db.operations.updateMany({ 'detachedCalendar.notesEditedTs': { $exists: true } }, { $unset: { 'detachedCalendar.notesEditedTs': '' } });
 ```
 
-A device never holds the field (no build sends it one), so nothing has to be cleared on devices.
+**Going below the Phase 2 floor** (only once step 4 has put a `rev` on any row): with the Phase 2
+floor build deployed, run the following, then deploy the older build. The two collections are dropped
+because an older build's account deletion and export do not know them.
+
+```js
+['items', 'routines', 'people', 'workContexts', 'reviewInboxes', 'itemBriefs', 'claudeAsks'].forEach((name) =>
+    db.getCollection(name).updateMany({ rev: { $exists: true } }, { $unset: { rev: '' } }),
+);
+db.operations.updateMany({ 'snapshot.rev': { $exists: true } }, { $unset: { 'snapshot.rev': '' } });
+db.operations.updateMany({ 'detachedCalendar.rev': { $exists: true } }, { $unset: { 'detachedCalendar.rev': '' } });
+db.userSyncState.drop();
+db.entityTombstones.drop();
+```
+
+A device never holds either field (no build sends it one), so nothing has to be cleared on devices.
 The client needs no floor: a queue row's `pushAttempted` mark sits on the op envelope, which the
 server does not validate strictly, and the previous client build ignores it.
 
@@ -707,3 +961,26 @@ Found by reading the plan against `main` at `bcb56c2`; all are folded in above.
 4. Atomic local writes come before the healer (phase 1).
 5. Write stamps respect the Google anchors and the notes comparison (phases 0 and 1).
 6. Fast device clocks are a root cause (R7, phase 0).
+
+## 10. Corrections made on 2026-12-27 (building Phase 2 steps 1 to 3)
+
+All are folded in above.
+
+1. Mongo does not retry a conflicting transaction and does not queue it; the door retries, bounded,
+   and one instance queues an account's commits in memory (§4.5, Phase 2 "as built").
+2. `rev` is one number per change, not per commit (§4.1).
+3. `rev` on a stored row is **not** safe at the rollback floor `20c280e`; the build of steps 1 to 3
+   becomes the floor from step 4 on, with its own steps for going below (§7).
+4. Until step 6 a row's `rev` can be missing or stale, so the backfill of step 5 renumbers every row and
+   runs after step 4 is fully deployed (Phase 2).
+5. A recreated or returning row loses its tombstone in the commit that brings it back, so a tombstone
+   and a live row never coexist for one id in one account (Phase 2 "as built"; Phase 3 can rely on it).
+6. "Everything up to `head` is visible" needs majority read concern on the reader to survive a
+   failover; noted for Phase 3.
+7. A tombstone may expire only when no device can still hold the row: it tells the device the row went,
+   and it holds the stamp a recreated row must pass (Phase 3, step 6).
+8. Closing an account to commits removes its counter, so the commit that would create the counter again
+   reads `deletedUsers` as well — an account's first commit is six round trips (Phase 2 "as built").
+9. The free cluster's allowance (100 operations a second, one second of waiting over it) is a limit on
+   the size of a commit as much as on the speed test: a 200-row commit is about 600 operations in one
+   burst. The gate reports a hold-up there as a finding about the tier (Phase 2, "Running the gate").

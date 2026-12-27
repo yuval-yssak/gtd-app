@@ -38,7 +38,7 @@ npm run typecheck    # tsrs --noEmit — source and src/tests
 npx vitest run src/tests/auth.test.ts   # single test file
 ```
 
-API tests need a local Mongo. Use a throwaway container: `docker run -d --rm --name gtd-test-mongo -p 27017:27017 mongo:8.0`.
+API tests and the e2e suite need a local Mongo that is a **replica set** (the commit door, `lib/commitEntityChanges.ts`, writes in transactions): `./scripts/start-test-mongo.sh` from the repo root starts — or restarts — the single-node `gtd-test-mongo` container. A standalone container from the old `docker run … mongo:8.0` command stops both suites up front with the command that replaces it.
 
 ### Client (`cd client`)
 ```bash
@@ -346,7 +346,7 @@ After any code change — bug fix, feature, or refactor — run the following cy
 
 A stop hook (`scripts/post-change-checks.sh`) runs the client / api-server / e2e blocks **in parallel** after each Claude response. It exits 2 (blocking) on any failure so Claude is automatically re-invoked until everything is green. It skips entirely unless a PostToolUse hook wrote the `.claude/.edited-this-turn` sentinel (one edited path per line) — a manual rerun after the sentinel is consumed is a silent no-op.
 
-- **90-second cap.** Every block runs under one wall-clock budget (`GTD_HOOK_BUDGET_SECONDS`, default 90). A block that hits it is killed with its whole process group and reported as a failure. A healthy run takes about 20s (client ≈ 20s, one e2e spec ≈ 15s), so a timeout means something is broken — most often a stopped `gtd-test-mongo` container (every API write then 500s and each e2e test fails slowly), a spec that grew too big, or lost concurrency. Fix the cause; do not raise the budget.
+- **90-second cap.** Every block runs under one wall-clock budget (`GTD_HOOK_BUDGET_SECONDS`, default 90). A block that hits it is killed with its whole process group and reported as a failure. A healthy run takes about 20s (client ≈ 20s, one e2e spec ≈ 15s), so a timeout means something is broken — most often a stopped `gtd-test-mongo` container (every API write then 500s and each e2e test fails slowly; `./scripts/start-test-mongo.sh` brings it back), a spec that grew too big, or lost concurrency. Fix the cause; do not raise the budget.
 - **E2E runs only the specs edited this turn**, not every spec in the uncommitted diff (which on a long branch would rerun the same specs every turn). The client and api-server blocks still key off the whole diff, so edits made through shell commands are checked too.
 
 **Lint warnings count as failures.** Biome warnings printed by `lint:fix` (typically `noNonNullAssertion` and other "unsafe fix" categories) must be cleaned up in the same turn that surfaces them. Do not finish a turn while warnings remain, even if the script exits 0. The preferred fix for `arr[0]!` in tests is destructure-then-narrow:
@@ -394,7 +394,7 @@ cd client && npm run dev
 - **Push-triggered**: push to the `staging` or `production` branch when `api-server/**` changes → auto-runs `.github/workflows/deploy-api.yml`
 - **Manual**: `./scripts/deploy.sh api staging|production` — triggers the same workflow via `gh workflow run`
 - Track progress: https://github.com/yuval-yssak/gtd-app/actions/workflows/deploy-api.yml
-- CI (`.github/workflows/ci.yml`, on push to `main` and PRs) runs **only** the api-server typecheck/lint/test against a Mongo service container. Client, e2e and mcp-server checks run locally through the stop hook, not in CI. CI uses `npm install`, not `npm ci`, because macOS-generated lock files record unresolved optional WASM peers that `npm ci` rejects.
+- CI (`.github/workflows/ci.yml`, on push to `main` and PRs) runs **only** the api-server typecheck/lint/test against a single-node Mongo replica set that a workflow step starts with `scripts/start-test-mongo.sh`. Client, e2e and mcp-server checks run locally through the stop hook, not in CI. CI uses `npm install`, not `npm ci`, because macOS-generated lock files record unresolved optional WASM peers that `npm ci` rejects.
 
 `gh` write operations on this repo need the active account `yuval-yssak` (not `yuval-winn-ai`). A working `git push` does not imply `gh` is on the right account.
 

@@ -13,8 +13,10 @@ npm run dev            # starts on http://localhost:4000 with hot reload
 Or with Docker:
 
 ```bash
-docker compose up      # MongoDB on :27017, API on :4000
+docker compose up      # MongoDB on :27017 (a single-node replica set), API on :4000
 ```
+
+MongoDB must be a **replica set**, locally too: synced rows are going to be committed in transactions (§ The commit door), which a standalone `mongod` refuses. For tests and e2e, `../scripts/start-test-mongo.sh` starts a single-node one in the `gtd-test-mongo` container; both suites check for it before they start and name the fix.
 
 ## Commands
 
@@ -64,6 +66,8 @@ src/
 │   ├── peopleDAO.ts               # Contacts
 │   ├── workContextsDAO.ts         # Context tags
 │   ├── deviceSyncStateDAO.ts      # Per-device sync cursors
+│   ├── userSyncStateDAO.ts        # Per-account revision counter (commit door)
+│   ├── entityTombstonesDAO.ts     # What the commit door removed, and at which revision
 │   ├── pushSubscriptionsDAO.ts    # Web Push endpoints
 │   ├── calendarIntegrationsDAO.ts # OAuth tokens (encrypted at rest)
 │   └── calendarSyncConfigsDAO.ts  # Per-calendar sync state + webhooks
@@ -267,6 +271,18 @@ Pull delivers the history a device has not seen; nothing in it can show that a d
 - **`blocked`.** A device whose unsent changes are a day old and were refused by the server (a 4xx other than 401 — not offline, not a 5xx) cannot be checked and says so; logged as an error once a day per device (`lastBlockedReportTs`), with `oldestUnsentAt` (an ISO datetime, 400 otherwise). Nothing is stamped but `lastBlockedReportTs` — not `lastCheckReportTs`, not `firstCheckReportTs`: nothing was compared. From a device without a row it is information.
 - A build that does not know the routes never calls them; a client against a server without them gets 404 and makes no "verified" claim beyond "a pull landed".
 
+### 1c. The commit door (transactions; no writer uses it yet)
+
+`lib/commitEntityChanges.ts` is the one function every write to a synced row is going to pass through (docs/plans/sync-convergence.md §4.1; Phase 2 moves the writers once the speed test below has passed on staging). `commitEntityChanges(userId, origin, changes)` runs **one MongoDB transaction** that reads the rows, applies each caller-supplied pure `change` to the row as it is, and commits together: the rows, the account's revision counter (`userSyncState.head`), a tombstone per removed row (`entityTombstones`), and one op per change. The door assigns `rev` (one number of the counter per change), `updatedTs` (strictly past the stored one, by the rule of `lib/monotonicStamp.ts`) and the op; `'unchanged'` commits nothing. `commitOwnerMove` does the same over two accounts.
+
+- **Round trips:** read, counter, row write, op insert, commit — five for one row and five for two hundred rows of one collection. A commit that names a row the account does not hold (a create) makes one more read, which fetches that row's tombstone and the account's `deletedUsers` row together, and so does the commit that creates the account's counter (its first); at most nine when a batch creates, changes and deletes at once. Pinned by `tests/commitEntityChanges.test.ts`.
+- **A row that comes back** after a delete (or after a move away) is stamped past the `updatedTs` it last had — the tombstone keeps it as `lastUpdatedTs` — so a device still holding the old row takes the new one for newer.
+- **Time.** Ops are stamped inside the transaction and become visible at the commit, and the pull skips for good what appears more than `CURSOR_HOLDBACK_SECONDS` (5 s, `lib/pullHoldback.ts`) behind its cursor. So one run of a transaction may take 2 s (every operation carries what is left as its driver timeout; a run past it is aborted and run again with new stamps, never committed), no commit is sent or re-sent more than 4 s after its run began, and a call gives up after 10 s — the account's queue is free again then, whatever the connection did. A commit that still came back later than the holdback, or whose result stayed unknown, is logged as an error with the op ids (`[commit] … later than the pull holdback`, `[commit] the result of a commit is unknown`): devices that pulled in between have skipped those ops, and get the rows from the replica check instead.
+- **Deleted accounts.** A commit that adds a row reads `deletedUsers` in its transaction and is refused with `AccountDeletedError` once the deletion is recorded. A commit already past that read is stopped by `closeAccountToCommits`, which `deleteUserCompletely` calls after writing the tombstone and before its last sweep: it writes the account's counter, which conflicts with any commit that has not committed yet, and removes it — a later commit that would create it again reads `deletedUsers` and is refused, also when it only changes rows the sweep has not reached. The call is bounded (5 s); when it fails the deletion logs `[delete-user] could not close the account to commits` with the user id and goes on. A commit that was running just then may have left rows behind; the remedy is to run the deletion again for that id — `npx tsx --env-file=.env src/scripts/deleteUser.ts --user-id <id>` accepts an id that is already deleted, closes the account and sweeps once more.
+- **Conflicts:** MongoDB does not queue one transaction behind another; the later one fails and the door runs it again on the newer rows (`lib/transactionRetry.ts`: up to 25 runs, about a second). Commits of one account inside one server instance queue in memory instead, so the only real conflicts are a second instance during a deploy, and writers that have not moved to the door yet. A commit whose answer was lost is retried as a commit only, never re-run.
+- **After the commit:** Google calls, SSE, web push and webhooks are the caller's, from the returned ops. Nothing external happens inside the transaction.
+- **`rev` is the server's own for now.** No device receives it (`rowForDevice`), every op snapshot schema accepts it and drops a value from outside, and nothing reads it: until every writer has moved, a row written outside the door keeps a stale `rev` or loses it. `tests/revFloor.test.ts` pins that.
+
 ### 2. Real-time Notifications
 
 - **SSE** (`GET /sync/events`) — for open tabs, immediate updates
@@ -419,6 +435,8 @@ DAOs are initialized as singletons in `loadDataAccess()` before the server start
 | PeopleDAO | `people` | `user`, `user+updatedTs+_id` |
 | WorkContextsDAO | `workContexts` | `user`, `user+updatedTs+_id` |
 | DeviceSyncStateDAO | `deviceSyncState` | `user` |
+| UserSyncStateDAO | `userSyncState` | — (`_id` is the user id; one row per account: the revision counter `head`) |
+| EntityTombstonesDAO | `entityTombstones` | `user+rev` (`_id` is `user::entityType::entityId`) |
 | PushSubscriptionsDAO | `pushSubscriptions` | `user` |
 | CalendarIntegrationsDAO | `calendarIntegrations` | `user`, `user+provider` (unique) |
 | CalendarSyncConfigsDAO | `calendarSyncConfigs` | `user`, `integrationId+calendarId` (unique), `webhookChannelId` |
@@ -503,7 +521,7 @@ Item-brief generation (the sweep and `POST /v1/items/:id/brief/generate`) calls 
 
 ## Testing
 
-**Framework:** Vitest with a dedicated `gtd_test` MongoDB database.
+**Framework:** Vitest with a dedicated `gtd_test` MongoDB database, on a single-node **replica set**: `../scripts/start-test-mongo.sh` (from the repo root: `./scripts/start-test-mongo.sh`). The suite checks the deployment before the first test (`tests/globalTeardown.ts`) and stops with the command to run when it finds a standalone. Majority-acknowledged writes on the replica set make the suite about 15% slower than it was on a standalone.
 
 ```bash
 npm test                          # all tests
@@ -527,6 +545,85 @@ Tests run sequentially (`fileParallelism: false`) because they share MongoDB col
 ## Scripts
 
 One-shot maintenance scripts live in `src/scripts/`. Run them via `tsx`, against the same `.env` the server uses.
+
+### Commit speed test (`commitSpeedTest.ts`)
+
+Measures the commit door on a given MongoDB next to the way the same rows are written today — the gate before the writers move to it. It creates collections named `zz_commit_speed_test_<run>_…`, works only in those, and drops them when it ends, fails or is stopped with Ctrl+C or SIGTERM; it refuses a database named like production and has no default database; the connection string is read from the environment and never printed.
+
+**The cluster is shared with production.** Staging and production are two databases on one Atlas cluster of the free shared tier (`docs/gcp-deploy-plan.md`), so a run against `gtd_staging` takes capacity from production's users although it writes nothing of theirs. A free cluster takes 100 read and write operations a second from everybody on it together, and makes a connection that goes over wait one second (MongoDB Atlas documentation, "Atlas Free Cluster Limits"). The page does not say whether an operation is a command or a document, so the run counts a command as one and every document it writes or brings back as one more, and paces on that. It is small and paced by default, and does not start until it is told you know this (`--confirm-shared-cluster`, or the database name typed at its prompt):
+
+| | Default run |
+|---|---|
+| Load | about 6,400 document operations in about 1,500 commands (the numbers it prints before it starts come from `plannedLoad`; what it really sent is printed with the report) |
+| Pace | after every step it waits for as long as what the step sent takes at 20 operations a second, against the 100 of the tier — no credit for time that went by earlier; `--ops-per-second` changes it, and more than 50 is refused on a shared cluster |
+| Booking | from the driver's command events, as they happen; the waits are taken one at a time, also while two committers write side by side. The client must be created with `monitorCommands: true` — the run refuses one that is not, since nothing would be booked and it would go unpaced |
+| Worst case | about 11,600 document operations, about 10 minutes next to the database (`worstCaseLoad`, printed before the run starts). A commit of a single committer gets **one run** (`maxAttempts: 1`): one that stalls or conflicts is not sent again by the door's own retry, it fails and ends the run. Only the two committers of one account keep the door's retries — that is what `concurrent` measures — and the worst case is every one of their 30 commits needing all 25 runs, plus every commit command sent three times for a lost answer |
+| Largest burst | one 200-row commit through the door: 603 operations, what a full `/sync/push` page costs. Seeding goes in 20 rows at a time, and rows written one by one are spread over the pace row by row |
+| Duration | about 6 minutes next to the database, about 8 from a laptop 100 ms away |
+| First | a few rows created and deleted, twice (`churn`): the commit with the door's `$documents` + `$lookup` read and its tombstones. An operation the tier **refuses** is reported by its name and is a FAIL of its own, from any distance. Atlas answers many things with one catch-all code (8000, `AtlasError`): such an answer is reported as "refused by Atlas", and counted against an operation of the door only when its message names an operator — a quota is a failed commit, not a refused operation |
+| Not run | 200 rows written one by one (600 round trips a commit) — extrapolated from the 50-row batch, row for row, and marked `today*` |
+| Stops by itself | at the first commit that fails (a single committer's commit that stalls fails: it has one run); at a scenario's first commit that is over the scenario's own limit with its round trips taken off; at a commit that takes half a second longer than the ones before it; when two commits in a row take more than double; when the later commits of a scenario are much slower than its earlier ones; when the plain round trip (a ping before every commit) doubles. Verdict INCONCLUSIVE, the scenario marked `cut short`, later scenarios not run |
+
+**When a commit is held up.** A commit that takes about a second longer (0.8 to 2.5 s) than the median of at least two commits before it is **consistent with** the tier's limiter, and the 200-row commit (603 operations in one burst) is the likely place — possibly already the 50-row one. It is not proof: one such delay can also be a stall of the network or of the cluster for another reason, and a second run held up at the same size is what makes it likely. The report says so under `WHAT HAPPENED, AND WHAT IT MEANS FOR THE GATE`: which commit, how large, the documented limit, which scenarios ran clean before it (their numbers stand), and that — if it was the limiter — a commit of that size cannot meet its limit on this tier however its rows are written, to be settled by a decision about the tier or about the size of a commit, not by changing the door. A slow commit outside that pattern (a shorter or a much longer delay) stops the run without that explanation. A run that ends at a scenario's very first commit has no median to compare with; when that commit alone sends more than a second's allowance, the report says that this is what the limiter would look like, that it is not proven, and that a repeat run would likely end the same way. A first commit is never compared with its round trips alone: 200 rows are work, and a first 200-row commit of 600 ms is inside its limit of 1,000 ms and the run goes on.
+
+```bash
+cd api-server
+export COMMIT_SPEED_TEST_MONGO_URL='…connection string of the cluster to measure…'
+npx tsx src/scripts/commitSpeedTest.ts --database gtd_staging --confirm-shared-cluster   # measure, print the verdict
+npx tsx src/scripts/commitSpeedTest.ts --database gtd_staging --cleanup-only             # only drop what a killed run left
+
+# The local container, which nobody else uses: no pacing needed.
+COMMIT_SPEED_TEST_MONGO_URL=mongodb://localhost:27017 npx tsx src/scripts/commitSpeedTest.ts --database gtd_commit_speed_test --own-cluster --ops-per-second 100000 --in-region
+```
+
+**What the verdict is worth from a laptop.** The API runs next to the database; a laptop does not, so every commit it measures is mostly network. The script re-prices each round trip, and because it cannot know what each of a commit's round trips really took, it gives two numbers: the estimate with this machine's round trips counted at their **fastest** ping (an upper bound: the gate passes only on this one) and at their slowest (a lower bound: the gate fails only on this one). In between the verdict is **INCONCLUSIVE**. The distance between the two — five round trips times the unevenness of the ping — is printed per scenario before the run starts. At 100 ms or more of round trip that is typically tens of milliseconds, more than the single-row limit of 40 ms: **a laptop then cannot give a trustworthy verdict on the single-row commit, and the run says so.** A PASS from afar also rests on `--in-region-rtt-ms` (default 2), which is an assumption until measured. For the upper bound the round trips are taken off only as often as every commit of the scenario certainly made them (its smallest count: five through the door), not at the scenario's average, which a commit with fewer round trips never made. A commit that **failed** is a FAIL only in a run made with `--in-region`; from afar it may have been the network, and the verdict is INCONCLUSIVE. `--quick` is a smoke run and never a PASS.
+
+**The trustworthy run: next to the database.** The same script as a one-off Cloud Run job in `us-central1`, from the staging image, with `--in-region` (the measurements are then judged as they are, and the first line of its output is the real in-region round trip). The flag is not taken on trust: when the fastest ping of the run is above 15 ms the run was not made next to the database, and its verdict is INCONCLUSIVE. The image holds the script once a commit containing `src/scripts/commitSpeedTest.ts` has been deployed to staging: the Dockerfile compiles all of `src/` except the tests, so it is `build/scripts/commitSpeedTest.js` and needs no `tsx`. The connection string is the `MONGO_DB_URL` the deploy workflow puts in the service's environment (it is a plain environment variable there, not a Secret Manager secret), copied without being shown:
+
+```bash
+REGION=us-central1
+SERVICE=gtd-api-staging
+IMAGE=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(spec.template.spec.containers[0].image)')
+
+# The connection string, from the service's own configuration into a file only you can read (JSON is valid YAML).
+( umask 077
+  gcloud run services describe "$SERVICE" --region "$REGION" --format=json \
+    | jq '{COMMIT_SPEED_TEST_MONGO_URL: (.spec.template.spec.containers[0].env[] | select(.name == "MONGO_DB_URL") | .value)}' \
+    > /tmp/commit-speed-test-env.yaml )
+
+# --max-retries 0: FAIL and INCONCLUSIVE exit non-zero, and a retry would put the load on the cluster again.
+gcloud run jobs create commit-speed-test --region "$REGION" --image "$IMAGE" \
+    --env-vars-file /tmp/commit-speed-test-env.yaml \
+    --command node \
+    --args build/scripts/commitSpeedTest.js,--database,gtd_staging,--in-region,--confirm-shared-cluster \
+    --max-retries 0 --task-timeout 20m --tasks 1
+rm /tmp/commit-speed-test-env.yaml
+
+gcloud run jobs execute commit-speed-test --region "$REGION" --wait
+gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="commit-speed-test"' \
+    --freshness 30m --order asc --format 'value(textPayload)'
+
+# Only if the output does not end with a VERDICT line (the task was killed before it could clean up):
+gcloud run jobs execute commit-speed-test --region "$REGION" --wait \
+    --args build/scripts/commitSpeedTest.js,--database,gtd_staging,--cleanup-only
+
+gcloud run jobs delete commit-speed-test --region "$REGION" --quiet
+```
+
+**Network and identity.** The deploy workflow (`.github/workflows/deploy-api.yml`) passes no VPC connector, no egress setting and no service account to `gcloud run deploy`, and reads no secret from Secret Manager — so a job created as above reaches Atlas the way the service does (public egress from Cloud Run's own addresses, which the cluster's IP access list therefore already admits) and needs no extra role. `gcloud run deploy` keeps settings of earlier revisions that the workflow does not name, though, so check once that nobody set one by hand, and give the job the same flags if so:
+
+```bash
+gcloud run services describe "$SERVICE" --region "$REGION" --format=json \
+    | jq '{serviceAccount: .spec.template.spec.serviceAccountName, network: (.spec.template.metadata.annotations | with_entries(select(.key | test("vpc|network"))))}'
+# a connector or an egress setting there → add --vpc-connector / --vpc-egress (or --network / --subnet) to `jobs create`;
+# a service account other than the default → add --service-account
+```
+
+The job's configuration holds the connection string for as long as the job exists, exactly as the service's does; deleting the job removes it. An execution that ends FAIL or INCONCLUSIVE is shown as failed by Cloud Run: that is the exit code, not a crash. These commands were written from the Dockerfile and the deploy workflow and have not been run.
+
+**The in-region round trip, without the job.** `GET /health` round-trips a `ping` to the database but answers `{ "status": "ok" }` with no timing, so the number cannot be read from its body. Cloud Run's request log of a `/health` request does carry `httpRequest.latency`: the ping plus the handler's own overhead, so an upper bound on the round trip — good enough to check that the default of 2 ms is not too low (`gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="gtd-api-staging" AND httpRequest.requestUrl:"/health"' --freshness 1d --limit 20 --format 'value(httpRequest.latency)'`, after requesting the route a few times; startup-probe requests are not logged). Not checked against the live service.
+
+It prints what it sent, what it measured and — unless `--in-region` — the estimate for the API with both bounds and the resolution. Limits and their reasoning: `GATE_LIMITS` in `scripts/commitSpeedTestReport.ts`. A commit that fails ends the run; it is counted and its cause is printed (scrubbed). Exit code 0 PASS, 1 FAIL, 3 INCONCLUSIVE, 2 refused or failed to run (a failed clean-up names `--cleanup-only`), 130 stopped.
 
 ### Delete a user (`deleteUser.ts`)
 

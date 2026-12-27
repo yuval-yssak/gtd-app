@@ -15,11 +15,6 @@ jobs:
         defaults:
             run:
                 working-directory: api-server
-        services:
-            mongodb:
-                image: mongo:8
-                ports:
-                    - 27017:27017
         env:
             MONGO_DB_URL: mongodb://localhost:27017
             # Dummy OAuth credentials — real values not needed; actual HTTP calls are mocked in tests
@@ -48,6 +43,12 @@ jobs:
             # zod / MCP SDK imports from mcp-server/node_modules. --ignore-scripts skips its `prepare` build.
             - run: npm install --ignore-scripts
               working-directory: mcp-server
+            # Not a `services:` container: the suite needs a replica set (synced rows are committed in
+            # transactions), and a service container cannot be given `--replSet`. The script starts one
+            # node, initiates the set under a name the runner can reach, and waits for the primary —
+            # the same script developers run locally.
+            - run: ./scripts/start-test-mongo.sh
+              working-directory: .
             - run: npm run typecheck # tsrs --noEmit (source + src/tests)
             - run: npm run lint # biome lint + format
             - run: npm test # vitest

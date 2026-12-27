@@ -14,6 +14,7 @@ import { isDuplicateKeyError } from '../lib/applyEntityOp.js';
 import { applyAndPublishOperations, OperationValidationError, type RawOperation } from '../lib/applyOperation.js';
 import { COMMIT_HASH_PATTERN } from '../lib/commitHash.js';
 import { EXPECT_USER_ID_REQUIRED, namedAccount, resolveDeviceAccount, SESSION_USER_MISMATCH } from '../lib/deviceAccount.js';
+import { CURSOR_HOLDBACK_SECONDS } from '../lib/pullHoldback.js';
 import { cutToLimit, isCursorAfter, nextPullCursor, parsePullLimit, shouldCarryRestOfWindow, withRestOfWindow } from '../lib/pullPaging.js';
 import { computePurgeFloor, STALE_DEVICE_DAYS } from '../lib/purgeFloor.js';
 import { type ReassignParams, reassignEntity } from '../lib/reassignEntity.js';
@@ -111,18 +112,6 @@ function dropServerWrittenOps(ops: ClientOp[], deviceId: string): ClientOp[] {
     }
     return accepted;
 }
-
-/**
- * How far behind the wall clock the advertised pull/bootstrap cursor is held. Op `(ts, _id)`
- * identities are allocated at write time (see lib/opIdentity.ts), but allocation and the Mongo
- * commit are not atomic: a concurrently-built batch, an event-loop stall, or cross-instance clock
- * skew can land an op in the collection AFTER a pull has already read past its `ts`. Because the
- * client cursor is strictly forward-only, that op would be permanently skipped. Holding the
- * advertised cursor this far back means every op committed within the window is re-checked by the
- * next pull — re-delivery is idempotent (LWW snapshots), losing an op is not. Five seconds
- * comfortably covers commit lag and NTP-level skew without meaningfully growing pull payloads.
- */
-const CURSOR_HOLDBACK_SECONDS = 5;
 
 /**
  * Read per-call so tests exercising purge/floor mechanics can zero the window (a real 5s wait per
@@ -374,11 +363,11 @@ export const syncRoutes = new Hono<{ Variables: AuthVariables }>()
         return c.json({
             items: items.map(rowForDevice),
             routines: routines.map(rowForDevice),
-            people,
-            workContexts,
-            reviewInboxes,
-            itemBriefs,
-            claudeAsks,
+            people: people.map(rowForDevice),
+            workContexts: workContexts.map(rowForDevice),
+            reviewInboxes: reviewInboxes.map(rowForDevice),
+            itemBriefs: itemBriefs.map(rowForDevice),
+            claudeAsks: claudeAsks.map(rowForDevice),
             serverTs,
             serverId: bootstrapCursor.id,
         });

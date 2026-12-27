@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { BRIEF_LENGTHS } from '../../types/entities.js';
-import { isoDateTime, nonEmptyString } from './shared.js';
+import { isoDateTime, nonEmptyString, storedRevision } from './shared.js';
 
 export const briefOriginSchema = z.enum(['model', 'user', 'agent', 'skipped']);
 export const briefLengthSchema = z.enum(BRIEF_LENGTHS);
@@ -23,6 +23,7 @@ export const ItemBriefSnapshotSchema = z
         generatedTs: isoDateTime,
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
     })
     .strict()
     // `_id` and `itemId` are the same key by design (one brief per item) — a row where they

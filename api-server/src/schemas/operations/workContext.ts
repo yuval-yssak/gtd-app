@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isoDateTime, nonEmptyString } from './shared.js';
+import { isoDateTime, nonEmptyString, storedRevision } from './shared.js';
 
 export const WorkContextSnapshotSchema = z
     .object({
@@ -9,6 +9,7 @@ export const WorkContextSnapshotSchema = z
         archived: z.boolean().optional(),
         createdTs: isoDateTime,
         updatedTs: isoDateTime,
+        rev: storedRevision,
     })
     .strict();
 

@@ -8,6 +8,7 @@ import { chargeBriefGeneration } from '../../lib/brief/briefCap.js';
 import { briefErrorToHttp } from '../../lib/brief/briefModel.js';
 import { type BriefPlan, executeBriefPlan, type GenerateBriefParams, type GenerateBriefResult, planBriefGeneration } from '../../lib/brief/briefService.js';
 import { loadBrief } from '../../lib/itemBriefs.js';
+import { rowForDevice } from '../../lib/serverOnlyFields.js';
 import { presentItem } from './projections/item.js';
 
 /**
@@ -92,7 +93,10 @@ async function respond(c: RouteContext, { userId, itemId }: GenerateBriefParams,
     if (!item) {
         return c.json({ error: 'item not found', code: 'not_found' }, 404);
     }
-    return c.json({ outcome: result.outcome, item: presentItem(item, await loadBrief(userId, itemId)), brief: result.brief }, 200);
+    return c.json(
+        { outcome: result.outcome, item: presentItem(item, await loadBrief(userId, itemId)), brief: result.brief && rowForDevice(result.brief) },
+        200,
+    );
 }
 
 export const v1BriefGenerateRoutes = new Hono<{ Variables: BearerVariables }>()

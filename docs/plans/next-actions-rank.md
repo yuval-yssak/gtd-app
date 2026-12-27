@@ -29,7 +29,7 @@ This file is self-contained. Nothing below depends on the conversation that prod
   and jams the client queue); **op identity is stamped at insert time** (`lib/opIdentity.ts`,
   `toServerOperation`); and **every implementation step adds unit + e2e coverage**.
 - Prerequisites to run the checks: API tests need a local Mongo
-  (`docker run -d --rm --name gtd-test-mongo -p 27017:27017 mongo:8.0`); Playwright starts the API
+  (`./scripts/start-test-mongo.sh` — a single-node replica set since the commit door); Playwright starts the API
   with `TZ=UTC BRIEF_FAKE_MODEL=1` and reuses an already-running server **with its own env**, so
   restart any dev server under those vars first; check `lsof -i :4000 -i :4173` before a run. If
   working in a worktree, `./scripts/setup-worktree.sh` copies the gitignored `.env` files. The stop

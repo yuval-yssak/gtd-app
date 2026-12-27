@@ -8,7 +8,7 @@ Endpoint-by-endpoint reference, collection/index inventory and the full `.env` l
 
 Run a single test file: `npx vitest run src/tests/auth.test.ts`
 
-Tests need a local Mongo: `docker run -d --rm --name gtd-test-mongo -p 27017:27017 mongo:8.0`. Do not export staging/prod `MONGO_DB_*` vars into the shell you run tests in — dotenv will not override them and vitest will silently hit the remote DB.
+Tests need a local Mongo that is a replica set — transactions do not run on a standalone: `../scripts/start-test-mongo.sh` (single-node `gtd-test-mongo`; the suite checks before it starts and names the fix). Do not export staging/prod `MONGO_DB_*` vars into the shell you run tests in — dotenv will not override them and vitest will silently hit the remote DB.
 
 The sync-audit suite is separate and hits a real account: `npm run test:sync-audit:setup` then `npm run test:sync-audit`.
 
@@ -170,6 +170,16 @@ Op identity is stamped at insert time, not at handler entry — a run-start time
 **A batch that fails part-way still publishes what settled.** When one row's apply throws, `applyAndPublishOperations` logs the settled ops, runs their fan-out (SSE, web push, Google pushback, webhooks) and reference cascades, and only then rethrows. The client re-pushes the whole batch, but a re-pushed delete finds no row — no Google link to remove, nothing to cascade from — so the first attempt is the only chance. RSVP replays are the exception: they wait for the retry, because replaying twice can notify the organizer twice. An RSVP that changed the item (online or replayed, and the revert after a failed replay) records an `update` op from the stored row (`publishRsvpWrite`), with the Google pushback and the webhook fan-out suppressed (`suppressWebhooks`: the op republishes the row, it is not an `item.completed`).
 
 An op is never deleted or re-inserted to change its sync-issue state: `clearOpFailure` (`lib/opFailure.ts`) unsets the markers in place, and a Retry whose replay throws puts them back (`restoreOpFailure`) so the issue stays visible and retryable. Removing an op takes a change away from every device that has not pulled it yet.
+
+## The commit door (`lib/commitEntityChanges.ts`)
+
+No writer uses it yet (docs/plans/sync-convergence.md, Phase 2 step 4 moves them); these rules hold from the first one that does.
+
+- **`change` is pure and decides from the row it is given.** It runs again on a conflict and on a run that ran out of time, and again on the caller's own retry after an unknown outcome — a replay must come out `'unchanged'`.
+- **Nothing external inside, nothing external on doubt.** Google calls, SSE, web push and webhooks come after the commit, from the returned ops. On `TransactionOutcomeUnknownError` none of them runs, no cursor or sync token is advanced, and the request answers 503; the rule per kind of caller is in the plan (§ Steps 1 to 3 as built).
+- **Pass the time on.** Every Mongo operation inside the transaction takes `inRun(transaction)` — the session and what the run has left as `timeoutMS`. An operation without it can stall the account's queue and commit ops later than the pull holdback (`lib/pullHoldback.ts`); the limits in `lib/transactionRetry.ts` are set against that number, so change them together. A `timeoutMS` of zero or less means *no limit* to the driver: never pass one computed without checking it is at least 1.
+- **`AccountDeletedError` is an expected outcome**, not a failure: answer it like a missing account and do not error-log it. Anything that deletes an account's rows outside the door calls `closeAccountToCommits` after recording the deletion and before its last sweep — bounded (`timeoutMS`), and going on with the sweep when it fails. The commit that creates an account's counter reads `deletedUsers`: keep that read, or a closed account's rows can still be changed until the sweep.
+- **`$unionWith` does not run in a transaction;** the door's one cross-collection read is a `$lookup` from `$documents`.
 
 ## Calendar pushback
 
