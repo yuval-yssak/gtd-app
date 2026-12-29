@@ -41,7 +41,7 @@ class ItemsDAO extends AbstractDAO<ItemInterface> {
             // inserting a duplicate row. Only items carrying a string `calendarInstanceEventId`
             // participate — in-app items never set the field and must not collide.
             { key: { user: 1, calendarInstanceEventId: 1 }, unique: true, partialFilterExpression: { calendarInstanceEventId: { $type: 'string' } } },
-            // Public API content-dedupe: lookup is { user, status:'inbox', contentHash, createdTs >= cutoff }.
+            // Public API content-dedupe: lookup is { user, status, contentHash, createdTs >= cutoff }.
             { key: { user: 1, status: 1, contentHash: 1, createdTs: 1 } },
             // Reference-cascade scans: when a person/workContext is deleted, the cascade in
             // `lib/referenceCascades.ts` queries items by `{user, peopleIds: id}` / `{user,

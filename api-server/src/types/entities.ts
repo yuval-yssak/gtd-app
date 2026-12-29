@@ -207,8 +207,8 @@ export interface ItemInterface {
      */
     externalId?: string;
     /**
-     * sha256 of `${title}\n${notes ?? ''}` at creation time. Set only by the public API on inbox items
-     * so a duplicate capture within the dedupe window can return the existing item instead of inserting
+     * sha256 of `${title}\n${notes ?? ''}` (plus the clarifying fields, when created with any) at creation
+     * time. Set only by the public API so a duplicate capture within the dedupe window can return the existing item instead of inserting
      * a new one. Recomputed only on create — later edits do not update it.
      */
     contentHash?: string;

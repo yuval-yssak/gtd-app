@@ -85,6 +85,20 @@ describe('item tools', () => {
         expect(call.body).toEqual({ title: 'buy milk', externalId: 'shortcut-1' });
     });
 
+    it('done_capture forwards status and clarifying fields, so a finished item takes one call', async () => {
+        const { api, calls } = makeFakeApi();
+        const clarified = { title: 'Call the plumber', status: 'nextAction' as const, energy: 'low' as const, time: 10, workContextIds: ['phone'] };
+        await t.capture.handler(clarified, api);
+        expect(calls.map((call) => call.body)).toEqual([clarified]);
+    });
+
+    it('done_capture offers only the open lists', () => {
+        const { status } = t.capture.inputSchema;
+        expect(status.safeParse('waitingFor').success).toBe(true);
+        expect(status.safeParse('done').success).toBe(false);
+        expect(status.safeParse('trash').success).toBe(false);
+    });
+
     it('done_list_items GETs /v1/items with query params', async () => {
         const { api, calls } = makeFakeApi({ items: [] });
         await t.listItems.handler({ q: 'mom', status: 'inbox', limit: 25 }, api);
@@ -299,6 +313,15 @@ describe('item tools', () => {
         expect(call.method).toBe('POST');
         expect(call.path).toBe('/v1/items/abc/trash');
         expect(call.body).toEqual({});
+    });
+
+    it.each([
+        ['complete', t.completeItem],
+        ['trash', t.trashItem],
+    ])('POSTs the closing note with /%s', async (verb, tool) => {
+        const { api, calls } = makeFakeApi();
+        await tool.handler({ id: 'abc', closingNote: 'Paid online.' }, api);
+        expect(calls).toMatchObject([{ method: 'POST', path: `/v1/items/abc/${verb}`, body: { closingNote: 'Paid online.' } }]);
     });
 
     it.each([
@@ -697,6 +720,13 @@ describe('registerOne URL decoration (end-to-end)', () => {
         expect(payload.url).toBe('https://staging.getting-things-done.app/item/na1');
         expect(payload.fieldGuidance?.missing).toEqual(['time', 'workContextIds']);
         expect(payload.fieldGuidance?.hint).toContain('done_update_item');
+    });
+
+    it('stamps fieldGuidance on an incomplete item created straight into a list by done_capture', async () => {
+        const callback = captureRegistered('done_capture', { _id: 'w1', status: 'waitingFor' }, null);
+        const [block] = (await callback({})).content;
+        if (!block) throw new Error('expected one content block');
+        expect(JSON.parse(block.text)).toMatchObject({ fieldGuidance: { missing: ['expectedBy'] } });
     });
 
     it('serializes no fieldGuidance key at all once the nextAction is complete', async () => {

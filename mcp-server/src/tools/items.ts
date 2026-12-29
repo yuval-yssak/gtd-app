@@ -10,11 +10,11 @@ import {
     defineTool,
     idSchema,
     NOTES_DESCRIPTION,
-    notesSchema,
     READS,
     registerOne,
     requestOptsFromArgs,
 } from './types.js';
+import { CLOSING_NOTE_DESCRIPTION, CLOSING_NOTE_RULE, FIELD_RULES, ITEM_NOTES_RULE } from './wayOfWorking.js';
 
 /**
  * Tool definitions for the item surface of the GTD /v1 API. Field shapes mirror what the API
@@ -34,24 +34,56 @@ import {
 // model never proposes a transition the API will refuse.
 const itemStatusSchema = z.enum(['inbox', 'nextAction', 'calendar', 'waitingFor', 'somedayMaybe', 'done']);
 
+// The lists a new item can be created into; closing one is a separate, recorded step.
+const openStatusSchema = itemStatusSchema.exclude(['done']);
+
+const energySchema = z.enum(['low', 'medium', 'high']);
+
+const ITEM_NOTES_DESCRIPTION = `${ITEM_NOTES_RULE} ${NOTES_DESCRIPTION}`;
+
+const closingNoteSchema = z.string().min(1).optional().describe(CLOSING_NOTE_DESCRIPTION);
+
+const STATUS_FIELDS =
+    'Fields per status (any other is a 400 status_field_violation):\n' +
+    '- inbox: title/notes only\n' +
+    '- nextAction: workContextIds, peopleIds, energy, time, urgent, expectedBy, ignoreBefore\n' +
+    '- calendar: timeStart, timeEnd, allDay, workContextIds, peopleIds\n' +
+    '- waitingFor: waitingForPersonId (optional), peopleIds, expectedBy, ignoreBefore\n' +
+    '- somedayMaybe: expectedBy, ignoreBefore\n';
+
 // Optional field that can also be explicitly cleared: `null` reaches PATCH as-is (JSON.stringify
 // keeps null, drops undefined), where the route unsets the key. `undefined`/omitted = unchanged.
 const clearable = <T extends z.ZodTypeAny>(schema: T) => schema.nullable().optional();
 
 const capture = defineTool({
     name: 'done_capture',
-    title: 'Capture to inbox',
+    title: 'Capture item',
     safety: ADDS,
     description:
-        'Capture a new inbox item. Always lands in `inbox` regardless of any status sent. ' +
-        'Optional `externalId` provides strict idempotency (caller-supplied dedupe key, e.g. an email Message-Id). ' +
-        'Without externalId, identical (title, notes) within 24h are best-effort de-duped. ' +
-        'Do NOT capture a Google Calendar event: the calendar sync creates and links its item automatically. ' +
-        'To annotate an existing event, find its item with done_list_items({ calendarEventId }) and done_update_item it.',
+        'Create an item. First search the open items (done_list_items by `q` or `personId`) and update an existing one ' +
+        'instead of adding a near-duplicate. With enough context create it finished: send `status` and its fields in this ' +
+        'one call. Without `status` it lands in the inbox, which is only for what cannot be clarified without the user — ' +
+        'title it "Decide: …" when a decision is open. If a new item clearly belongs near the top, tell the user.\n' +
+        `${STATUS_FIELDS}${FIELD_COMPLETENESS_GUIDANCE}\n` +
+        'Do NOT capture a Google Calendar event: the sync creates its item. Find that with ' +
+        'done_list_items({ calendarEventId }) and update it. An identical create within 24h returns the first item; ' +
+        '`externalId` makes that strict.',
     inputSchema: {
         title: z.string().min(1).describe('Required. Non-empty after trim.'),
-        notes: notesSchema,
-        externalId: z.string().min(1).optional().describe('Caller-supplied dedupe key for strict idempotency.'),
+        notes: z.string().optional().describe(ITEM_NOTES_DESCRIPTION),
+        status: openStatusSchema.optional().describe(`${FIELD_RULES.status} Defaults to inbox.`),
+        workContextIds: z.array(z.string()).optional().describe(FIELD_RULES.workContextIds),
+        peopleIds: z.array(z.string()).optional().describe(FIELD_RULES.peopleIds),
+        waitingForPersonId: z.string().optional().describe(FIELD_RULES.waitingForPersonId),
+        energy: energySchema.optional().describe(FIELD_RULES.energy),
+        time: z.number().nonnegative().optional().describe(FIELD_RULES.time),
+        urgent: z.boolean().optional().describe(FIELD_RULES.urgent),
+        expectedBy: z.string().optional().describe(FIELD_RULES.expectedBy),
+        ignoreBefore: z.string().optional().describe(FIELD_RULES.ignoreBefore),
+        timeStart: z.string().optional().describe(FIELD_RULES.timeStart),
+        timeEnd: z.string().optional().describe(FIELD_RULES.timeEnd),
+        allDay: z.boolean().optional().describe(FIELD_RULES.allDay),
+        externalId: z.string().min(1).optional().describe('Caller-supplied dedupe key for strict idempotency, e.g. an email Message-Id.'),
         account: accountSchema,
     },
     handler: async ({ account, ...body }, api) => api.request('POST', '/v1/items', body, undefined, requestOptsFromArgs({ account })),
@@ -60,38 +92,27 @@ const capture = defineTool({
 // Read-only `brief` field on every item response. The state is derived server-side against the
 // item's CURRENT title + notes, so the model never has to recompute a hash.
 const BRIEF_FIELD_DESCRIPTION =
-    'Each item carries a read-only `brief` field: `{ text, variants?, origin, state, generatedTs }` or null. `text` is the standard ' +
-    'one-sentence brief; a model brief also carries `variants: { short, detailed }` (a 5–8 word headline and a longer ' +
-    'version). `state` is "fresh" ' +
-    '(brief matches the current title + notes), "pinnedStale" (a user/agent-authored brief whose notes changed since), ' +
-    '"declined" (the server judged exactly this text and wrote no brief — the model found nothing worth condensing, or ' +
-    'the notes were too short to ask; `text` is null) or "none" (no usable brief). Briefs are ' +
-    'written automatically by a server sweep — do not write one unless the user asks (see done_set_brief).';
+    'Each item carries a read-only `brief`: `{ text, variants?: { short, detailed }, origin, state, generatedTs }` or null. ' +
+    '`state`: "fresh", "pinnedStale" (authored, notes changed since), "declined" (nothing worth condensing; `text` is ' +
+    'null) or "none". The server writes briefs on its own — see done_set_brief.';
 
 const listItems = defineTool({
     name: 'done_list_items',
     title: 'List or search items',
     safety: READS,
     description:
-        "List or search the user's items. Defaults to all statuses except `trash`. " +
-        'Sorted in PRIORITY order by default — the order the app presents: lists in the app navigation order Inbox, ' +
-        'Next Actions, Calendar, Waiting For, Tickler, Someday / Maybe, then Done (and Trash when asked for). The Tickler ' +
-        'holds Next Actions / Waiting For / Someday items snoozed until a future date (`ignoreBefore` after today) — the ' +
-        'app hides them from their own lists — earliest wake-up first. Next Actions by expected day (undated last), Waiting ' +
-        'For by expected day (undated first — the page\'s "By date" view), then by priority inside each day; Inbox and ' +
-        'Someday / Maybe by priority; Calendar by day, all-day events first, then by start time; Done most recently updated ' +
-        'first. An item listed above another in the same list and day has ' +
-        'higher priority — use that order to pick `before` / `after` for done_move_item. Pass `sort: "updated"` for ' +
-        'most-recently-changed first (pair it with `since` to fetch only what changed). ' +
-        'Every response leads with `nextCursor` (present while more pages remain) and `total` (rows matching the filters ' +
-        'across all pages; absent under `briefState`), then `items`. To page, pass `nextCursor` back verbatim as `cursor` ' +
-        'with the same `sort` — it is opaque: never build or edit one. Full items carry their whole `notes`, so a list of ' +
-        'them is long; to scan, count or pick items pass `view: "compact"` (no notes or brief) and a small `limit`, then ' +
-        `done_get_item for the ones you need in full. Narrow to work contexts with \`workContextId\`, and to quick or low-effort tasks with \`maxTime\` and \`energy\` (e.g. \`status: "nextAction", maxTime: 5\`). ${BRIEF_FIELD_DESCRIPTION} ` +
-        'Filter by `briefState` to sweep items that still need a brief (`none` excludes items the server deliberately ' +
-        'declined to brief because their notes were too short; ask for `declined` to list the ones it declined). ' +
-        'The filter is applied per page, so a page can come back short or empty while `nextCursor` is still present; ' +
-        'keep paginating. Filter by `calendarEventId` to find the item already linked to a Google Calendar event.',
+        "List or search the user's items (all statuses except `trash` by default). To scan, count or pick, pass " +
+        '`view: "compact"` and a small `limit`, then done_get_item for the ones you need: full items carry their whole ' +
+        '`notes`. When a chat touches a topic or person, also check its waitingFor items and tell the user about an ' +
+        'overdue one.\n' +
+        'Every response leads with `nextCursor` (while more pages remain) and `total` (absent under `briefState`), then ' +
+        '`items`. To page, pass `nextCursor` back verbatim as `cursor` with the same `sort` and filters.\n' +
+        'Default order is the priority the app shows: Inbox, Next Actions, Calendar, Waiting For, Tickler (items whose ' +
+        '`ignoreBefore` is after today, hidden from their own lists; earliest first), Someday / Maybe, Done. Next Actions and Waiting For ' +
+        'go by `expectedBy` day (undated next actions last, undated waiting-fors first), then by priority inside the day; ' +
+        'Calendar by day, all-day first; Done most recent first. Higher in the same list and day = higher priority: use that to pick ' +
+        '`before` / `after` for done_move_item. `sort: "updated"` with `since` fetches only what changed.\n' +
+        BRIEF_FIELD_DESCRIPTION,
     inputSchema: {
         q: z.string().optional().describe('Case-insensitive literal substring match against title and notes.'),
         status: z
@@ -113,7 +134,10 @@ const listItems = defineTool({
         briefState: z
             .enum(['none', 'declined', 'fresh', 'pinnedStale'])
             .optional()
-            .describe('Keep only items whose brief is in this state. Applied per fetched page (see description).'),
+            .describe(
+                'Keep only items whose brief is in this state. "none" = still needs one; "declined" = the server chose not to ' +
+                    'write one. Applied per fetched page, so a page can come back short or empty while `nextCursor` is present: keep paging.',
+            ),
         view: z
             .enum(['full', 'compact'])
             .optional()
@@ -247,59 +271,35 @@ const updateItem = defineTool({
     title: 'Update item',
     safety: CHANGES_IDEMPOTENTLY,
     description:
-        'Update any user-settable field on an existing item. Supports status transitions ' +
-        '(except → trash, which is rejected). Field combinations must satisfy the status×field matrix:\n' +
-        '- inbox: title/notes only\n' +
-        '- nextAction: workContextIds, peopleIds, energy, time, urgent, expectedBy, ignoreBefore\n' +
-        '- calendar: timeStart, timeEnd, allDay, workContextIds, peopleIds (calendarEventId / calendarIntegrationId are server-managed ' +
-        'linkage — never set them to "attach" an item to an existing Google event; the sync already created and linked ' +
-        'that item, so done_list_items({ calendarEventId }) and update it. A second link is refused with 409 calendar_event_linked ' +
-        'naming the owner in extra:{ownerType, ownerId}.)\n' +
-        'All-day event: `allDay: true` with date-only times, timeEnd EXCLUSIVE (a one-day event on 27 Nov is ' +
-        'timeStart "2027-11-27", timeEnd "2027-11-28"). Never fake one as 00:00–24:00 — this tool refuses date-only times ' +
-        'without allDay (400 invalid_all_day_times). To make it timed again send `allDay: null` with date-time times. The ' +
-        'change syncs to the linked Google event.\n' +
-        '- waitingFor: waitingForPersonId (optional — a waitingFor item need not name a person), peopleIds, expectedBy, ignoreBefore\n' +
-        '- somedayMaybe: expectedBy, ignoreBefore\n' +
-        'Caller-supplied fields incompatible with the target status return 400 status_field_violation with extra:{status,field}.\n' +
-        'To CLEAR an optional field that is already set, pass `null` for it (e.g. `{"waitingForPersonId": null}` unsets the ' +
-        'person while keeping status waitingFor). Omitting a field leaves it unchanged; an empty string is rejected. ' +
-        'Not clearable (400 not_clearable): `title`, `status`, and the Google Calendar linkage ids (calendarEventId / ' +
-        'calendarIntegrationId / calendarSyncConfigId) — to detach an item from its calendar event, change its status instead.\n' +
-        `${FIELD_COMPLETENESS_GUIDANCE}`,
+        "Update an existing item's fields or status. Only the fields you send change; `null` clears an optional one " +
+        '(not `title`, `status` or the calendar ids); an empty string is rejected (except in `notes`). When the work moved on, rewrite `notes` to the current state.\n' +
+        `${STATUS_FIELDS}${FIELD_COMPLETENESS_GUIDANCE}\n` +
+        'To close an item use done_complete_item or done_trash_item, which record how it ended; `trash` is refused here.\n' +
+        'Calendar: an all-day event takes `allDay: true` with date-only times; to make it timed again send `allDay: null` ' +
+        'with date-time times. Changes sync to the linked Google event. Never set calendarEventId / calendarIntegrationId ' +
+        'to attach an item to a Google event: the sync already made its item — find it with ' +
+        'done_list_items({ calendarEventId }) and update that (a second link is a 409 calendar_event_linked naming the ' +
+        'owner). To detach an item from its event, change its status.',
     inputSchema: {
         id: idSchema,
         title: z.string().min(1).optional(),
         // `.describe()` last so the guidance lands at the property level of the JSON Schema, not inside `anyOf`.
-        notes: clearable(z.string()).describe(`${NOTES_DESCRIPTION} null clears.`),
-        status: itemStatusSchema.optional(),
-        workContextIds: clearable(z.array(z.string())).describe(
-            'Work-context ids (from done_list_work_contexts) the item needs — the condition under which it can be done. ' +
-                'Every nextAction should carry one (usually exactly one). null clears.',
-        ),
-        peopleIds: clearable(z.array(z.string())),
-        waitingForPersonId: clearable(z.string()).describe('Person the waitingFor item is blocked on. null clears it (the item stays waitingFor).'),
-        energy: clearable(z.enum(['low', 'medium', 'high'])).describe('Energy the task demands. Every nextAction should carry one. null clears.'),
-        time: clearable(z.number().nonnegative()).describe('Estimated duration in minutes. Every nextAction should carry one. null clears.'),
+        notes: clearable(z.string()).describe(`${ITEM_NOTES_DESCRIPTION} null clears.`),
+        status: itemStatusSchema.optional().describe(FIELD_RULES.status),
+        workContextIds: clearable(z.array(z.string())).describe(`${FIELD_RULES.workContextIds} null clears.`),
+        peopleIds: clearable(z.array(z.string())).describe(`${FIELD_RULES.peopleIds} null clears.`),
+        waitingForPersonId: clearable(z.string()).describe(`${FIELD_RULES.waitingForPersonId} null clears it (the item stays waitingFor).`),
+        energy: clearable(energySchema).describe(`${FIELD_RULES.energy} null clears.`),
+        time: clearable(z.number().nonnegative()).describe(`${FIELD_RULES.time} null clears.`),
         // Deprecated and ignored (the shortlist flag was replaced by the in-app priority order, read
         // back as `rank`); still accepted so older prompts keep working.
         focus: clearable(z.boolean()).describe('Deprecated — accepted and ignored. To change priority use done_move_item.'),
-        urgent: clearable(z.boolean()),
-        expectedBy: clearable(z.string()).describe(
-            'YYYY-MM-DD or ISO datetime. Allowed on nextAction / waitingFor / somedayMaybe. Every waitingFor should carry ' +
-                'one — the date the delegated outcome is expected. null clears.',
-        ),
-        ignoreBefore: clearable(z.string()).describe(
-            'YYYY-MM-DD. Tickler — hides item until this date. Allowed on nextAction / waitingFor / somedayMaybe. null clears.',
-        ),
-        timeStart: clearable(z.string()).describe('Floating ISO datetime, or YYYY-MM-DD when allDay. Allowed only on calendar items. null clears.'),
-        timeEnd: clearable(z.string()).describe(
-            'Floating ISO datetime, or YYYY-MM-DD (exclusive: the day after the last day) when allDay. Allowed only on calendar items. null clears.',
-        ),
-        allDay: clearable(z.boolean()).describe(
-            'Calendar items only. true = all-day event: send date-only timeStart/timeEnd with timeEnd exclusive (the day ' +
-                'after the last day). null (or false) = timed again — send date-time timeStart/timeEnd with it.',
-        ),
+        urgent: clearable(z.boolean()).describe(`${FIELD_RULES.urgent} null clears.`),
+        expectedBy: clearable(z.string()).describe(`${FIELD_RULES.expectedBy} null clears.`),
+        ignoreBefore: clearable(z.string()).describe(`${FIELD_RULES.ignoreBefore} null clears.`),
+        timeStart: clearable(z.string()).describe(`${FIELD_RULES.timeStart} null clears.`),
+        timeEnd: clearable(z.string()).describe(`${FIELD_RULES.timeEnd} null clears.`),
+        allDay: clearable(z.boolean()).describe(`${FIELD_RULES.allDay} null (or false) = timed again — send date-time timeStart/timeEnd with it.`),
         calendarEventId: z.string().optional(),
         calendarIntegrationId: z.string().optional(),
         calendarSyncConfigId: z.string().optional(),
@@ -313,13 +313,17 @@ const completeItem = defineTool({
     name: 'done_complete_item',
     title: 'Complete item',
     safety: CHANGES_IDEMPOTENTLY,
-    description: 'Mark an item as done. Idempotent — completing a done item returns the unchanged item.',
+    description:
+        'Mark an item as done. Only when the user plainly says it is finished ("mark it done", "I finished X") or you ' +
+        'finished the work it describes; "Done item …" just names the app, so open the item instead, and ask if ambiguous. ' +
+        `${CLOSING_NOTE_RULE} Idempotent — an item already done is returned unchanged, without adding the note.`,
     inputSchema: {
         id: idSchema,
+        closingNote: closingNoteSchema,
         account: accountSchema,
     },
-    handler: async (args, api) =>
-        api.request('POST', `/v1/items/${encodeURIComponent(args.id)}/complete`, {}, undefined, requestOptsFromArgs({ account: args.account })),
+    handler: async ({ id, account, ...body }, api) =>
+        api.request('POST', `/v1/items/${encodeURIComponent(id)}/complete`, body, undefined, requestOptsFromArgs({ account })),
 });
 
 const trashItem = defineTool({
@@ -327,18 +331,19 @@ const trashItem = defineTool({
     title: 'Move item to trash',
     safety: CHANGES_IDEMPOTENTLY,
     description:
-        'Trash (soft-delete) a single item — moves it to `status: "trash"`. This is the correct way to dispose of an item: ' +
-        "it is RECOVERABLE (the item stays in the user's in-app Trash view and can be restored), unlike a hard delete which is " +
-        'permanent. Idempotent — trashing an already-trashed item returns it unchanged. If the item belongs to an active ' +
+        "Trash a single item. This is the way to dispose of one: it is RECOVERABLE from the user's in-app Trash. " +
+        `${CLOSING_NOTE_RULE} Idempotent — an item already in the trash is returned unchanged, without adding the note. ` +
+        'If the item belongs to an active ' +
         'nextAction routine, the next occurrence is generated automatically. A calendar item synced with Google Calendar ' +
         'is removed there too (its event deleted, or that routine occurrence cancelled) unless sync is paused for that account. ' +
         'Whenever the response carries `googleCalendar: { effect, notice }`, tell the user the `notice` in your reply.',
     inputSchema: {
         id: idSchema,
+        closingNote: closingNoteSchema,
         account: accountSchema,
     },
-    handler: async (args, api) =>
-        api.request('POST', `/v1/items/${encodeURIComponent(args.id)}/trash`, {}, undefined, requestOptsFromArgs({ account: args.account })),
+    handler: async ({ id, account, ...body }, api) =>
+        api.request('POST', `/v1/items/${encodeURIComponent(id)}/trash`, body, undefined, requestOptsFromArgs({ account })),
 });
 
 const moveItem = defineTool({
@@ -346,7 +351,8 @@ const moveItem = defineTool({
     title: 'Reprioritize item',
     safety: CHANGES_IDEMPOTENTLY,
     description:
-        "Change an item's priority: move it within its ordered list, exactly as dragging it in the app does. " +
+        "Change an item's priority: move it within its ordered list, as dragging it in the app does. Only when the user asks " +
+        'to reorder; if an item clearly belongs near the top, say so instead. Priority is the `expectedBy` day first, then this order. ' +
         'Give exactly ONE of `position` ("top" | "bottom"), `before` (an item id — land just above it) or `after` ' +
         '(an item id — land just below it). Only the order changes, never the status or date. Ordered lists: ' +
         'Inbox, Someday / Maybe, and Next Actions / Waiting For per expected day (items sharing an `expectedBy` day; ' +

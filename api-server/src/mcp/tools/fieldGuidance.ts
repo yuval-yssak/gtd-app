@@ -10,9 +10,9 @@
  * succeeded — and disappears once the fields are populated, so it never nags a complete item.
  *
  * Only write tools are decorated: a read (`done_get_item`, `done_list_items`) must not tempt the
- * model into "fixing" items the user only asked to look at. `done_capture` lands in `inbox`,
- * which has no required metadata, and complete/trash leave the active statuses, so in practice
- * `done_update_item` is the one tool whose response can carry the block.
+ * model into "fixing" items the user only asked to look at. `done_capture` can create an item
+ * straight into a list, so it is guided too (a plain inbox capture has no required metadata);
+ * complete/trash leave the active statuses.
  *
  * Every field inspected here must be one the `/v1` item projection actually returns
  * (`api-server/src/routes/v1/projections/item.ts`) — a field the allowlist drops would look
@@ -20,20 +20,18 @@
  */
 
 /**
- * Guidance text shared by the `done_update_item` description and the server instructions, so the
+ * Guidance text shared by the item write tools' descriptions and the server instructions, so the
  * model learns the rule before it writes (and sends the fields with the status change) rather
  * than only after the response points out what it forgot.
  */
 export const FIELD_COMPLETENESS_GUIDANCE =
-    'Completeness: when you set or keep a status, send the metadata the GTD method relies on in the SAME call — ' +
-    'a nextAction needs `energy`, `time` and `workContextIds`; a waitingFor needs `expectedBy`. A calendar item ' +
-    'linked to Google Calendar should also name its `location`; that field is Google-owned and read-only here, so ' +
-    'set it on the linked Google event instead of sending it to done_update_item. Infer the values from what you ' +
-    'know about the task, or ask the user. If any of them is still empty after the write, the response carries ' +
-    '`fieldGuidance: { missing, hint }` — the write succeeded; fill in the listed fields and update again.';
+    'Completeness: send the metadata in the SAME call as the status — a nextAction needs `energy`, `time` and ' +
+    '`workContextIds`; a waitingFor needs `expectedBy`. Infer the values from what you know, or ask the user. A calendar ' +
+    'item linked to Google should name its `location`: it is read-only here, so set it on the Google event. If any is ' +
+    'still empty, the response carries `fieldGuidance: { missing, hint }` — the write succeeded; fill them in and update again.';
 
 /** Tools whose item response gets inspected. Keep to writes — see the header comment. */
-const GUIDED_TOOLS: ReadonlySet<string> = new Set(['done_update_item']);
+const GUIDED_TOOLS: ReadonlySet<string> = new Set(['done_capture', 'done_update_item']);
 
 type PublicItem = Record<string, unknown>;
 

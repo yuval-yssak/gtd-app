@@ -209,12 +209,12 @@ Every tool carries a `title` and all four MCP safety annotations, which a client
 
 | Tool | Maps to | Scope | Account args |
 |---|---|---|---|
-| `done_capture` | `POST /v1/items` | `items.capture` | `account?` |
+| `done_capture` | `POST /v1/items` | `items.capture`; `items.write` too when `status` is not `inbox` | `status?` + its fields (creates a clarified item in one call), `account?` |
 | `done_list_items` | `GET /v1/items` | `items.read` | `sort?` — `priority` (default: the app's order) or `updated`; `view?` — `full` (default) or `compact` (no notes/brief); `workContextId?` (comma-separated, any-of); `energy?` (array of levels, any-of); `maxTime?` (minutes, at most); `account?`. The response leads with `nextCursor` and `total`, then `items` |
 | `done_get_item` | `GET /v1/items/:id` | `items.read` | `account?` |
 | `done_update_item` | `PATCH /v1/items/:id` | `items.write` | `account?` |
-| `done_complete_item` | `POST /v1/items/:id/complete` | `items.write` | `account?` |
-| `done_trash_item` | `POST /v1/items/:id/trash` | `items.write` | `account?` |
+| `done_complete_item` | `POST /v1/items/:id/complete` | `items.write` | `closingNote?`, `account?` |
+| `done_trash_item` | `POST /v1/items/:id/trash` | `items.write` | `closingNote?`, `account?` |
 | `done_move_item` | `POST /v1/items/:id/move` | `items.write` | `position?` (`top`/`bottom`) \| `before?` \| `after?` (exactly one), `account?` |
 | `done_set_brief` | `PUT /v1/items/:id/brief` | `items.write` | `account?` |
 | `done_generate_brief` | `POST /v1/items/:id/brief/generate` | `items.write` | `account?` |
@@ -250,12 +250,24 @@ To clear an optional field that is already set, pass `null` for it — e.g. `don
 | `somedayMaybe` | (none) |
 | `done` / `trash` | (archival — preserves whatever fields the item carried) |
 
+## Way of working
+
+Done is opinionated, and an assistant learns how from this server alone — no skill or personal instructions. `src/tools/wayOfWorking.ts` holds the wording, for every user:
+
+- **Whole-system rules** (Done is the trusted system, capture as you go, search before creating, "Done" is the app's name, clarify now, report overdue waiting-fors, how to cite) open the server `instructions`.
+- **Field rules** (`expectedBy` is a real deadline, `ignoreBefore` is "not before", energy levels, what notes should hold) sit on the fields of `done_capture` and `done_update_item`.
+- **Action rules** sit in the tool's own description: search first on `done_capture`, a `closingNote` on complete and trash, reorder only when asked.
+
+Clients load tools on demand and cut long text off at the end, so a rule must be stated on the tool it governs, key rule first. `wayOfWorking.test.ts` pins the placement and keeps every description, and the way-of-working part of the instructions, within 2,000 characters.
+
+A user's own habits (time zone, travel padding, voice style) belong in their personal instructions, not here.
+
 ## Field-completeness guidance
 
 An agent clarifying an item tends to set `status` and stop, which leaves the GTD metadata the method depends on empty. The MCP nudges it in two places, with no per-user memory or prompt needed:
 
-- **Before the write** — the server `instructions` and the `done_update_item` description (plus the `energy` / `time` / `workContextIds` / `expectedBy` property descriptions, and the `done_create_routine` template guidance) tell the model to send the fields together with the status.
-- **After the write** — a `done_update_item` response whose item still lacks them carries a `fieldGuidance` block next to the entity:
+- **Before the write** — the server `instructions` and the `done_capture` / `done_update_item` descriptions (plus the `energy` / `time` / `workContextIds` / `expectedBy` property descriptions, and the `done_create_routine` template guidance) tell the model to send the fields together with the status.
+- **After the write** — a `done_update_item` or `done_capture` response whose item still lacks them carries a `fieldGuidance` block next to the entity:
 
 ```jsonc
 {
@@ -273,7 +285,7 @@ An agent clarifying an item tends to set `status` and stop, which leaves the GTD
 | `waitingFor` | `expectedBy` | The date the delegated outcome is expected. |
 | `calendar` | `location` | Checked only when the item carries a `calendarEventId`. The field is Google-Calendar-owned and read-only on the item (`PATCH` rejects it), so the hint tells the agent to set the venue on that Google event; the sync mirrors it back. An unlinked calendar item (no Google Calendar connected) is never flagged — there is nowhere to set it. |
 
-The block is advisory — the write has already succeeded — and is omitted entirely once every checked field is set, so a complete item never carries it. Only `done_update_item` is decorated: reads (`done_get_item`, `done_list_items`) never carry it, so a lookup cannot tempt the model into edits the user did not ask for. Rules live in `src/tools/fieldGuidance.ts`.
+The block is advisory — the write has already succeeded — and is omitted entirely once every checked field is set, so a complete item never carries it. Only `done_update_item` and `done_capture` are decorated: reads (`done_get_item`, `done_list_items`) never carry it, so a lookup cannot tempt the model into edits the user did not ask for. Rules live in `src/tools/fieldGuidance.ts`.
 
 ## Development
 

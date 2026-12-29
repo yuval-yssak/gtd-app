@@ -70,7 +70,7 @@ Each token carries a `scopes` array — the capabilities it is permitted to exer
 |---|---|
 | `items.capture` | `POST /v1/items`, `POST /v1/items/bulk` |
 | `items.read` | `GET /v1/items`, `GET /v1/items/:id` |
-| `items.write` | `PATCH /v1/items/:id`, `POST /v1/items/:id/complete`, `POST /v1/items/:id/trash`, `POST /v1/items/:id/move` |
+| `items.write` | `POST /v1/items` with a `status` other than `inbox` (on top of `items.capture`), `PATCH /v1/items/:id`, `POST /v1/items/:id/complete`, `POST /v1/items/:id/trash`, `POST /v1/items/:id/move` |
 | `routines.read` | `GET /v1/routines`, `GET /v1/routines/:id` |
 | `routines.write` | `POST /v1/routines`, `PATCH /v1/routines/:id`, `DELETE /v1/routines/:id`, plus the composite gestures (`/pause`, `/resume`, `/split`) |
 | `people.read` | `GET /v1/people`, `GET /v1/people/:id` |
@@ -140,7 +140,7 @@ The full item shape is `ItemInterface` in `api-server/src/types/entities.ts`. Th
 | Field | Type | Notes |
 |---|---|---|
 | `_id` | string (UUID) | Stable identifier. |
-| `status` | `inbox \| nextAction \| calendar \| waitingFor \| somedayMaybe \| done \| trash` | `POST /v1/items` always lands in `inbox`; transitions are driven by `PATCH /v1/items/:id` (any matrix-allowed transition except `trash`), `POST /v1/items/:id/complete` (→ `done`), and `POST /v1/items/:id/trash` (→ `trash`, recoverable). |
+| `status` | `inbox \| nextAction \| calendar \| waitingFor \| somedayMaybe \| done \| trash` | `POST /v1/items` lands in `inbox` unless a `status` is sent; transitions are driven by `PATCH /v1/items/:id` (any matrix-allowed transition except `trash`), `POST /v1/items/:id/complete` (→ `done`), and `POST /v1/items/:id/trash` (→ `trash`, recoverable). |
 | `title` | string | Required on create. |
 | `notes` | string? | Optional markdown. |
 | `createdTs` | string | Server-assigned on create. |
@@ -171,9 +171,9 @@ Every item read carries a read-only `brief` object, or `null` when the item has 
 
 ## Endpoints
 
-### `POST /v1/items` — create an inbox item
+### `POST /v1/items` — create an item
 
-Captures a single item. Always lands in `inbox` regardless of any status sent.
+Creates a single item. It lands in `inbox` unless the body names another open `status`, in which case the item is created already clarified, with its fields, in one call. (Before 2026-12-29 a `status` or clarifying field was ignored here; it is now applied, or refused as listed below.)
 
 **Request body**
 
@@ -189,6 +189,8 @@ Captures a single item. Always lands in `inbox` regardless of any status sent.
 |---|---|---|
 | `title` | yes | Non-empty after trim. |
 | `notes` | no | Markdown. |
+| `status` | no | `inbox` (default), `nextAction`, `calendar`, `waitingFor` or `somedayMaybe`. Anything but `inbox` also requires the `items.write` scope. |
+| `workContextIds`, `peopleIds`, `waitingForPersonId`, `energy`, `time`, `urgent`, `expectedBy`, `ignoreBefore`, `timeStart`, `timeEnd`, `allDay` | no | Same meaning and status×field matrix as [`PATCH /v1/items/:id`](#patch-v1itemsid--full-surface-update). `null` means not set. A `calendar` item needs `timeStart` and `timeEnd`. The Google Calendar linkage ids cannot be set here. |
 | `externalId` | no | Stable key from the calling system (e.g. an email Message-Id, a Shortcut run UUID, a legacy app ID). Enables exact-match idempotency. |
 
 **Idempotency**
@@ -196,7 +198,7 @@ Captures a single item. Always lands in `inbox` regardless of any status sent.
 The endpoint is idempotent under two strategies, in this order:
 
 1. **`externalId` provided** — strict idempotency, enforced by a sparse-unique index on `(user, externalId)`. Repeated calls with the same key always return the existing item, even under concurrent posts (the loser is recovered transparently).
-2. **`externalId` omitted** — best-effort. The server hashes `(title, notes ?? '')` and looks up inbox items created within the **last 24 hours** with a matching hash. A match returns the existing item; no match creates a new one.
+2. **`externalId` omitted** — best-effort. The server hashes `(title, notes ?? '')`, plus the clarifying fields when any are sent, and looks up items in the same `status` created within the **last 24 hours** with a matching hash. The same title on another date is therefore a new item. A match returns the existing item; no match creates a new one.
 
 Replays return `201 Created` with the existing item and the response header `X-Idempotent-Replay: true`. New creates return `201` without the header.
 
@@ -223,6 +225,11 @@ The 24h content-dedupe window covers the realistic "double-tap from a Shortcut" 
 |---|---|---|
 | `400` | `invalid_title` | Title missing or empty after trim. |
 | `400` | `invalid_external_id` | `externalId` is not a non-empty string. |
+| `400` | `invalid_status` | `status` is not one of the open statuses. |
+| `400` | `status_field_violation` | A field the status does not allow; `extra: { status, field }` names it. A clarifying field sent without a `status` is one, since `inbox` allows none. |
+| `400` | `invalid_operation` | A clarifying field has the wrong type or format. |
+| `400` | `missing_calendar_times` / `invalid_all_day_times` / `invalid_time_range` | A `calendar` item lacks its times, `allDay` and the time shape disagree, or `timeEnd` is before `timeStart`. |
+| `403` | `forbidden_scope` | A `status` other than `inbox` without `items.write`. |
 | `401` | `unauthorized` | See auth section. |
 | `429` | `rate_limited` | See rate limits. |
 
@@ -387,7 +394,7 @@ Starting a Claude routine is deliberately **not** on `/v1`: the token that start
 
 ### `POST /v1/items/bulk` — migration import
 
-Capture many inbox items in one round-trip. **`externalId` is required on every item** — re-running the import after a partial failure must be idempotent, and that requires a stable per-item key. Items without `externalId` are reported as `failed` but do not abort the batch.
+Capture many inbox items in one round-trip. Rows always land in `inbox`; `status` and clarifying fields are ignored here. **`externalId` is required on every item** — re-running the import after a partial failure must be idempotent, and that requires a stable per-item key. Items without `externalId` are reported as `failed` but do not abort the batch.
 
 **Request body**
 
@@ -662,7 +669,7 @@ Snapshot restrictions:
 
 Transitions any item to `done` and bumps `updatedTs`. Idempotent: completing an already-`done` item returns `200` and the unchanged item.
 
-**Request body**: empty (or `{}`).
+**Request body**: empty, or `{ "closingNote": "Paid online." }`. The optional `closingNote` (Markdown) records how the item ended: the server puts it on top of the notes as `**Closed (YYYY-MM-DD):** …`, dated by the user's own calendar day, in the same write as the status change. An item that is already `done` is returned unchanged and the note is not added.
 
 **Response** — `200 OK` with the updated item.
 
@@ -670,6 +677,7 @@ Transitions any item to `done` and bumps `updatedTs`. Idempotent: completing an 
 
 | Status | `code` | Meaning |
 |---|---|---|
+| `400` | `invalid_closing_note` | `closingNote` is present but not a non-empty string. |
 | `404` | `not_found` | Item doesn't exist for this user. |
 | `409` | `not_completable` | Item is in `trash` (un-trash via the app first). |
 
@@ -687,7 +695,7 @@ Moves an item to `status: 'trash'` and bumps `updatedTs`. This is the **only** w
 
 Requires the `items.write` scope.
 
-**Request body**: empty (or `{}`).
+**Request body**: empty, or `{ "closingNote": "…" }` — written the same way as on [`/complete`](#post-v1itemsidcomplete--mark-as-done). An item already in the trash is returned unchanged, without the note; trashing a `done` item is a new step, so its note goes above the earlier one.
 
 **Response** — `200 OK` with the updated (trashed) item. When the trash also removes the item from Google Calendar, the body carries one more field next to the item's own:
 
@@ -707,6 +715,7 @@ The prediction runs the same guards as the calendar push: absent when nothing in
 
 | Status | `code` | Meaning |
 |---|---|---|
+| `400` | `invalid_closing_note` | `closingNote` is present but not a non-empty string. |
 | `404` | `not_found` | Item doesn't exist for this user. |
 
 **Side effects**
@@ -767,7 +776,7 @@ Subscribe a URL to receive signed POST notifications when items change. Useful f
 
 | Event | Fires when |
 |---|---|
-| `item.created` | A new `inbox` item is captured (via `POST /v1/items` or `POST /v1/items/bulk`). |
+| `item.created` | A new `inbox` item is captured (via `POST /v1/items` or `POST /v1/items/bulk`). An item created straight into another status does not fire it. |
 | `item.completed` | An item transitions to `done` (via `POST /v1/items/:id/complete`). May repeat for the same item: any later update op whose snapshot is still `done` fires it again — an edit of a done item, or the server's Google-link stamp landing on an item that was completed while its calendar event was being created. Consumers should treat it as idempotent. |
 
 ### Delivery contract

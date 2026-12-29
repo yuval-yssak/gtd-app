@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import type { Filter } from 'mongodb';
 import { authenticateBearer, type BearerVariables } from '../../auth/bearerMiddleware.js';
 import { authenticatedRateLimit } from '../../auth/rateLimitMiddleware.js';
-import { requireScope } from '../../auth/scopeMiddleware.js';
+import { forbiddenScopeBody, requireScope } from '../../auth/scopeMiddleware.js';
 import itemsDAO from '../../dataAccess/itemsDAO.js';
 import routinesDAO from '../../dataAccess/routinesDAO.js';
 import type { ApplyEntityOpOutcome } from '../../lib/applyEntityOp.js';
@@ -12,6 +12,7 @@ import { moveItem } from '../../lib/applyItemMove.js';
 import { applyAndPublishOperation, applyAndPublishOperationWithOutcome, OperationValidationError } from '../../lib/applyOperation.js';
 import type { BriefState } from '../../lib/briefSource.js';
 import { predictTrashGoogleEffect } from '../../lib/calendarPushback.js';
+import { parseClosingNote, withClosingNote } from '../../lib/closingNote.js';
 import { clearBrief, loadBrief, loadBriefsByItemId, matchesBriefStateFilter, parseBriefBody, writeAuthoredBrief } from '../../lib/itemBriefs.js';
 import { parseMoveBody } from '../../lib/itemMove.js';
 import { type PriorityItem, priorityComparator, type UserClock } from '../../lib/itemPriorityOrder.js';
@@ -19,14 +20,16 @@ import { rankAt, topRanks } from '../../lib/itemRank.js';
 import { isDuplicateKeyError } from '../../lib/mongoErrors.js';
 import { advanceRoutineAfterDisposal } from '../../lib/routineItemGeneration.js';
 import { normalizeMasterEventId } from '../../lib/routineItemRegeneration.js';
+import { stableStringify } from '../../lib/stableStringify.js';
 import { stampStatusBeforeDone, withoutStatusBeforeDone } from '../../lib/statusBeforeDone.js';
 import { lowestRankForUser, topRankForUser } from '../../lib/topRankForUser.js';
 import { TRASH_GOOGLE_NOTICES, type TrashGoogleEffect } from '../../lib/trashGoogleEffect.js';
 import { hasAtLeastOne } from '../../lib/typeUtils.js';
-import { localDateInTimezone, resolveUserTimezone } from '../../lib/userTimezone.js';
+import { localDateInTimezone, resolveUserTimezone, userLocalDate } from '../../lib/userTimezone.js';
+import { type ValidationFailure, validateOperation } from '../../schemas/operations/index.js';
 import { STATUS_FIELD_MATRIX, STATUS_SPECIFIC_FIELD_LIST } from '../../schemas/operations/item.js';
 import { energySchema } from '../../schemas/operations/shared.js';
-import { type EnergyLevel, type ItemBriefInterface, type ItemInterface, ItemStatus } from '../../types/entities.js';
+import { type ApiTokenScope, type EnergyLevel, type ItemBriefInterface, type ItemInterface, ItemStatus, type OpenItemStatus } from '../../types/entities.js';
 import { type PublicItem, presentCompactItem, presentItem } from './projections/item.js';
 
 // 24h content-dedupe window: covers retries / double-taps without collapsing genuine recurring
@@ -72,19 +75,44 @@ async function presentPageWithBriefs(userId: string, page: ItemInterface[], want
     return kept.map(({ item, brief }) => presentItem(item, brief));
 }
 
-interface CreateItemBody {
-    title?: unknown;
-    notes?: unknown;
-    externalId?: unknown;
-}
+/** The fields that clarify an item on create: what PATCH accepts, minus the Google linkage only the sync may set. */
+const CREATE_CLARIFYING_FIELDS = [
+    'workContextIds',
+    'peopleIds',
+    'waitingForPersonId',
+    'expectedBy',
+    'ignoreBefore',
+    'timeStart',
+    'timeEnd',
+    'allDay',
+    'energy',
+    'time',
+    'urgent',
+] as const satisfies ReadonlyArray<keyof ItemInterface>;
+
+type ClarifyingFields = Partial<Pick<ItemInterface, (typeof CREATE_CLARIFYING_FIELDS)[number]>>;
+
+type CreateItemBody = Partial<Record<'title' | 'notes' | 'externalId' | 'status' | (typeof CREATE_CLARIFYING_FIELDS)[number], unknown>>;
 
 interface ParsedCreateBody {
     title: string;
     notes?: string;
     externalId?: string;
+    /** Absent → `inbox`. */
+    status?: OpenItemStatus;
+    clarifyingFields?: ClarifyingFields;
 }
 
-type CreateBodyError = { code: 'invalid_title' | 'invalid_notes' | 'invalid_external_id'; message: string };
+type CreateBodyError = { code: 'invalid_title' | 'invalid_notes' | 'invalid_external_id' | 'invalid_status'; message: string };
+
+const isOpenStatus = (status: unknown): status is OpenItemStatus =>
+    status !== 'done' && status !== 'trash' && ITEM_STATUSES.has(status as ItemInterface['status']);
+
+/** `null` and `allDay: false` mean "not set", as on PATCH. Types and status fit are the snapshot schema's job (`rejectNewItem`). */
+function clarifyingFieldsOf(raw: CreateItemBody): ClarifyingFields {
+    const sent = CREATE_CLARIFYING_FIELDS.map((field) => [field, raw[field]] as const);
+    return Object.fromEntries(sent.filter(([field, value]) => value !== undefined && value !== null && !(field === 'allDay' && value === false)));
+}
 
 /** Parses & validates the `POST /items` body. Pure — no DB access. */
 function parseCreateBody(raw: CreateItemBody): { ok: true; value: ParsedCreateBody } | { ok: false; error: CreateBodyError } {
@@ -97,23 +125,83 @@ function parseCreateBody(raw: CreateItemBody): { ok: true; value: ParsedCreateBo
     if (raw.externalId !== undefined && (typeof raw.externalId !== 'string' || raw.externalId.trim() === '')) {
         return { ok: false, error: { code: 'invalid_external_id', message: 'externalId must be a non-empty string when provided' } };
     }
-    const value: ParsedCreateBody = { title: raw.title.trim() };
+    const status = raw.status ?? 'inbox';
+    if (!isOpenStatus(status)) {
+        return { ok: false, error: { code: 'invalid_status', message: 'status must be one of: inbox, nextAction, calendar, waitingFor, somedayMaybe' } };
+    }
+    const value: ParsedCreateBody = { title: raw.title.trim(), status, clarifyingFields: clarifyingFieldsOf(raw) };
     if (raw.notes !== undefined) value.notes = raw.notes;
     if (raw.externalId !== undefined) value.externalId = (raw.externalId as string).trim();
     return { ok: true, value };
 }
 
-/** sha256 hex of `${title}\n${notes ?? ''}` — the dedupe key for unkeyed inbox captures. */
-function computeContentHash(title: string, notes: string | undefined): string {
+/**
+ * sha256 hex of `${title}\n${notes ?? ''}` — the dedupe key for unkeyed creates. A clarified item
+ * hashes its fields too: "Gym" on Monday and "Gym" on Wednesday are two events, not a retry.
+ */
+function computeContentHash({ title, notes, clarifyingFields = {} }: ParsedCreateBody): string {
+    const text = `${title}\n${notes ?? ''}`;
+    const isPlain = Object.keys(clarifyingFields).length === 0;
     return createHash('sha256')
-        .update(`${title}\n${notes ?? ''}`)
+        .update(isPlain ? text : `${text}\n${stableStringify(clarifyingFields)}`)
         .digest('hex');
 }
 
-/** Looks up an inbox item with this content hash created within the dedupe window. Null if none. */
-async function findRecentDuplicate(userId: string, contentHash: string): Promise<ItemInterface | null> {
+/** Looks up an item in the same list with the same content hash created within the dedupe window. Null if none. */
+async function findRecentDuplicate({ user, status, contentHash }: NewItem): Promise<ItemInterface | null> {
     const cutoff = dayjs().subtract(CONTENT_DEDUPE_WINDOW_HOURS, 'hour').toISOString();
-    return itemsDAO.findOne({ user: userId, status: 'inbox', contentHash, createdTs: { $gte: cutoff } });
+    return itemsDAO.findOne({ user, status, contentHash, createdTs: { $gte: cutoff } });
+}
+
+type NewItem = ItemInterface & { _id: string; contentHash: string };
+
+/** The row a create body describes, before dedupe and rank minting. */
+function buildNewItem(userId: string, body: ParsedCreateBody): NewItem {
+    const now = dayjs().toISOString();
+    return {
+        _id: randomUUID(),
+        user: userId,
+        status: body.status ?? 'inbox',
+        title: body.title,
+        createdTs: now,
+        updatedTs: now,
+        contentHash: computeContentHash(body),
+        ...body.clarifyingFields,
+        ...(body.notes !== undefined ? { notes: body.notes } : {}),
+        ...(body.externalId ? { externalId: body.externalId } : {}),
+    };
+}
+
+function rejectTimelessCalendarItem(item: ItemInterface): ItemWriteError | null {
+    if (item.status !== 'calendar' || (item.timeStart && item.timeEnd)) {
+        return null;
+    }
+    return { status: 400, code: 'missing_calendar_times', message: 'a calendar item needs timeStart and timeEnd' };
+}
+
+const hasUtcOffset = (value: string) => /(?:Z|[+-]\d{2}:?\d{2})$/.test(value.slice(10));
+
+/** Only like is compared with like: ordering a floating time against an offset one would need the user's timezone. */
+function rejectReversedTimes({ timeStart, timeEnd }: ItemInterface): ItemWriteError | null {
+    if (!timeStart || !timeEnd || hasUtcOffset(timeStart) !== hasUtcOffset(timeEnd) || !dayjs(timeEnd).isBefore(timeStart)) {
+        return null;
+    }
+    return { status: 400, code: 'invalid_time_range', message: 'timeEnd is before timeStart', path: ['timeEnd'] };
+}
+
+/**
+ * `items.capture` is the least-privilege scope for drop-into-the-inbox integrations; filling the other
+ * lists (a calendar item reaches Google) is a write.
+ */
+const canCreateInto = (status: ItemInterface['status'], scopes: readonly ApiTokenScope[]) => status === 'inbox' || scopes.includes('items.write');
+
+/** Everything that makes a new item unstorable, checked before the first write so a refusal leaves nothing behind. */
+function rejectNewItem(item: NewItem): ItemWriteError | null {
+    const validation = validateOperation({ entityType: 'item', opType: 'create', entityId: item._id, snapshot: item });
+    if (!validation.ok) {
+        return validationWriteError(validation);
+    }
+    return rejectTimelessCalendarItem(item) ?? rejectInconsistentAllDayTimes(item) ?? rejectReversedTimes(item);
 }
 
 /** Looks up an existing item by user+externalId. Null if none. */
@@ -122,11 +210,11 @@ async function findByExternalId(userId: string, externalId: string): Promise<Ite
 }
 
 /**
- * Persists a new inbox item via the shared apply pipeline: insert → log op → fan out (SSE, push,
+ * Persists a new item via the shared apply pipeline: insert → log op → fan out (SSE, push,
  * GCal pushback, webhook). The (user, externalId) sparse-unique index can still raise E11000
  * under concurrent inserts — `resolveCreateItem` catches that and resolves to the race-winner.
  */
-async function persistNewInboxItem(item: ItemInterface, tokenId: string, rank?: string): Promise<ItemInterface> {
+async function persistNewItem(item: ItemInterface, tokenId: string, rank?: string): Promise<ItemInterface> {
     // Minted here for the single create (above the user's existing ones, `ItemInterface.rank`);
     // the bulk import pre-mints one distinct key per row and passes it in, because its rows are
     // inserted in parallel and would otherwise all read the same minimum.
@@ -141,10 +229,9 @@ async function persistNewInboxItem(item: ItemInterface, tokenId: string, rank?: 
 }
 
 interface CreateItemContext {
-    userId: string;
     tokenId: string;
-    body: ParsedCreateBody;
-    /** Bulk import only: the pre-minted rank for this row (see `persistNewInboxItem`). */
+    item: NewItem;
+    /** Bulk import only: the pre-minted rank for this row (see `persistNewItem`). */
     rank?: string;
 }
 
@@ -161,47 +248,24 @@ interface CreateItemContext {
  *     window can therefore produce two rows. Callers wanting strict idempotency must supply
  *     `externalId` — this is documented in PUBLIC_API.md.
  */
-async function resolveCreateItem({ userId, tokenId, body, rank }: CreateItemContext): Promise<{ item: ItemInterface; replayed: boolean }> {
-    if (body.externalId) {
-        const existing = await findByExternalId(userId, body.externalId);
-        if (existing) {
-            return { item: existing, replayed: true };
-        }
+async function resolveCreateItem({ tokenId, item, rank }: CreateItemContext): Promise<{ item: ItemInterface; replayed: boolean }> {
+    const { user, externalId } = item;
+    const existing = externalId ? await findByExternalId(user, externalId) : await findRecentDuplicate(item);
+    if (existing) {
+        return { item: existing, replayed: true };
     }
-    const contentHash = computeContentHash(body.title, body.notes);
-    if (!body.externalId) {
-        const duplicate = await findRecentDuplicate(userId, contentHash);
-        if (duplicate) {
-            return { item: duplicate, replayed: true };
-        }
-    }
-    const now = dayjs().toISOString();
-    const item: ItemInterface = {
-        _id: randomUUID(),
-        user: userId,
-        status: 'inbox',
-        title: body.title,
-        createdTs: now,
-        updatedTs: now,
-        contentHash,
-        ...(body.notes !== undefined ? { notes: body.notes } : {}),
-        ...(body.externalId ? { externalId: body.externalId } : {}),
-    };
     try {
-        const persisted = await persistNewInboxItem(item, tokenId, rank);
-        return { item: persisted, replayed: false };
+        return { item: await persistNewItem(item, tokenId, rank), replayed: false };
     } catch (err) {
         // The only unique constraint that can fire here is (user, externalId) — see itemsDAO.ts.
         // The race-winner already inserted; resolve the user's request against that row instead
         // of bubbling a 500. Without externalId, the unique index doesn't apply, so this branch
         // can only be reached when externalId is set — but we guard defensively anyway.
-        if (isDuplicateKeyError(err) && body.externalId) {
-            const winner = await findByExternalId(userId, body.externalId);
-            if (winner) {
-                return { item: winner, replayed: true };
-            }
+        const winner = isDuplicateKeyError(err) && externalId ? await findByExternalId(user, externalId) : null;
+        if (!winner) {
+            throw err;
         }
-        throw err;
+        return { item: winner, replayed: true };
     }
 }
 
@@ -276,7 +340,7 @@ function parseBulkItem(raw: BulkItemRequest): { ok: true; value: ParsedCreateBod
  * persistence-level (Mongo unavailable, etc.); validation failures never reach this path. */
 async function importOneItem(ctx: { userId: string; tokenId: string; body: ParsedCreateBody & { externalId: string }; rank: string }): Promise<BulkItemResult> {
     try {
-        const { item, replayed } = await resolveCreateItem({ userId: ctx.userId, tokenId: ctx.tokenId, body: ctx.body, rank: ctx.rank });
+        const { item, replayed } = await resolveCreateItem({ tokenId: ctx.tokenId, item: buildNewItem(ctx.userId, ctx.body), rank: ctx.rank });
         // resolveCreateItem assigns `_id: randomUUID()` to every persisted item, and pre-existing
         // matches always come from Mongo with `_id` populated, so the optional in ItemInterface._id
         // never applies on this path. Default to '' defensively rather than spreading undefined.
@@ -773,14 +837,29 @@ interface CompleteContext {
     userId: string;
     tokenId: string;
     itemId: string;
+    /** See `lib/closingNote.ts`. Ignored when the item already has the target status, so a retry never stacks a second note. */
+    closingNote: string | null;
 }
 
 type CompleteResult =
     | { ok: true; item: ItemInterface; alreadyDone: boolean }
     | { ok: false; status: 404 | 409; code: 'not_found' | 'not_completable'; message: string };
 
+/**
+ * How to put the closing note on an item, dated by the user's own calendar day. The day is looked up
+ * here, before the caller reads the item, so nothing slow sits between that read and its write.
+ */
+async function closingAnnotator(userId: string, closingNote: string | null): Promise<(item: ItemInterface) => ItemInterface> {
+    if (closingNote === null) {
+        return (item) => item;
+    }
+    const date = await userLocalDate(userId);
+    return (item) => ({ ...item, notes: withClosingNote(item.notes, { text: closingNote, date }) });
+}
+
 /** Marks an item done if allowed; idempotent for already-done items. */
-async function completeItem({ userId, tokenId, itemId }: CompleteContext): Promise<CompleteResult> {
+async function completeItem({ userId, tokenId, itemId, closingNote }: CompleteContext): Promise<CompleteResult> {
+    const withNote = await closingAnnotator(userId, closingNote);
     const existing = await itemsDAO.findByOwnerAndId(itemId, userId);
     if (!existing) {
         return { ok: false, status: 404, code: 'not_found', message: 'item not found' };
@@ -796,7 +875,10 @@ async function completeItem({ userId, tokenId, itemId }: CompleteContext): Promi
     // the audit lands; doing it here keeps the existing tests green.
     const now = dayjs().toISOString();
     // Built from the stored row, so there is no device value to trust: stamp from the row's own status.
-    const updated: ItemInterface = stampStatusBeforeDone(existing, withoutStatusBeforeDone(sanitizeForStatus({ ...existing, status: 'done', updatedTs: now })));
+    const updated: ItemInterface = stampStatusBeforeDone(
+        existing,
+        withoutStatusBeforeDone(sanitizeForStatus({ ...withNote(existing), status: 'done', updatedTs: now })),
+    );
     await applyAndPublishOperation(userId, { entityType: 'item', opType: 'update', entityId: itemId, snapshot: updated }, { deviceId: `api:${tokenId}`, now });
     // If the item belonged to an active nextAction routine, advance the series by generating the
     // next occurrence's item. Mirrors the client-side `maybeCreateNextRoutineItem` so completing
@@ -828,6 +910,8 @@ interface TrashContext {
     userId: string;
     tokenId: string;
     itemId: string;
+    /** See `lib/closingNote.ts`. Ignored when the item already has the target status, so a retry never stacks a second note. */
+    closingNote: string | null;
 }
 
 type TrashResult =
@@ -848,7 +932,8 @@ type TrashResult =
  * routines); the client's `clarifyToTrash` additionally records a `skipped` exception for calendar
  * routines, which the public API does not — a pre-existing parity gap shared with `completeItem`.
  */
-async function trashItem({ userId, tokenId, itemId }: TrashContext): Promise<TrashResult> {
+async function trashItem({ userId, tokenId, itemId, closingNote }: TrashContext): Promise<TrashResult> {
+    const withNote = await closingAnnotator(userId, closingNote);
     const existing = await itemsDAO.findByOwnerAndId(itemId, userId);
     if (!existing) {
         return { ok: false, status: 404, code: 'not_found', message: 'item not found' };
@@ -857,7 +942,7 @@ async function trashItem({ userId, tokenId, itemId }: TrashContext): Promise<Tra
         return { ok: true, item: existing, alreadyTrashed: true };
     }
     const now = dayjs().toISOString();
-    const updated: ItemInterface = { ...existing, status: 'trash', updatedTs: now };
+    const updated: ItemInterface = { ...withNote(existing), status: 'trash', updatedTs: now };
     // Predicted from the PRE-trash state, before the write: advancing the routine can deactivate it.
     const googleEffect = await predictTrashGoogleEffect(existing, userId);
     await applyAndPublishOperation(userId, { entityType: 'item', opType: 'update', entityId: itemId, snapshot: updated }, { deviceId: `api:${tokenId}`, now });
@@ -957,7 +1042,7 @@ function withClearedFieldsRemoved(item: ItemInterface, clearedFields: ReadonlyAr
     return Object.fromEntries(Object.entries(item).filter(([key]) => !dropped.has(key))) as ItemInterface;
 }
 
-function notClearableError(field: string): PatchError {
+function notClearableError(field: string): ItemWriteError {
     const reason = PATCH_CALENDAR_LINKAGE_FIELDS.has(field as keyof ItemInterface)
         ? "cannot be cleared — change the item's status to detach it from Google Calendar"
         : 'is required and cannot be cleared with null';
@@ -968,7 +1053,7 @@ function notClearableError(field: string): PatchError {
  * Body-shape guards that need no DB access, in order: empty → forbidden key → un-clearable
  * `null` → trash transition. Returns the first failure or `null` when the body is acceptable.
  */
-function rejectPatchBody(raw: Record<string, unknown>, clearedFields: ReadonlyArray<string>): PatchError | null {
+function rejectPatchBody(raw: Record<string, unknown>, clearedFields: ReadonlyArray<string>): ItemWriteError | null {
     if (Object.keys(raw).length === 0) {
         return { status: 400, code: 'empty_body', message: 'PATCH body must include at least one field' };
     }
@@ -1000,13 +1085,17 @@ function rejectPatchBody(raw: Record<string, unknown>, clearedFields: ReadonlyAr
     return null;
 }
 
-type PatchError = {
+type ItemWriteError = {
     status: 400 | 404 | 409;
     code: string;
     message: string;
     path?: ReadonlyArray<string | number>;
     extra?: { status: string; field: string } | CalendarEventOwner;
 };
+
+function writeErrorBody({ message, code, path, extra }: ItemWriteError) {
+    return { error: message, code, ...(path ? { path } : {}), ...(extra ? { extra } : {}) };
+}
 
 interface PatchContext {
     userId: string;
@@ -1015,7 +1104,7 @@ interface PatchContext {
     raw: Record<string, unknown>;
 }
 
-type PatchResult = { ok: true; item: ItemInterface } | { ok: false; error: PatchError };
+type PatchResult = { ok: true; item: ItemInterface } | { ok: false; error: ItemWriteError };
 
 /**
  * The row already linked to a Google Calendar event: a `calendar`/`done` item (standalone, or a
@@ -1061,7 +1150,7 @@ async function findCalendarEventOwner(userId: string, eventId: string, itemId: s
     return routine?._id ? { ownerType: 'routine', ownerId: routine._id } : null;
 }
 
-function calendarEventLinkedError(calendarEventId: string, owner: CalendarEventOwner | null): PatchError {
+function calendarEventLinkedError(calendarEventId: string, owner: CalendarEventOwner | null): ItemWriteError {
     return {
         status: 409,
         code: 'calendar_event_linked',
@@ -1076,7 +1165,7 @@ function calendarEventLinkedError(calendarEventId: string, owner: CalendarEventO
  * names the owner so an integration can update the right row instead of creating an orphan
  * (the 2026-09-27 duplicate-calendar-item incident). Null when the linkage is free or unchanged.
  */
-async function rejectConflictingCalendarLink(existing: ItemInterface, assignments: Record<string, unknown>): Promise<PatchError | null> {
+async function rejectConflictingCalendarLink(existing: ItemInterface, assignments: Record<string, unknown>): Promise<ItemWriteError | null> {
     const { calendarEventId: requested } = assignments;
     if (typeof requested !== 'string' || requested === existing.calendarEventId) {
         return null;
@@ -1089,7 +1178,7 @@ async function rejectConflictingCalendarLink(existing: ItemInterface, assignment
  * Maps a non-`applied` outcome to the error the caller must see. The write never reached the
  * collection, so answering 200 with the merged snapshot would misreport it as done.
  */
-async function patchOutcomeError(outcome: Exclude<ApplyEntityOpOutcome, 'applied'>, ctx: PatchContext, attempted: ItemInterface): Promise<PatchError> {
+async function patchOutcomeError(outcome: Exclude<ApplyEntityOpOutcome, 'applied'>, ctx: PatchContext, attempted: ItemInterface): Promise<ItemWriteError> {
     switch (outcome) {
         case 'skipped_missing':
             return { status: 404, code: 'not_found', message: 'item not found' };
@@ -1111,15 +1200,15 @@ async function patchOutcomeError(outcome: Exclude<ApplyEntityOpOutcome, 'applied
     }
 }
 
-function validationPatchError(err: OperationValidationError): PatchError {
+function validationWriteError(failure: ValidationFailure): ItemWriteError {
     return {
         status: 400,
-        code: err.failure.code,
-        message: err.failure.message,
-        ...(err.failure.path ? { path: err.failure.path } : {}),
+        code: failure.code,
+        message: failure.message,
+        ...(failure.path ? { path: failure.path } : {}),
         // Propagate `extra: { status, field }` for status_field_violation so callers can
         // programmatically branch on the offending matrix cell.
-        ...(err.failure.code === 'status_field_violation' && err.failure.extra ? { extra: err.failure.extra } : {}),
+        ...(failure.code === 'status_field_violation' && failure.extra ? { extra: failure.extra } : {}),
     };
 }
 
@@ -1128,7 +1217,7 @@ function validationPatchError(err: OperationValidationError): PatchError {
  * see when the write was refused (schema/matrix violation) or never landed (non-`applied`
  * outcome); null when it applied. `snapshot.updatedTs` is the server stamp for this write.
  */
-async function applyPatchSnapshot(ctx: PatchContext, snapshot: ItemInterface): Promise<PatchError | null> {
+async function applyPatchSnapshot(ctx: PatchContext, snapshot: ItemInterface): Promise<ItemWriteError | null> {
     try {
         const { outcome } = await applyAndPublishOperationWithOutcome(
             ctx.userId,
@@ -1138,7 +1227,7 @@ async function applyPatchSnapshot(ctx: PatchContext, snapshot: ItemInterface): P
         return outcome === 'applied' ? null : await patchOutcomeError(outcome, ctx, snapshot);
     } catch (err) {
         if (err instanceof OperationValidationError) {
-            return validationPatchError(err);
+            return validationWriteError(err.failure);
         }
         throw err;
     }
@@ -1170,7 +1259,7 @@ function isDateOnly(value: string | undefined): boolean {
  * "all-day" item (or a date where it needs a time). All-day: both `YYYY-MM-DD`, end exclusive
  * (after the start). Timed: neither is date-only.
  */
-function rejectInconsistentAllDayTimes(item: ItemInterface): PatchError | null {
+function rejectInconsistentAllDayTimes(item: ItemInterface): ItemWriteError | null {
     // A non-boolean flag is a type error for the schema (invalid_operation), not a shape mismatch.
     if (item.status !== 'calendar' || item.timeStart === undefined || item.timeEnd === undefined || !isBooleanOrAbsent(item.allDay)) {
         return null;
@@ -1367,9 +1456,9 @@ export const v1ItemsRoutes = new Hono<{ Variables: BearerVariables }>()
         return c.json(result);
     })
 
-    // ── POST /v1/items — capture an inbox item ──────────────────────────────
+    // ── POST /v1/items — create an item (inbox unless a status is sent) ─────
     .post('/items', requireScope('items.capture'), async (c) => {
-        const { userId, tokenId } = c.var.apiAuth;
+        const { userId, tokenId, scopes } = c.var.apiAuth;
         const raw = (await c.req.json().catch(() => null)) as CreateItemBody | null;
         if (!raw || typeof raw !== 'object') {
             return c.json({ error: 'request body must be a JSON object', code: 'invalid_body' }, 400);
@@ -1378,7 +1467,15 @@ export const v1ItemsRoutes = new Hono<{ Variables: BearerVariables }>()
         if (!parsed.ok) {
             return c.json({ error: parsed.error.message, code: parsed.error.code }, 400);
         }
-        const { item, replayed } = await resolveCreateItem({ userId, tokenId, body: parsed.value });
+        const newItem = buildNewItem(userId, parsed.value);
+        if (!canCreateInto(newItem.status, scopes)) {
+            return c.json(forbiddenScopeBody('items.write'), 403);
+        }
+        const rejection = rejectNewItem(newItem);
+        if (rejection) {
+            return c.json(writeErrorBody(rejection), rejection.status);
+        }
+        const { item, replayed } = await resolveCreateItem({ tokenId, item: newItem });
         if (replayed) {
             c.header('X-Idempotent-Replay', 'true');
         }
@@ -1440,15 +1537,7 @@ export const v1ItemsRoutes = new Hono<{ Variables: BearerVariables }>()
         }
         const result = await patchItem({ userId, tokenId, itemId: id, raw });
         if (!result.ok) {
-            return c.json(
-                {
-                    error: result.error.message,
-                    code: result.error.code,
-                    ...(result.error.path ? { path: result.error.path } : {}),
-                    ...(result.error.extra ? { extra: result.error.extra } : {}),
-                },
-                result.error.status,
-            );
+            return c.json(writeErrorBody(result.error), result.error.status);
         }
         return c.json(await presentWithBrief(userId, result.item));
     })
@@ -1457,7 +1546,11 @@ export const v1ItemsRoutes = new Hono<{ Variables: BearerVariables }>()
     .post('/items/:id/complete', requireScope('items.write'), async (c) => {
         const { userId, tokenId } = c.var.apiAuth;
         const id = c.req.param('id');
-        const result = await completeItem({ userId, tokenId, itemId: id });
+        const closingNote = parseClosingNote(await c.req.json().catch(() => null));
+        if (!closingNote.ok) {
+            return c.json({ error: closingNote.message, code: closingNote.code }, 400);
+        }
+        const result = await completeItem({ userId, tokenId, itemId: id, closingNote: closingNote.value });
         if (!result.ok) {
             return c.json({ error: result.message, code: result.code }, result.status);
         }
@@ -1475,7 +1568,11 @@ export const v1ItemsRoutes = new Hono<{ Variables: BearerVariables }>()
     .post('/items/:id/trash', requireScope('items.write'), async (c) => {
         const { userId, tokenId } = c.var.apiAuth;
         const id = c.req.param('id');
-        const result = await trashItem({ userId, tokenId, itemId: id });
+        const closingNote = parseClosingNote(await c.req.json().catch(() => null));
+        if (!closingNote.ok) {
+            return c.json({ error: closingNote.message, code: closingNote.code }, 400);
+        }
+        const result = await trashItem({ userId, tokenId, itemId: id, closingNote: closingNote.value });
         if (!result.ok) {
             return c.json({ error: result.message, code: result.code }, result.status);
         }

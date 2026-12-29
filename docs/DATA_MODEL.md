@@ -262,7 +262,7 @@ interface ItemInterface {
 
     // Public-API only
     externalId?: string;             // caller dedupe key, sparse-unique on (user, externalId)
-    contentHash?: string;            // sha256(title\nnotes) at create — 24h content dedupe, never returned
+    contentHash?: string;            // sha256(title\nnotes, + clarifying fields if any) at create — 24h content dedupe, never returned
 }
 ```
 

@@ -1,4 +1,5 @@
 import { FIELD_COMPLETENESS_GUIDANCE } from './tools/fieldGuidance.js';
+import { WAY_OF_WORKING } from './tools/wayOfWorking.js';
 
 /**
  * Server-level usage guidance surfaced to every MCP client. Lives here (not in any user's local
@@ -6,13 +7,14 @@ import { FIELD_COMPLETENESS_GUIDANCE } from './tools/fieldGuidance.js';
  * Copied verbatim into api-server/src/mcp/registerTools.ts — mcpToolParity.test.ts pins the two.
  */
 export const SERVER_INSTRUCTIONS = [
+    // First, so it survives a client that cuts long instructions off at the end.
+    WAY_OF_WORKING,
+    'After creating or editing anything, the response carries its `url`: link the user to it.',
     FIELD_COMPLETENESS_GUIDANCE,
     'The same applies to a nextAction routine: give its `template` an `energy`, `time` and `workContextIds`.',
-    'After creating or editing an item, routine, person or work context, the tool response includes a `url` field — a direct',
-    'web-app link to that entity. Always show the user this `url` at the end of your reply so they can jump straight to it.',
-    'The `done_batch` tool returns per-op `results`, each carrying the server-stamped `updatedTs`, an `applyStatus`, and',
-    'a `url` for item/routine/person/workContext writes — surface those `url`s the same way, and check `applyStatus` instead of',
-    'assuming every op landed (`skipped_missing` = the target row no longer exists).',
+    'The `done_batch` tool returns per-op `results`, each with the server-stamped `updatedTs`, an `applyStatus` and, for',
+    'item, routine, person and work-context writes, a `url`: check',
+    '`applyStatus` instead of assuming every op landed (`skipped_missing` = the target row no longer exists).',
     'When creating or updating a person, put contact details in the dedicated `email` and `phone` fields — never bury',
     'them in `notes`.',
     'Every `notes` field (on items, routines and people) is rendered as Markdown in the web app. Always write links there',

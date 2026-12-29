@@ -145,6 +145,7 @@ describe('/mcp protocol', () => {
     /** The slice of an item tool response these tests inspect. */
     interface ItemToolPayload {
         _id?: string;
+        notes?: string;
         status?: string;
         workContextIds?: string[];
         location?: string;
@@ -249,6 +250,20 @@ describe('/mcp protocol', () => {
 
         const dated = await callItemToolViaMcp(token, 22, 'done_update_item', { id, expectedBy: '2026-10-20' });
         expect(dated).not.toHaveProperty('fieldGuidance');
+    });
+
+    it('creates a finished item in one call and closes it with a dated note', async () => {
+        const { token } = await seedUserAndToken();
+        stubLoopbackFetch();
+        await callMcp(token, INITIALIZE);
+
+        const waiting = await callItemToolViaMcp(token, 23, 'done_capture', { title: 'Quote from the roofer', status: 'waitingFor', expectedBy: '2099-10-20' });
+        expect(waiting).toMatchObject({ status: 'waitingFor', expectedBy: '2099-10-20' });
+        expect(waiting).not.toHaveProperty('fieldGuidance');
+
+        const closed = await callItemToolViaMcp(token, 24, 'done_complete_item', { id: waiting._id, closingNote: 'Quote accepted.' });
+        expect(closed.status).toBe('done');
+        expect(closed.notes).toMatch(/^\*\*Closed \(\d{4}-\d{2}-\d{2}\):\*\* Quote accepted\.$/);
     });
 
     it('advertises the completeness rule in the server instructions and the done_update_item description', async () => {

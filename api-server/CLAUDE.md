@@ -133,7 +133,7 @@ Entity interfaces and their fields live in `src/types/entities.ts` and are docum
 
 `ItemInterface.user` is a `string` UUID (Better Auth id, **not** `ObjectId`), and the owner field on `items` is `user` — not `userId`. Querying by `userId` silently returns 0 rows; verify the owner field per collection. `src/lib/userDataInventory.ts` is the authoritative owner-field list: **every new collection must be added there** (deletion + export policy) or declared not user-scoped, or `tests/userDataInventory.test.ts` fails. Better Auth rows (`user._id`, `session.userId`, `account.userId`) are a string|ObjectId mix — use `betterAuthIdFilter`.
 
-Public-API-only item fields: `externalId` (caller dedupe key, sparse-unique on `(user, externalId)`) and `contentHash` (sha256 of `${title}\n${notes}` for 24h content-dedupe — internal, never returned via the public API).
+Public-API-only item fields: `externalId` (caller dedupe key, sparse-unique on `(user, externalId)`) and `contentHash` (sha256 of `${title}\n${notes}`, plus the clarifying fields when created with any, for 24h content-dedupe — internal, never returned via the public API).
 
 ## Public API conventions (`/v1/*`)
 
